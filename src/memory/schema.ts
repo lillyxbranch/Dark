@@ -104,6 +104,33 @@ const migrations: readonly (readonly string[])[] = [
        consolidated_at TEXT
      )`,
   ],
+  // v5: the life record - age as existed beats vs lived ticks, across restarts.
+  [
+    `CREATE TABLE life (
+       id INTEGER PRIMARY KEY CHECK (id = 1),
+       born_at TEXT NOT NULL,
+       world_beats INTEGER NOT NULL,
+       lived_ticks INTEGER NOT NULL,
+       boots INTEGER NOT NULL,
+       last_seen_at TEXT NOT NULL
+     )`,
+  ],
+  // v6: the durable inbox - inputs that survive a restart until they are consumed.
+  [
+    `CREATE TABLE inbox (
+       id INTEGER PRIMARY KEY,
+       item TEXT NOT NULL,
+       source TEXT NOT NULL DEFAULT 'operator',
+       received_at TEXT NOT NULL,
+       consumed_at TEXT
+     )`,
+    `CREATE INDEX inbox_pending ON inbox(consumed_at)`,
+  ],
+  // v7: work identity on episodes - a retried tick can never write its episode twice.
+  [
+    `ALTER TABLE episodes ADD COLUMN work_key TEXT`,
+    `CREATE UNIQUE INDEX episodes_work ON episodes(work_key) WHERE work_key IS NOT NULL`,
+  ],
 ]
 
 /** Open (or create) a memory database and bring its schema up to date. */

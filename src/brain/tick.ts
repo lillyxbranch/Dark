@@ -21,6 +21,11 @@ export interface TickInput {
   readonly cues?: readonly string[]
   readonly drives?: DriveLevels
   readonly identity?: IdentityCard
+  /**
+   * What identifies this tick's work. A retried tick keeps its key, so the
+   * episode it already wrote is found instead of written a second time.
+   */
+  readonly workKey?: string
 }
 
 /** What one tick leaves behind: its rest, and at most one episode. */
@@ -96,6 +101,7 @@ export const runTick = (
             ts,
             importance: rest.importance,
             valence: rest.valence,
+            ...(input.workKey === undefined ? {} : { workKey: input.workKey }),
           })
     const note =
       rest.note === undefined

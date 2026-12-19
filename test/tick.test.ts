@@ -147,4 +147,18 @@ describe("tick: one bounded turn of Vigil's life", () => {
     expect(outcome.thread?.status).toBe("open")
     expect(mem.openLoops().map((thread) => thread.title)).toEqual(["the lamp"])
   })
+
+  test("retrying the same work writes its episode once", async () => {
+    const mem = memory()
+    const first = await Effect.runPromise(
+      runTick({ workKey: "tick:1" }, ports(scriptedModel({ calls: [rest({ journal: "first telling" })] }), mem)),
+    )
+    const second = await Effect.runPromise(
+      runTick({ workKey: "tick:1" }, ports(scriptedModel({ calls: [rest({ journal: "second telling" })] }), mem)),
+    )
+
+    expect(second.episode?.id).toBe(first.episode?.id)
+    expect(second.episode?.summary).toBe("first telling")
+    expect(episodes(mem)).toBe(1)
+  })
 })

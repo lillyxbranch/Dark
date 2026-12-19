@@ -4,6 +4,7 @@ import { join } from "node:path"
 import { heartbeat } from "../brain/heartbeat"
 import { momentAt } from "../brain/moment"
 import { TickError, type Clock, type Model, type ToolExecute, type World } from "../brain/ports"
+import { lostBeats, tickOnce, wake, WORLD_BEAT } from "../brain/survival"
 import { defaultTickLimits, runTick, type TickLimits } from "../brain/tick"
 import { REST_TOOL_NAME, restTool } from "../brain/tools"
 import type { EventLog } from "../logging/event-log"
@@ -95,14 +96,37 @@ export const makeVigilPlugin = (log: EventLog, options: VigilPluginOptions = {})
 
         const clock: Clock = { now: () => Effect.sync(() => new Date()) }
 
-        // One room, one local clock: every tick advances it by one beat.
-        const beats = yield* Ref.make(0)
+        // Waking reconciles my age: the time I was down is existed, not lived,
+        // and whatever waited in my inbox is still in front of me.
+        const reconciled = yield* wake({ memory, clock, beat: WORLD_BEAT })
+        yield* Effect.sync(() =>
+          log.emit({
+            type: "vigil.woke",
+            source: "vigil",
+            data: {
+              firstBoot: reconciled.firstBoot,
+              boots: reconciled.life.boots,
+              missedBeats: reconciled.missedBeats,
+              worldBeats: reconciled.life.worldBeats,
+              livedTicks: reconciled.life.livedTicks,
+              lost: lostBeats(reconciled.life),
+              backlog: reconciled.backlog.length,
+            },
+          }),
+        )
+        // The mind is the one source of truth for my age; wake has just saved it.
+        const currentLife = () => memory.life() ?? reconciled.life
+
         const world: World = {
           moment: () =>
             Effect.gen(function* () {
-              const beat = yield* Ref.updateAndGet(beats, (count) => count + 1)
               const now = yield* clock.now()
-              return momentAt({ worldBeat: beat, localBeat: beat, wall: now })
+              const current = currentLife()
+              return momentAt({
+                worldBeat: current.worldBeats,
+                localBeat: current.livedTicks,
+                wall: now,
+              })
             }),
         }
 
@@ -230,7 +254,15 @@ export const makeVigilPlugin = (log: EventLog, options: VigilPluginOptions = {})
             }),
         }
 
-        const tick = runTick({}, { model, memory, world, clock }, options.limits ?? defaultTickLimits).pipe(
+        const tick = Effect.gen(function* () {
+          const lived = yield* tickOnce({
+            memory,
+            clock,
+            life: currentLife(),
+            tick: (input) => runTick(input, { model, memory, world, clock }, options.limits ?? defaultTickLimits),
+          })
+          return lived.outcome
+        }).pipe(
           Effect.tap((outcome) =>
             Effect.sync(() =>
               log.emit({
