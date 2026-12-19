@@ -94,6 +94,34 @@ describe("heartbeat: the loop that never stops by itself", () => {
     expect(result.afterHour).toEqual([[], ["knock"], []])
   })
 
+  test("a quiet input waits for the beat; a salient one wakes the loop", async () => {
+    const program = Effect.gen(function* () {
+      const inbox = yield* makeInbox<string>()
+      const ticks = yield* Ref.make<readonly (readonly string[])[]>([])
+      const fiber = yield* heartbeat({
+        interval: "1 hour",
+        inbox,
+        tick: (inputs) => Ref.update(ticks, (all) => [...all, inputs]),
+      }).pipe(Effect.forkChild)
+
+      yield* Effect.yieldNow
+      yield* inbox.offer("quiet", { wake: false })
+      yield* Effect.yieldNow
+      const whileQuiet = yield* Ref.get(ticks)
+
+      yield* inbox.offer("loud")
+      yield* waitFor(Effect.map(Ref.get(ticks), (all) => all.length === 2))
+      const afterSalient = yield* Ref.get(ticks)
+
+      yield* Fiber.interrupt(fiber)
+      return { whileQuiet, afterSalient }
+    })
+
+    const result = await Effect.runPromise(Effect.provide(program, TestClock.layer()))
+    expect(result.whileQuiet).toEqual([[]])
+    expect(result.afterSalient).toEqual([[], ["quiet", "loud"]])
+  })
+
   test("a backlog is drained in order across ticks, nothing lost between them", async () => {
     const program = Effect.gen(function* () {
       const inbox = yield* makeInbox<string>()

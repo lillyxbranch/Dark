@@ -18,6 +18,12 @@ import { momentAt } from "../brain/moment"
 import { TickError, type Clock, type Model, type ToolExecute, type World } from "../brain/ports"
 import { chatSense, perceivedText, startSenses, type PerceivedInput } from "../brain/senses"
 import { lostBeats, tickOnce, wake, WORLD_BEAT } from "../brain/survival"
+import {
+  makeSubconscious,
+  type Decide,
+  type DecisionAnswer,
+  type Subconscious,
+} from "../brain/subconscious"
 import { defaultTickLimits, runTick, type TickLimits } from "../brain/tick"
 import { MAX_INBOX } from "../brain/working-memory"
 import { REST_TOOL_NAME, restTool } from "../brain/tools"
@@ -31,7 +37,7 @@ import { defaultLimitRules, makeLimits } from "../computer/limits"
 import { inMemoryParts } from "../computer/parts"
 import type { EventLog } from "../logging/event-log"
 import { makeMemory, type Memory } from "../memory/memory"
-import { pinVigilModel, SAVANT } from "../models/model"
+import { pinVigilModel, SAVANT, SNAP } from "../models/model"
 import { sleepModelFrom } from "../sleep/model"
 import { bunCron, scheduleSleep, sleepJobs, type Cron } from "../sleep/schedule"
 import { bootstrap } from "../self/identity"
@@ -247,6 +253,62 @@ export const makeVigilPlugin = (log: EventLog, options: VigilPluginOptions = {})
             }),
         }
 
+        // The subconscious: Snap judges what deserves attention, and the
+        // deterministic heuristic takes over whenever Snap cannot answer.
+        // Every call goes through the pinned SubQ model - never a catalog default.
+        const decide: Decide = (request) =>
+          ctx.experimental.generate
+            .decisions({
+              model: SNAP,
+              input: request.input.map((text) => ({ type: "text" as const, text })),
+              questions: request.questions.map((question) =>
+                question.type === "predicate"
+                  ? { type: "predicate" as const, name: question.name, instructions: question.instructions }
+                  : {
+                      type: "score" as const,
+                      name: question.name,
+                      instructions: question.instructions,
+                      levels: question.levels.map((label) => ({ label })),
+                    },
+              ),
+            })
+            .pipe(
+              Effect.map(({ answers }) =>
+                answers.map((answer): DecisionAnswer => {
+                  switch (answer.type) {
+                    case "predicate":
+                      return { type: "predicate", name: answer.name, probability: answer.probability }
+                    case "score":
+                      return { type: "score", name: answer.name, score: answer.score, confidence: answer.confidence }
+                    case "choice":
+                      // Never asked for; a host answering one anyway is no answer.
+                      return { type: "error", name: answer.name, reason: "unasked choice" }
+                    default:
+                      return {
+                        type: "error",
+                        name: answer.name,
+                        reason: answer.reason,
+                        ...(answer.message === undefined ? {} : { message: answer.message }),
+                      }
+                  }
+                }),
+              ),
+            )
+
+        const subconscious = yield* makeSubconscious(decide)
+        // Judgments are the harness's, but never invisible: each one is logged.
+        const judged: Subconscious = {
+          judgeInput: (text) =>
+            subconscious.judgeInput(text).pipe(
+              Effect.tap((judgment) =>
+                Effect.sync(() =>
+                  log.emit({ type: "vigil.salience", source: "vigil", data: { text, ...judgment } }),
+                ),
+              ),
+            ),
+          judgeEpisode: subconscious.judgeEpisode,
+        }
+
         // One persistent session for the whole life of the process.
         const session = yield* ctx.session.create({ title: "Vigil", location: ctx.location }).pipe(
           Effect.tapCause((cause) =>
@@ -433,7 +495,11 @@ export const makeVigilPlugin = (log: EventLog, options: VigilPluginOptions = {})
               clock,
               life: currentLife(),
               tick: (input) =>
-                runTick(input, { model, memory, world, clock, self }, options.limits ?? defaultTickLimits).pipe(
+                runTick(
+                  input,
+                  { model, memory, world, clock, self, subconscious: judged },
+                  options.limits ?? defaultTickLimits,
+                ).pipe(
                   // Input in front of me keeps me quick: the rhythm drops to its floor.
                   Effect.tap(() =>
                     (input.inbox?.length ?? 0) > 0
