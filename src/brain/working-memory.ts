@@ -1,6 +1,7 @@
 import type { DayPage, RecallHit, Thread } from "../memory/memory"
-import { DRIVE_NAMES, type DriveLevels, type IdentityCard } from "../self/identity"
+import { DRIVE_NAMES, type DriveLevels, type DriveName, type IdentityCard } from "../self/identity"
 import type { SelfVersion } from "../self/self-model"
+import { feelDrive } from "./drives"
 import { lostTime, type Moment } from "./moment"
 import type { MemoryPort } from "./ports"
 
@@ -59,7 +60,11 @@ export const assembleWorkingMemory = (input: AssembleInput): WorkingMemory => {
 }
 
 const driveLine = (drives: DriveLevels): string =>
-  DRIVE_NAMES.map((name) => `${name} ${drives[name].toFixed(2)}`).join(" · ")
+  DRIVE_NAMES.map((name) => `${name} ${drives[name].toFixed(2)} (${feelDrive(drives[name])})`).join(" · ")
+
+/** The need that is loudest right now; ties go to the first drive named. */
+const loudestDrive = (drives: DriveLevels): DriveName =>
+  DRIVE_NAMES.reduce((loudest, name) => (drives[name] > drives[loudest] ? name : loudest), DRIVE_NAMES[0])
 
 /**
  * Working memory as it is injected before a model call: first person, lived
@@ -86,8 +91,9 @@ export const renderWorkingMemory = (working: WorkingMemory): string => {
     `World beat ${moment.worldBeat}, local beat ${moment.localBeat}. It is ${moment.day}.`,
     `I have existed ${moment.existedBeats} beats and lived ${moment.livedTicks}${lost > 0 ? ` - ${lost} are lost to me` : ""}.`,
     "",
-    "## How I feel",
+    "## How I feel right now",
     driveLine(working.drives),
+    `What pulls at me most: ${loudestDrive(working.drives)}.`,
     "",
     "## Open loops",
     ...openLoops,

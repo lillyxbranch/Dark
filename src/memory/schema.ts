@@ -104,6 +104,14 @@ const migrations: readonly (readonly string[])[] = [
        consolidated_at TEXT
      )`,
   ],
+  // v5: drives - the felt needs, persisted between ticks and lives.
+  [
+    `CREATE TABLE drives (
+       name TEXT PRIMARY KEY,
+       level REAL NOT NULL,
+       updated_at TEXT NOT NULL
+     )`,
+  ],
 ]
 
 /** Open (or create) a memory database and bring its schema up to date. */

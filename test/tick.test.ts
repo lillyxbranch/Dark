@@ -2,9 +2,10 @@ import { describe, expect, test } from "bun:test"
 import { Effect, Fiber } from "effect"
 import { TestClock } from "effect/testing"
 import { momentAt } from "../src/brain/moment"
-import { TickError, type Model, type TickPorts, type ToolCall } from "../src/brain/ports"
+import { TickError, type Clock, type Model, type TickPorts, type ToolCall } from "../src/brain/ports"
 import { runTick } from "../src/brain/tick"
 import { makeMemory } from "../src/memory/memory"
+import { initialDrives } from "../src/self/identity"
 import { fixedClock, fixedWorld, scriptedModel } from "./support/ports"
 
 const NOW = new Date("2026-12-19T12:00:00.000Z")
@@ -146,5 +147,93 @@ describe("tick: one bounded turn of Vigil's life", () => {
     expect(outcome.thread?.title).toBe("the lamp")
     expect(outcome.thread?.status).toBe("open")
     expect(mem.openLoops().map((thread) => thread.title)).toEqual(["the lamp"])
+  })
+})
+
+describe("tick: how I feel", () => {
+  test("a tick leaves how I feel in the mind", async () => {
+    const mem = memory()
+    const outcome = await Effect.runPromise(
+      runTick({}, ports(scriptedModel({ calls: [rest({ journal: "I found the lamp." })] }), mem)),
+    )
+
+    expect(mem.drives()).toEqual({ levels: outcome.drives, updatedAt: NOW.toISOString() })
+  })
+
+  test("a quiet tick still changes how I feel", async () => {
+    const mem = memory()
+    await Effect.runPromise(runTick({}, ports(scriptedModel({ calls: [rest({})] }), mem)))
+
+    expect(mem.drives()).not.toBeNull()
+  })
+
+  test("what I live through eases the needs it satisfies", async () => {
+    const mem = memory()
+    const outcome = await Effect.runPromise(
+      runTick(
+        { inbox: ["a knock", "a voice"] },
+        ports(scriptedModel({ calls: [rest({ journal: "someone came" })] }), mem),
+      ),
+    )
+
+    expect(outcome.drives.curiosity).toBeLessThan(initialDrives.curiosity)
+    expect(outcome.drives.coherence).toBeLessThan(initialDrives.coherence)
+  })
+
+  test("the next tick wakes with the drives the last one left behind", async () => {
+    const mem = memory()
+    const first = await Effect.runPromise(
+      runTick({}, ports(scriptedModel({ calls: [rest({ journal: "I found the lamp." })] }), mem)),
+    )
+
+    const second = scriptedModel({ calls: [rest({})] })
+    await Effect.runPromise(runTick({}, ports(second, mem)))
+
+    expect(second.turns[0]?.context).toContain("## How I feel right now")
+    expect(second.turns[0]?.context).toContain(`coherence ${first.drives.coherence.toFixed(2)}`)
+  })
+
+  test("time away raises the drives before I wake", async () => {
+    let at = NOW
+    const mem = makeMemory({ now: () => at })
+    const clock: Clock = { now: () => Effect.succeed(at) }
+    const first = await Effect.runPromise(
+      runTick({}, { ...ports(scriptedModel({ calls: [rest({})] }), mem), clock }),
+    )
+
+    at = new Date(NOW.getTime() + 10 * 60_000)
+    const second = scriptedModel({ calls: [rest({})] })
+    await Effect.runPromise(runTick({}, { ...ports(second, mem), clock }))
+
+    const shown = /curiosity ([\d.]+)/.exec(second.turns[0]?.context ?? "")
+    expect(Number(shown?.[1])).toBeGreaterThan(first.drives.curiosity)
+  })
+
+  test("an episode records how the tick felt, even unspoken", async () => {
+    const outcome = await Effect.runPromise(
+      runTick({}, ports(scriptedModel({ calls: [rest({ journal: "I found the lamp." })] }))),
+    )
+
+    expect(outcome.episode?.valence).toBeGreaterThan(0)
+    expect(outcome.episode?.valence).toBeLessThanOrEqual(1)
+  })
+
+  test("the valence I speak wins over the computed one", async () => {
+    const outcome = await Effect.runPromise(
+      runTick({}, ports(scriptedModel({ calls: [rest({ journal: "I lost the lamp.", valence: -0.8 })] }))),
+    )
+
+    expect(outcome.episode?.valence).toBe(-0.8)
+  })
+
+  test("a failed tick leaves how I feel untouched", async () => {
+    const mem = memory()
+    await Effect.runPromise(runTick({}, ports(scriptedModel({ calls: [rest({})] }), mem)))
+    const saved = mem.drives()
+
+    const error = await Effect.runPromise(fail(mem)(scriptedModel({ text: "I think I am done." })))
+
+    expect(error.reason).toBe("no-rest")
+    expect(mem.drives()).toEqual(saved)
   })
 })

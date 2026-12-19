@@ -2,6 +2,7 @@ import { Deferred, Duration, Effect } from "effect"
 import type { Episode, Note, Thread } from "../memory/memory"
 import { identityCard, type DriveLevels, type IdentityCard } from "../self/identity"
 import { makeSelfTool } from "../self/tool"
+import { drift, normalizeLevels, satisfactionOf, satisfy, valenceOf } from "./drives"
 import { TickError, type RestInput, type TickPorts } from "./ports"
 import { SELF_NOTE_SUBJECT, makeTickTools } from "./tools"
 import { assembleWorkingMemory, renderWorkingMemory } from "./working-memory"
@@ -20,17 +21,24 @@ export interface TickInput {
   readonly inbox?: readonly string[]
   /** Extra recall cues besides the inbox. */
   readonly cues?: readonly string[]
+  /**
+   * How I feel at wake, overriding what the mind remembers (birth, tests).
+   * When omitted, the persisted drives are read and drift with the time since
+   * they were last felt.
+   */
   readonly drives?: DriveLevels
   readonly identity?: IdentityCard
 }
 
-/** What one tick leaves behind: its rest, and at most one episode. */
+/** What one tick leaves behind: its rest, at most one episode, and how I feel now. */
 export interface TickOutcome {
   readonly rest: RestInput
   readonly episode: Episode | null
   readonly note: Note | null
   readonly thread: Thread | null
   readonly toolCalls: number
+  /** The drive levels after this tick's living, already persisted. */
+  readonly drives: DriveLevels
 }
 
 /** The waking text: first person, never a task dispatch. */
@@ -49,9 +57,11 @@ const persistFocus = (memory: TickPorts["memory"], focus: string, summary: strin
 /**
  * One heartbeat of Vigil's life, run entirely against ports.
  *
- * Working memory is assembled from the mind and the world, one bounded agentic
- * turn is run, and the tick completes only if the turn ended through `rest`.
- * Rest's journal becomes at most one episode; a quiet rest writes none.
+ * How I feel is read from the mind and aged by the time since it was last felt;
+ * working memory is assembled from that feeling, the mind and the world; one
+ * bounded agentic turn is run; and the tick completes only if the turn ended
+ * through `rest`. Rest's journal becomes at most one episode - always carrying
+ * a valence - and whatever the tick satisfied is persisted for the next one.
  */
 export const runTick = (
   input: TickInput,
@@ -62,9 +72,20 @@ export const runTick = (
     const moment = yield* ports.world.moment()
     const identity = input.identity ?? identityCard
     const self = ports.self
+    const now = yield* ports.clock.now()
+
+    // How I feel on waking: what I left behind, aged by the time I was away.
+    const persisted = input.drives === undefined ? ports.memory.drives() : null
+    const remembered =
+      persisted === null
+        ? (input.drives ?? identity.drives)
+        : normalizeLevels(persisted.levels, identity.drives)
+    const elapsed = persisted === null ? 0 : now.getTime() - Date.parse(persisted.updatedAt)
+    const felt = drift(remembered, elapsed)
+
     const working = assembleWorkingMemory({
       identity,
-      drives: input.drives ?? identity.drives,
+      drives: felt,
       moment,
       memory: ports.memory,
       selfModel: self?.current() ?? null,
@@ -89,7 +110,22 @@ export const runTick = (
     }
 
     const rest = yield* Deferred.await(tools.rest)
-    const ts = (yield* ports.clock.now()).toISOString()
+    const toolCalls = yield* tools.calls
+
+    // What living did to my needs: the turn is finished, and rest's contents
+    // say what else happened.
+    const drives = satisfy(
+      felt,
+      satisfactionOf({
+        perceived: (input.inbox ?? []).length,
+        recalled: working.recalls.length,
+        journaled: rest.journal !== undefined,
+        noted: rest.note !== undefined,
+        focused: rest.focus !== undefined,
+      }),
+    )
+
+    const ts = now.toISOString()
     const episode =
       rest.journal === undefined
         ? null
@@ -98,7 +134,9 @@ export const runTick = (
             kind: "journal",
             ts,
             importance: rest.importance,
-            valence: rest.valence,
+            // Every episode carries how it felt: spoken if the model said so,
+            // otherwise measured from what it did to my needs.
+            valence: rest.valence ?? valenceOf(felt, drives),
           })
     const note =
       rest.note === undefined
@@ -106,5 +144,9 @@ export const runTick = (
         : ports.memory.writeNote({ kind: "reflection", subject: SELF_NOTE_SUBJECT, text: rest.note })
     const thread = rest.focus === undefined ? null : persistFocus(ports.memory, rest.focus, rest.journal ?? "")
 
-    return { rest, episode, note, thread, toolCalls: yield* tools.calls }
+    // Persist how I feel now - even on a quiet tick - so the next tick (or the
+    // next life) wakes from here instead of re-living old time.
+    ports.memory.writeDrives(drives)
+
+    return { rest, episode, note, thread, toolCalls, drives }
   })

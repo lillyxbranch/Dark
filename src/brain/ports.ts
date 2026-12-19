@@ -19,6 +19,8 @@ export type MemoryPort = Pick<
   | "writeNote"
   | "openThread"
   | "updateThread"
+  | "drives"
+  | "writeDrives"
 >
 
 /** One call the model asked the harness to make. */
