@@ -14,6 +14,16 @@ export const colorsAvailable = (): boolean => Boolean(process.stderr.isTTY) && (
 
 const RESET = "\x1b[0m"
 
+/** Pad `text` to `width` terminal columns: wide characters and ANSI codes count as displayed. */
+export const padColumns = (text: string, width: number): string =>
+  `${text}${" ".repeat(Math.max(0, width - Bun.stringWidth(text)))}`
+
+/** Narrower than this and wrapping hurts more than it helps: the summary stays whole. */
+const MIN_WRAP_WIDTH = 20
+
+/** The terminal width the readable tail wraps to, when the stderr stream reports one. */
+const terminalColumns = (): number | undefined => (process.stderr as { columns?: number }).columns
+
 /** Paint `text` with a CSS color name when color is enabled (Bun's native ANSI support). */
 const paint = (text: string, color: string | undefined, enabled: boolean): string => {
   if (!enabled || !color) return text
@@ -98,11 +108,34 @@ export const summarize = (event: VigilEvent, color = false): string => {
 /** One event as a single JSONL line. */
 export const renderJsonl = (event: VigilEvent): string => `${JSON.stringify(event)}\n`
 
-/** One event as a readable line: time, source, type, summary. */
-export const renderTail = (event: VigilEvent, options: { color?: boolean } = {}): string => {
+/** Options for one readable tail line. */
+export interface TailOptions {
+  readonly color?: boolean
+  /** Terminal width to wrap a long summary to; defaults to stderr's width when it has one. */
+  readonly columns?: number
+}
+
+/**
+ * One event as a readable line: time, source, type, summary.
+ *
+ * The summary wraps at the terminal width when one is known, with a hanging
+ * indent so continuation lines line up under it; ANSI codes survive the wrap.
+ */
+export const renderTail = (event: VigilEvent, options: TailOptions = {}): string => {
   const color = options.color ?? colorsAvailable()
   const time = paint(clockTime(event.ts), "gray", color)
-  const source = paint(event.source.padEnd(8), "gray", color)
-  const type = paint(event.type.padEnd(26), typeColor(event.type), color)
-  return `${time}  ${source}  ${type}  ${summarize(event, color)}\n`
+  const source = paint(padColumns(event.source, 8), "gray", color)
+  const type = paint(padColumns(event.type, 26), typeColor(event.type), color)
+  const head = `${time}  ${source}  ${type}  `
+  const indent = Bun.stringWidth(head)
+  const columns = options.columns ?? terminalColumns()
+  const width = columns === undefined ? undefined : columns - indent
+  const summary = summarize(event, color)
+  const body =
+    width === undefined || width < MIN_WRAP_WIDTH
+      ? summary
+      : Bun.wrapAnsi(summary, width, { hard: true })
+          .split("\n")
+          .join(`\n${" ".repeat(indent)}`)
+  return `${head}${body}\n`
 }

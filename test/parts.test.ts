@@ -1,6 +1,6 @@
 import { afterEach, describe, expect, test } from "bun:test"
 import { Effect } from "effect"
-import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs"
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs"
 import { tmpdir } from "node:os"
 import { join } from "node:path"
 import {
@@ -8,6 +8,7 @@ import {
   filePartSource,
   inMemoryParts,
   makePartLoader,
+  sourceHash,
   storedParts,
   validatePartShape,
   type DeliveredManifest,
@@ -54,15 +55,23 @@ describe("parts: the import allowlist", () => {
   })
 
   test("a helper inside the part cannot smuggle in what the entry was refused", () => {
-    const files: Record<string, string> = {
-      "/world/inventory/part_eye/index.ts": `import { helper } from "./helper"`,
-      "/world/inventory/part_eye/helper.ts": `import { readFileSync } from "node:fs"`,
+    const partDir = join(scratch(), "part_eye")
+    mkdirSync(join(partDir, "nested"), { recursive: true })
+    writeFileSync(join(partDir, "index.ts"), `import { helper } from "./nested"`)
+    writeFileSync(join(partDir, "nested", "index.ts"), `import { readFileSync } from "node:fs"`)
+    const readFile = (path: string): string | null => {
+      try {
+        return readFileSync(path, "utf8")
+      } catch {
+        return null
+      }
     }
-    const readFile = (path: string): string | null => files[path] ?? null
+    const entry = join(partDir, "index.ts")
 
-    expect(checkPartImports(files["/world/inventory/part_eye/index.ts"] as string, at, readFile).ok).toBe(false)
+    // Bun's resolver follows "./nested" to nested/index.ts, so the helper is checked too.
+    expect(checkPartImports(readFileSync(entry, "utf8"), entry, readFile).ok).toBe(false)
     // Without the source of the helper, only the entry can be checked.
-    expect(checkPartImports(files["/world/inventory/part_eye/index.ts"] as string, at).ok).toBe(true)
+    expect(checkPartImports(readFileSync(entry, "utf8"), entry).ok).toBe(true)
   })
 })
 
@@ -241,6 +250,40 @@ describe("parts: inventory as a source", () => {
     writeFileSync(join(root, "escape.ts"), `export const part = {}`)
 
     expect(filePartSource(root).read("part_eye")).toBeNull()
+  })
+
+  test("inventory is scanned by pattern: only directories carrying a part.json are listed", () => {
+    const root = scratch()
+    for (const id of ["part_b", "part_a"]) {
+      mkdirSync(join(root, id), { recursive: true })
+      writeFileSync(join(root, id, "part.json"), JSON.stringify({ id, name: id, kind: "sense" }))
+    }
+    mkdirSync(join(root, "not_a_part"))
+    writeFileSync(join(root, "stray.txt"), "x")
+
+    expect(filePartSource(root).list().map((entry) => entry.id)).toEqual(["part_a", "part_b"])
+  })
+
+  test("a manifest's source hash is checked against the delivered source", () => {
+    const root = scratch()
+    const partDir = join(root, "part_eye")
+    mkdirSync(partDir, { recursive: true })
+    const source = `export const part = { start: () => {} }`
+    writeFileSync(join(partDir, "main.ts"), source)
+    const manifest = (hash: string): string =>
+      JSON.stringify({ id: "part_eye", name: "eye", kind: "sense", main: "main.ts", source_hash: hash })
+
+    writeFileSync(join(partDir, "part.json"), manifest(sourceHash(source)))
+    expect(filePartSource(root).read("part_eye")?.source).toBe(source)
+
+    // A hash that does not match the source is a manifest that cannot be trusted.
+    writeFileSync(join(partDir, "part.json"), manifest("0".repeat(64)))
+    expect(filePartSource(root).read("part_eye")).toBeNull()
+  })
+
+  test("the source hash is sha256 hex", () => {
+    expect(sourceHash("hello")).toBe("2cf24dba5fb0a30e26e83b2ac5b9e29e1b161e5c1fa7425e73043362938b9824")
+    expect(sourceHash("a")).not.toBe(sourceHash("b"))
   })
 })
 

@@ -1,7 +1,7 @@
 import { describe, expect, test } from "bun:test"
 import { makeEventLog } from "../src/logging/event-log"
 import type { VigilEvent } from "../src/logging/event"
-import { clockTime, renderTail, summarize } from "../src/logging/render"
+import { clockTime, padColumns, renderJsonl, renderTail, summarize } from "../src/logging/render"
 import { memorySink } from "./support/sinks"
 
 const fixedClock = () => new Date("2026-12-19T12:34:56.789Z")
@@ -63,15 +63,47 @@ describe("event log", () => {
     expect(clockTime(iso)).toBe("08:05:04.032")
   })
 
-  test("tail rendering never exceeds one line per event", () => {
-    const line = renderTail({
-      ts: "2026-12-19T12:34:56.789Z",
-      type: "vigil.tick",
-      source: "vigil",
-      data: { message: "multi\nline\nmessage" },
-    })
+  test("a short event is one tail line", () => {
+    const line = renderTail(
+      {
+        ts: "2026-12-19T12:34:56.789Z",
+        type: "vigil.tick",
+        source: "vigil",
+        data: { message: "multi\nline\nmessage" },
+      },
+      { columns: 120 },
+    )
     expect(line.endsWith("\n")).toBe(true)
     expect(line.trimEnd().split("\n")).toHaveLength(1)
+  })
+
+  test("a long event wraps within the terminal width, hanging under the summary", () => {
+    const event: VigilEvent = {
+      ts: "2026-12-19T12:34:56.789Z",
+      type: "computer.call",
+      source: "vigil",
+      data: { name: "MARK", ok: true, content: `long ${"x".repeat(200)}` },
+    }
+    const line = renderTail(event, { columns: 80, color: false })
+    const lines = line.trimEnd().split("\n")
+
+    expect(lines.length).toBeGreaterThan(1)
+    for (const wrapped of lines) expect(Bun.stringWidth(wrapped)).toBeLessThanOrEqual(80)
+    const first = lines[0] as string
+    const indent = Bun.stringWidth(first.slice(0, first.indexOf("MARK")))
+    for (const wrapped of lines.slice(1)) expect(wrapped.startsWith(" ".repeat(indent))).toBe(true)
+
+    // The JSONL view of the same event is untouched: one line, still valid JSON.
+    const jsonl = renderJsonl(event)
+    expect(jsonl.endsWith("\n")).toBe(true)
+    expect(jsonl.trimEnd().split("\n")).toHaveLength(1)
+    expect(JSON.parse(jsonl)).toMatchObject({ type: "computer.call" })
+  })
+
+  test("pads by display width, not string length", () => {
+    expect(padColumns("👋", 4)).toBe("👋  ")
+    expect(Bun.stringWidth(padColumns("👋", 4))).toBe(4)
+    expect(padColumns("ab", 1)).toBe("ab")
   })
 
   test("paints the tail only when color is enabled", () => {
@@ -87,6 +119,7 @@ describe("event log", () => {
     expect(painted).toContain("\x1b[")
     expect(painted).toContain("vigil.tick")
     expect(painted).toContain("12:34:56.789")
+    expect(Bun.stripANSI(painted)).toBe(plain)
   })
 
   test("summarizes a tick with its calls, tokens, episode and focus", () => {

@@ -77,6 +77,42 @@ describe("amazon: the one way I grow", () => {
     expect((order.requested_at as Record<string, unknown>).local_beat).toBe(1)
   })
 
+  test("an order id is a sortable v7 uuid under the ord_ prefix", async () => {
+    const { ordersDir, world: amazonWorld } = world()
+    const amazon = makeAmazonApp({ world: amazonWorld, room: ROOM, parts: registryBody(inMemoryParts()), limits: limits() })
+    const spec = { kind: "sense", name: "ear", purpose: "to hear" }
+
+    await call(amazon, "amazon.request", spec, context(1))
+    await call(amazon, "amazon.request", spec, context(11))
+
+    const ids = orderFiles(ordersDir)
+      .map((file) => file.replace(/\.json$/, ""))
+      .sort()
+    expect(ids).toHaveLength(2)
+    for (const id of ids) {
+      expect(id).toMatch(/^ord_[0-9a-f]{8}-[0-9a-f]{4}-7[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/)
+    }
+    // v7 uuids are monotonic: generated later means sorted later.
+    expect((ids[0] as string) < (ids[1] as string)).toBe(true)
+  })
+
+  test("orders and inventory are read by pattern, ignoring everything else", async () => {
+    const { ordersDir, inventoryDir, world: amazonWorld } = world()
+    writeFileSync(join(ordersDir, "ord_1.json"), JSON.stringify({ id: "ord_1", name: "eye" }))
+    writeFileSync(join(ordersDir, "ord_1.status.json"), JSON.stringify({ status: "accepted" }))
+    writeFileSync(join(ordersDir, "ord_1.cancel.json"), JSON.stringify({ order_id: "ord_1" }))
+    writeFileSync(join(ordersDir, "notes.txt"), "not an order")
+    mkdirSync(join(inventoryDir, "part_eye"), { recursive: true })
+    writeFileSync(join(inventoryDir, "part_eye", "part.json"), JSON.stringify({ id: "part_eye", name: "weather_eye", kind: "sense" }))
+    mkdirSync(join(inventoryDir, "not_a_part"))
+
+    const entries = amazonWorld.listOrders()
+    expect(entries.map((entry) => entry.order.id)).toEqual(["ord_1"])
+    expect(entries[0]?.status?.status).toBe("accepted")
+    expect(entries[0]?.cancelled).toBe(true)
+    expect(amazonWorld.listInventory().map((manifest) => manifest.id)).toEqual(["part_eye"])
+  })
+
   test("an inadmissible kind or an unnamed part is refused in plain words", async () => {
     const { world: amazonWorld } = world()
     const amazon = makeAmazonApp({ world: amazonWorld, room: ROOM, parts: registryBody(inMemoryParts()), limits: limits() })
