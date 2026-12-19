@@ -184,10 +184,10 @@ describe("senses: salience before interruption", () => {
       Effect.scoped(
         Effect.gen(function* () {
           const computer = yield* makeComputer()
-          const chat = yield* makeChat()
+          const bus = yield* makeLoopbackBus()
           const inbox = yield* makeInbox<PerceivedInput>()
           const judged: string[] = []
-          yield* startSenses([chatSense(chat.incoming, computer)], inbox, scriptedJudge(judged))
+          yield* startSenses([chatSense(bus.incoming, computer)], inbox, scriptedJudge(judged))
 
           yield* computer.setPower(true)
           yield* computer.discover("chat")
@@ -197,11 +197,11 @@ describe("senses: salience before interruption", () => {
             .awaitInput()
             .pipe(Effect.andThen(Ref.set(woke, true)), Effect.forkChild)
 
-          yield* chat.say({ from: "Nova", text: "the lamp is here" })
+          yield* bus.send({ from: "Nova", text: "the lamp is here" })
           yield* waitFor(Effect.map(inbox.size(), (size) => size === 1))
           const afterQuiet = yield* Ref.get(woke)
 
-          yield* chat.say({ from: "Nova", text: "help!" })
+          yield* bus.send({ from: "Nova", text: "help!" })
           yield* Fiber.join(waiting)
           return { judged, afterQuiet, afterSalient: yield* Ref.get(woke), kept: yield* inbox.drain() }
         }),
@@ -219,15 +219,15 @@ describe("senses: salience before interruption", () => {
       Effect.scoped(
         Effect.gen(function* () {
           const computer = yield* makeComputer()
-          const chat = yield* makeChat()
+          const bus = yield* makeLoopbackBus()
           const inbox = yield* makeInbox<PerceivedInput>()
-          yield* startSenses([chatSense(chat.incoming, computer)], inbox, {
+          yield* startSenses([chatSense(bus.incoming, computer)], inbox, {
             judgeInput: () => Effect.die(new Error("snap exploded")),
           })
 
           yield* computer.setPower(true)
           yield* computer.discover("chat")
-          yield* chat.say({ from: "Nova", text: "are you there?" })
+          yield* bus.send({ from: "Nova", text: "are you there?" })
           return yield* inbox.take()
         }),
       ),
