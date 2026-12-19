@@ -45,7 +45,9 @@ truth.
 - **Agent engine:** OpenCode embedded in-process - `@opencode/sdk` (Promise) via
   `@opencode/sdk/effect` (Effect-native flavor), with Vigil implemented as an
   `@opencode/plugin` (Effect flavor: `@opencode/plugin/effect`).
-- **Models:** SubQ Savant 1.4 and SubQ Snap 1.3 via `https://api.subq.ai/v1`.
+- **Models:** SubQ Savant 1.4 and SubQ Snap 1.3 via the `subq-alt` OpenCode
+  provider (API key from `SUBQ_API_KEY_ALT` in the environment) at
+  `https://api.subq.ai/v1`.
 - **No TUI** (decided 2026-12-19): the embedded host opens no HTTP listener, so
   no TUI/desktop/web client can attach. Observation is CLI logs only.
 

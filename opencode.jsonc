@@ -1,10 +1,10 @@
 {
   "$schema": "https://opencode.ai/config.json",
-  "model": "subq/subq-savant-1.4",
+  "model": "subq-alt/subq-savant-1.4",
   "providers": {
-    "subq": {
-      "name": "SubQ",
-      "env": ["SUBQ_API_KEY"],
+    "subq-alt": {
+      "name": "SubQ (alt)",
+      "env": ["SUBQ_API_KEY_ALT"],
       "package": "@opencode/ai/providers/openai-compatible",
       "settings": {
         "baseURL": "https://api.subq.ai/v1"
