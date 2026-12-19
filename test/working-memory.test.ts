@@ -86,3 +86,15 @@ describe("working memory: what I wake up already perceiving", () => {
     expect(ids).toHaveLength(1)
   })
 })
+
+describe("working memory: how I feel right now", () => {
+  test("each drive is shown with its level and a felt word, and the loudest is named", () => {
+    const text = renderWorkingMemory(assemble(makeMemory({ now: () => NOW })))
+
+    expect(text).toContain("## How I feel right now")
+    expect(text).toContain("curiosity 0.70 (aching)")
+    expect(text).toContain("energy 0.90 (burning)")
+    expect(text).toContain("social 0.20 (quiet)")
+    expect(text).toContain("What pulls at me most: energy.")
+  })
+})
