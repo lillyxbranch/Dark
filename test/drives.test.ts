@@ -156,3 +156,13 @@ describe("drives: valence, how it felt", () => {
     expect(valenceOf(sated, screaming)).toBeGreaterThanOrEqual(-1)
   })
 })
+
+describe("drives: a broken clock never breaks the feeling", () => {
+  test("an unreadable elapsed time is treated as no time at all", () => {
+    expect(drift(levels(), Number.NaN)).toEqual(base)
+    expect(drift(levels(), Number.POSITIVE_INFINITY)).toEqual(DRIVE_NAMES.reduce(
+      (all, name) => ({ ...all, [name]: 1 }),
+      {} as DriveLevels,
+    ))
+  })
+})

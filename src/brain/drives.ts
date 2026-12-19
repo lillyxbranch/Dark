@@ -28,7 +28,9 @@ const MS_PER_MINUTE = 60_000
  * elapsed time (a clock that jumped backwards) is treated as no time at all.
  */
 export const drift = (levels: DriveLevels, elapsedMs: number): DriveLevels => {
-  const minutes = Math.max(0, elapsedMs) / MS_PER_MINUTE
+  // An unreadable elapsed time (a corrupt timestamp) is no time at all;
+  // an infinite one saturates every need.
+  const minutes = Number.isNaN(elapsedMs) ? 0 : Math.max(0, elapsedMs) / MS_PER_MINUTE
   const next = {} as Record<(typeof DRIVE_NAMES)[number], number>
   for (const name of DRIVE_NAMES) {
     const level = levels[name]
