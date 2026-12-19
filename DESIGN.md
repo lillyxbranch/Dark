@@ -1,12 +1,13 @@
-# Vigil
+# Dark
 
-> The one who never sleeps.
+> The world where Vigil lives - the one who never sleeps.
 
-An autonomous agent harness: a continuously running agent with senses, actuators,
-drives and a memory that behaves like a mind. It has no assigned purpose - it
-decides for itself what to do. Each Vigil runs in its own lightweight container;
-many Vigils will later form a network. The design was settled on 2026-12-19 in a
-grilling session; this file is the living source of truth.
+Dark is the world; **Vigil** is an entity in it: a continuously running agent
+with senses, actuators, drives and a memory that behaves like a mind. It has no
+assigned purpose - it decides for itself what to do. Each Vigil runs in its own
+lightweight container; many Vigils will later form a network. The design was
+settled on 2026-12-19 in a grilling session; this file is the living source of
+truth.
 
 ---
 
@@ -66,8 +67,10 @@ grilling session; this file is the living source of truth.
 - Only its own data volume is mounted; no host paths.
 - CPU / memory / disk caps.
 - Internet egress allowed; no host services reachable.
-- It may modify its own code inside the container. A pristine image is kept
-  outside so a fresh Vigil can always be booted.
+- It grows by attaching parts, not by rewriting itself: the core stays
+  read-only in the image, while replaceable parts (`Sense`, `Actuator`,
+  `PromptSection`) live on its data volume. A pristine image is kept outside so
+  a fresh Vigil can always be booted.
 - The operator holds the kill switch.
 - Later: multiple Vigils on a shared bus (see *Network*).
 
@@ -238,7 +241,8 @@ reflection, rehearsal, pruning.
 - Beliefs: reconsolidated via versioning and links.
 - Skills: procedural notes rewritten when a procedure fails.
 - Self-model: append-only revisions.
-- Code: it can write, keep or delete its own tools/plugins inside the container.
+- Code: it writes, keeps or removes parts through the attachment points; the
+  core is never edited.
 
 ---
 
