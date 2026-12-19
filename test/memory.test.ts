@@ -46,3 +46,77 @@ describe("memory: notes", () => {
     expect(memory.recall("Vigil", 10).map((hit) => hit.id)).not.toContain(first.id)
   })
 })
+
+describe("memory: touch", () => {
+  test("touching a fading memory strengthens it and brings it back to the front", () => {
+    let at = new Date("2026-12-01T12:00:00.000Z")
+    const memory = makeMemory({ now: () => at })
+    const old = memory.writeEpisode({ summary: "volcano old", importance: 5 })
+    at = new Date("2026-12-19T12:00:00.000Z")
+    memory.writeEpisode({ summary: "volcano fresh", importance: 5 })
+
+    expect(memory.recall("volcano", 5)[0]?.id).not.toBe(old.id)
+
+    const touched = memory.touch(old.id)
+    if (touched?.type !== "episode") throw new Error("expected an episode")
+    expect(touched.accessCount).toBe(1)
+    expect(memory.recall("volcano", 5)[0]?.id).toBe(old.id)
+  })
+
+  test("strength gains diminish with each touch", () => {
+    const memory = makeMemory()
+    const episode = memory.writeEpisode({ summary: "volcano", importance: 5 })
+    const first = memory.touch(episode.id)
+    const second = memory.touch(episode.id)
+    if (first?.type !== "episode" || second?.type !== "episode") throw new Error("expected episodes")
+
+    const firstGain = first.strength - episode.strength
+    const secondGain = second.strength - first.strength
+    expect(firstGain).toBeGreaterThan(0)
+    expect(secondGain).toBeGreaterThan(0)
+    expect(secondGain).toBeLessThan(firstGain)
+  })
+
+  test("touching an unknown memory is a no-op", () => {
+    const memory = makeMemory()
+    expect(memory.touch("episode:999")).toBeNull()
+  })
+})
+
+describe("memory: threads", () => {
+  test("open loops are the unfinished threads, most recently touched first", () => {
+    let at = new Date("2026-12-19T10:00:00.000Z")
+    const memory = makeMemory({ now: () => at })
+    const inbox = memory.openThread({ title: "watch the inbox" })
+    at = new Date("2026-12-19T11:00:00.000Z")
+    const volcano = memory.openThread({ title: "understand the volcano" })
+
+    expect(memory.openLoops().map((thread) => thread.id)).toEqual([volcano.id, inbox.id])
+
+    memory.updateThread(volcano.id, { status: "done" })
+    expect(memory.openLoops().map((thread) => thread.id)).toEqual([inbox.id])
+  })
+
+  test("a thread carries its summary and updates as work continues", () => {
+    const memory = makeMemory()
+    const thread = memory.openThread({ title: "watch the inbox" })
+    expect(thread.status).toBe("open")
+
+    const updated = memory.updateThread(thread.id, { summary: "read three notes" })
+    expect(updated?.summary).toBe("read three notes")
+    expect(memory.openLoops()[0]?.summary).toBe("read three notes")
+  })
+
+  test("touching a thread moves it to the front of the open loops", () => {
+    let at = new Date("2026-12-19T10:00:00.000Z")
+    const memory = makeMemory({ now: () => at })
+    const first = memory.openThread({ title: "first" })
+    at = new Date("2026-12-19T11:00:00.000Z")
+    memory.openThread({ title: "second" })
+
+    at = new Date("2026-12-19T12:00:00.000Z")
+    const touched = memory.touch(first.id)
+    expect(touched?.type).toBe("thread")
+    expect(memory.openLoops()[0]?.id).toBe(first.id)
+  })
+})

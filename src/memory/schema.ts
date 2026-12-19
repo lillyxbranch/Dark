@@ -83,6 +83,18 @@ const migrations: readonly (readonly string[])[] = [
      )`,
     `CREATE INDEX links_to ON links(to_id)`,
   ],
+  // v3: threads - the open loops that persist intention across ticks.
+  [
+    `CREATE TABLE threads (
+       id INTEGER PRIMARY KEY,
+       title TEXT NOT NULL,
+       status TEXT NOT NULL DEFAULT 'open',
+       summary TEXT NOT NULL DEFAULT '',
+       created TEXT NOT NULL,
+       last_touched TEXT NOT NULL
+     )`,
+    `CREATE INDEX threads_status ON threads(status, last_touched)`,
+  ],
 ]
 
 /** Open (or create) a memory database and bring its schema up to date. */

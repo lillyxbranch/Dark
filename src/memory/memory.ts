@@ -80,6 +80,33 @@ export interface Link {
   readonly rel: string
 }
 
+export type ThreadStatus = "open" | "done" | "abandoned"
+
+export interface ThreadInput {
+  readonly title: string
+  readonly summary?: string
+}
+
+export interface ThreadPatch {
+  readonly title?: string
+  readonly summary?: string
+  readonly status?: ThreadStatus
+}
+
+/** One open loop: a goal or intention that outlives a single tick. */
+export interface Thread {
+  readonly id: MemoryId
+  readonly type: "thread"
+  readonly title: string
+  readonly status: ThreadStatus
+  readonly summary: string
+  readonly createdAt: string
+  readonly lastTouched: string
+}
+
+/** What `touch` hands back: the strengthened memory itself. */
+export type TouchedMemory = Episode | Note | Thread
+
 export interface EntityMemory {
   readonly entity: string
   /** The current belief(s) about the entity. */
@@ -102,8 +129,12 @@ export interface MemoryOptions {
 export interface Memory {
   readonly writeEpisode: (input: EpisodeInput) => Episode
   readonly writeNote: (input: NoteInput) => Note
+  readonly openThread: (input: ThreadInput) => Thread
+  readonly updateThread: (id: MemoryId, patch: ThreadPatch) => Thread | null
   readonly rememberAbout: (entity: string) => EntityMemory
   readonly recall: (query: string, k: number) => readonly RecallHit[]
+  readonly openLoops: () => readonly Thread[]
+  readonly touch: (id: MemoryId) => TouchedMemory | null
   readonly close: () => void
 }
 
@@ -134,6 +165,15 @@ interface NoteRow {
   readonly source_ids: string
   readonly access_count: number
   readonly last_access: string
+}
+
+interface ThreadRow {
+  readonly id: number
+  readonly title: string
+  readonly status: ThreadStatus
+  readonly summary: string
+  readonly created: string
+  readonly last_touched: string
 }
 
 const clamp = (value: number, min: number, max: number): number => Math.min(max, Math.max(min, value))
@@ -180,11 +220,33 @@ const toNote = (row: NoteRow): Note => ({
   sourceIds: JSON.parse(row.source_ids) as MemoryId[],
 })
 
+const toThread = (row: ThreadRow): Thread => ({
+  id: `thread:${row.id}`,
+  type: "thread",
+  title: row.title,
+  status: row.status,
+  summary: row.summary,
+  createdAt: row.created,
+  lastTouched: row.last_touched,
+})
+
 /** Turn free text into a safe FTS5 MATCH expression (any term may match). */
 export const toFtsQuery = (query: string): string | null => {
   const terms = query.match(/[\p{L}\p{N}_]+/gu)
   if (terms === null || terms.length === 0) return null
   return terms.map((term) => `"${term}"`).join(" OR ")
+}
+
+interface ParsedMemoryId {
+  readonly type: "episode" | "note" | "thread"
+  readonly rowId: number
+}
+
+/** Split a public memory id like `episode:12` back into table and row. */
+export const parseMemoryId = (id: MemoryId): ParsedMemoryId | null => {
+  const match = /^(episode|note|thread):(\d+)$/.exec(id)
+  if (match === null) return null
+  return { type: match[1] as ParsedMemoryId["type"], rowId: Number(match[2]) }
 }
 
 export const makeMemory = (options: MemoryOptions = {}): Memory => {
@@ -227,6 +289,33 @@ export const makeMemory = (options: MemoryOptions = {}): Memory => {
        OR to_id IN (SELECT 'note:' || id FROM notes WHERE subject = ?)
     ORDER BY from_id, to_id, rel
   `)
+  // Strengthening with diminishing returns: each touch gains a smaller share
+  // of what is left to gain, and harder-won strength makes decay slower.
+  const touchEpisode = db.prepare(`
+    UPDATE episodes
+    SET access_count = access_count + 1, last_access = ?,
+        strength = strength + (1 - strength) / (2 + access_count)
+    WHERE id = ? RETURNING *
+  `)
+  const touchNote = db.prepare(`
+    UPDATE notes
+    SET access_count = access_count + 1, last_access = ?,
+        strength = strength + (1 - strength) / (2 + access_count)
+    WHERE id = ? RETURNING *
+  `)
+  const insertThread = db.prepare(`
+    INSERT INTO threads (title, status, summary, created, last_touched)
+    VALUES (?, 'open', ?, ?, ?)
+    RETURNING *
+  `)
+  const updateThreadStmt = db.prepare(`
+    UPDATE threads
+    SET title = COALESCE(?, title), summary = COALESCE(?, summary),
+        status = COALESCE(?, status), last_touched = ?
+    WHERE id = ? RETURNING *
+  `)
+  const touchThread = db.prepare(`UPDATE threads SET last_touched = ? WHERE id = ? RETURNING *`)
+  const openThreads = db.prepare(`SELECT * FROM threads WHERE status = 'open' ORDER BY last_touched DESC, id DESC`)
 
   /** Gather every candidate any retrieval method found, fused with RRF. */
   const gatherCandidates = (query: string): Candidate[] => {
@@ -352,6 +441,42 @@ export const makeMemory = (options: MemoryOptions = {}): Memory => {
           score,
         }))
     },
+
+    touch: (id) => {
+      const parsed = parseMemoryId(id)
+      if (parsed === null) return null
+      const at = now().toISOString()
+      if (parsed.type === "episode") {
+        const row = touchEpisode.get(at, parsed.rowId) as EpisodeRow | null
+        return row === null ? null : toEpisode(row)
+      }
+      if (parsed.type === "thread") {
+        const row = touchThread.get(at, parsed.rowId) as ThreadRow | null
+        return row === null ? null : toThread(row)
+      }
+      const row = touchNote.get(at, parsed.rowId) as NoteRow | null
+      return row === null ? null : toNote(row)
+    },
+
+    openThread: (input) => {
+      const at = now().toISOString()
+      return toThread(insertThread.get(input.title, input.summary ?? "", at, at) as ThreadRow)
+    },
+
+    updateThread: (id, patch) => {
+      const parsed = parseMemoryId(id)
+      if (parsed === null || parsed.type !== "thread") return null
+      const row = updateThreadStmt.get(
+        patch.title ?? null,
+        patch.summary ?? null,
+        patch.status ?? null,
+        now().toISOString(),
+        parsed.rowId,
+      ) as ThreadRow | null
+      return row === null ? null : toThread(row)
+    },
+
+    openLoops: () => (openThreads.all() as ThreadRow[]).map(toThread),
 
     close: () => db.close(),
   }
