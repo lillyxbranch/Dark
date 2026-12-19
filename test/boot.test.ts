@@ -48,6 +48,12 @@ test(
     expect(identity?.data.name).toBe("Vigil")
     expect((identity?.data.world as { name?: string } | undefined)?.name).toBe("Dark")
 
+    // Waking reconciled the one life record: a fresh room is born now, first boot.
+    const woke = events.find((event) => event.type === "vigil.woke")
+    expect(woke?.data.firstBoot).toBe(true)
+    expect(woke?.data.boots).toBe(1)
+    expect(woke?.data.missedBeats).toBe(0)
+
     const bootstrapEvent = events.find((event) => event.type === "vigil.bootstrap")
     expect(bootstrapEvent?.data).toEqual({ memory: "empty", goals: 0 })
 

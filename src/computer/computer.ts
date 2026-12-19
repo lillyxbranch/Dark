@@ -1,0 +1,209 @@
+import { Data, Effect } from "effect"
+import {
+  booleanField,
+  describeApp,
+  ok,
+  refuse,
+  type App,
+  type AppName,
+  type CallRecord,
+  type ToolContext,
+  type ToolDefinition,
+  type ToolResult,
+  type WorldTime,
+} from "./app"
+
+/**
+ * The computer: one machine, its apps, and what of it I have discovered.
+ *
+ * At boot it is off and the only interface is its power toggle. Powering it on
+ * reveals the installed apps and registers their tools; powering it off takes
+ * the tools away without unlearning them. Access and notifications are mine to
+ * toggle once it is on. Every call - taken or refused - is reported, and a call
+ * is interrupted the moment it is cancelled.
+ */
+
+export interface ComputerCall {
+  readonly id: string
+  readonly name: string
+  readonly input: unknown
+}
+
+export type ComputerFailureReason = "unknown-tool" | "cancelled"
+
+export class ComputerError extends Data.TaggedError("ComputerError")<{
+  readonly reason: ComputerFailureReason
+  readonly message: string
+}> {}
+
+export interface Computer {
+  readonly power: () => boolean
+  readonly access: () => boolean
+  readonly notifications: () => boolean
+  /** Apps whose existence I have learned, whether or not the computer is on. */
+  readonly discovered: () => readonly AppName[]
+  /** The tools registered right now - the whole of what I could call this beat. */
+  readonly tools: () => readonly ToolDefinition[]
+  readonly invoke: (call: ComputerCall, context: ToolContext) => Effect.Effect<ToolResult, ComputerError>
+  /** The `## Your computer` section: discovered state, never a code constant. */
+  readonly prompt: (at: WorldTime) => string
+  /** Bumps whenever the registered tool set changes, so a host knows to reload. */
+  readonly revision: () => number
+}
+
+export interface ComputerOptions {
+  /** The apps installed in this computer, toggles aside. */
+  readonly apps?: readonly App[]
+  readonly onCall?: (record: CallRecord) => void
+}
+
+export const makeComputer = (options: ComputerOptions = {}): Computer => {
+  const apps = options.apps ?? []
+  let powered = false
+  let access = true
+  let notifications = false
+  let revision = 0
+  const discovered = new Set<AppName>()
+
+  const powerTool: ToolDefinition = {
+    name: "computer.power",
+    description: "Turn the computer on or off. Nothing else exists until it is on.",
+    fields: [{ name: "on", type: "boolean", description: "true to turn it on, false to turn it off.", required: true }],
+    handler: (input) =>
+      Effect.sync(() => {
+        const on = booleanField(input, "on")
+        if (on === undefined) return refuse("Tell me whether to turn it on: on is true or false.")
+        if (on === powered) return refuse(powered ? "The computer is already on." : "The computer is already off.")
+        powered = on
+        revision += 1
+        if (on) {
+          for (const app of apps) discovered.add(app.name)
+          return ok(`The computer hums to life. I can see: ${apps.map((app) => app.name).join(", ")}.`)
+        }
+        return ok("The screen goes dark.")
+      }),
+  }
+
+  const accessTool: ToolDefinition = {
+    name: "computer.access",
+    description: "Decide whether I am letting myself use the computer's apps.",
+    fields: [{ name: "on", type: "boolean", description: "true to allow myself access, false to forbid it.", required: true }],
+    handler: (input) =>
+      Effect.sync(() => {
+        const on = booleanField(input, "on")
+        if (on === undefined) return refuse("Tell me whether to allow access: on is true or false.")
+        if (on === access) return refuse(access ? "I already have access." : "I already denied myself access.")
+        access = on
+        return ok(access ? "I let myself use the computer." : "I stop myself from using the computer.")
+      }),
+  }
+
+  const notificationsTool: ToolDefinition = {
+    name: "computer.notifications",
+    description: "Turn the computer's announcements on or off.",
+    fields: [{ name: "on", type: "boolean", description: "true to hear announcements, false to stay quiet.", required: true }],
+    handler: (input) =>
+      Effect.sync(() => {
+        const on = booleanField(input, "on")
+        if (on === undefined) return refuse("Tell me whether to want notifications: on is true or false.")
+        if (on === notifications) return refuse(notifications ? "Notifications are already on." : "Notifications are already off.")
+        notifications = on
+        return ok(notifications ? "I will hear the computer now." : "I turn the computer's voice down.")
+      }),
+  }
+
+  /** Every tool registered at this instant, in discovery order. */
+  const all = (): ToolDefinition[] => {
+    const registered: ToolDefinition[] = [powerTool]
+    if (!powered) return registered
+    registered.push(accessTool, notificationsTool, helpTool)
+    for (const app of apps) {
+      if (discovered.has(app.name)) registered.push(...app.tools)
+    }
+    return registered
+  }
+
+  const helpTool: ToolDefinition = {
+    name: "computer.help",
+    description: "What the computer can do.",
+    handler: () =>
+      Effect.sync(() =>
+        ok(
+          describeApp({
+            name: "computer",
+            summary: "the machine in front of me",
+            tools: all().filter((tool) => tool.name.startsWith("computer.")),
+          }),
+        ),
+      ),
+  }
+
+  /** The `## Your computer` section: what is discovered right now, never a code constant. */
+  const prompt = (at: WorldTime): string => {
+    const lines: string[] = ["## Your computer"]
+    if (!powered) {
+      lines.push("There is a computer in front of me. It is off.")
+      return lines.join("\n")
+    }
+    lines.push("There is a computer in front of me. It is on.")
+    lines.push(access ? "It is mine to use." : "My access to it is off.")
+    const known = apps.filter((app) => discovered.has(app.name))
+    if (known.length > 0) {
+      lines.push("Its apps:", ...known.map((app) => `- ${app.name}: ${app.summary}`))
+    }
+    lines.push(`Notifications are ${notifications ? "on" : "off"}.`)
+    const capacity = known.flatMap((app) => (app.capacity === undefined ? [] : [app.capacity(at)]))
+    if (capacity.length > 0) lines.push("What is left:", ...capacity.map((line) => `- ${line}`))
+    return lines.join("\n")
+  }
+
+  return {
+    power: () => powered,
+    access: () => access,
+    notifications: () => notifications,
+    discovered: () => [...discovered],
+    tools: all,
+    prompt,
+    revision: () => revision,
+
+    invoke: (call, context) =>
+      Effect.gen(function* () {
+        const tool = all().find((candidate) => candidate.name === call.name)
+        if (tool === undefined) {
+          return yield* new ComputerError({
+            reason: "unknown-tool",
+            message: `There is no tool named "${call.name}".`,
+          })
+        }
+
+        // The toggles stay reachable even when I deny myself access; the apps do not.
+        if (!call.name.startsWith("computer.") && !access) {
+          const result = refuse("My access to the computer is off; I am not using it right now.")
+          options.onCall?.({ name: call.name, input: call.input, ok: false, content: result.content })
+          return result
+        }
+
+        const work = tool.handler(call.input, context)
+        const guarded =
+          context.cancel === undefined
+            ? work
+            : Effect.raceFirst(
+                work,
+                context.cancel.pipe(
+                  Effect.andThen(
+                    Effect.fail(new ComputerError({ reason: "cancelled", message: "The call was stopped." })),
+                  ),
+                ),
+              )
+
+        const log = (ok: boolean, content: string) =>
+          Effect.sync(() => options.onCall?.({ name: call.name, input: call.input, ok, content }))
+
+        return yield* guarded.pipe(
+          Effect.tap((result) => log(result.isError !== true, result.content)),
+          Effect.tapError((error) => log(false, error.message)),
+          Effect.onInterrupt(() => log(false, "interrupted")),
+        )
+      }),
+  }
+}

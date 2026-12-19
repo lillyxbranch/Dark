@@ -1,0 +1,85 @@
+import { describe, expect, test } from "bun:test"
+import { Effect } from "effect"
+import { makeMemory } from "../src/memory/memory"
+import { sleepModelFrom } from "../src/sleep/model"
+import { parseExtractedNotes, parseReflection } from "../src/sleep/prompts"
+
+const NOW = new Date("2026-12-19T23:00:00.000Z")
+
+describe("sleep: parsing what the model hands back", () => {
+  test("extracted notes survive fences and junk, and malformed entries are dropped", () => {
+    const text = [
+      "Here is what I keep:",
+      "```json",
+      JSON.stringify([
+        { kind: "fact", subject: "the lamp", text: "The lamp is dim." },
+        { kind: "reflection", subject: "evenings", text: "Evenings feel longer now." },
+        { kind: "skill", subject: "nope", text: "Not a sleep kind." },
+        { kind: "fact", subject: "", text: "No subject." },
+        { kind: "fact", subject: "empty", text: "   " },
+        "not an object",
+      ]),
+      "```",
+    ].join("\n")
+
+    expect(parseExtractedNotes(text)).toEqual([
+      { kind: "fact", subject: "the lamp", text: "The lamp is dim." },
+      { kind: "reflection", subject: "evenings", text: "Evenings feel longer now." },
+    ])
+  })
+
+  test("nothing to keep parses as nothing", () => {
+    expect(parseExtractedNotes("[]")).toEqual([])
+    expect(parseExtractedNotes("I found nothing durable.")).toEqual([])
+    expect(parseExtractedNotes("[{broken")).toEqual([])
+  })
+
+  test("a reflection is trimmed text, and NONE means nothing surfaced", () => {
+    expect(parseReflection("  I keep circling the lamp.  ")).toBe("I keep circling the lamp.")
+    expect(parseReflection("NONE")).toBeNull()
+    expect(parseReflection("none")).toBeNull()
+    expect(parseReflection("   ")).toBeNull()
+  })
+})
+
+describe("sleep: the model adapter", () => {
+  test("each kind of sleep work becomes one generation, parsed on the way back", async () => {
+    const prompts: string[] = []
+    const answers = [
+      "A quiet day: the lamp, then the road.",
+      JSON.stringify([{ kind: "fact", subject: "the lamp", text: "The lamp is dim." }]),
+      "Lamp, road.",
+      "I keep returning to the lamp.",
+    ]
+    const model = sleepModelFrom((prompt) => {
+      prompts.push(prompt)
+      return Effect.succeed(answers[prompts.length - 1] ?? "")
+    })
+    const mind = makeMemory({ now: () => NOW })
+    mind.writeEpisode({ summary: "I found the lamp.", ts: "2026-12-19T08:00:00.000Z" })
+    const [episode] = mind.episodesOfDay("2026-12-19")
+    if (episode === undefined) throw new Error("expected an episode")
+    const [fading] = mind.fadingMemories(1)
+    if (fading === undefined) throw new Error("expected a fading memory")
+
+    const page = await Effect.runPromise(model.dayPage({ day: "2026-12-19", episodes: [episode] }))
+    const notes = await Effect.runPromise(model.extract([episode]))
+    const gist = await Effect.runPromise(model.gist(fading))
+    const reflection = await Effect.runPromise(
+      model.reflect([{ day: "2026-12-19", page: "A quiet day.", episodeCount: 1, consolidatedAt: null }]),
+    )
+
+    expect(page).toContain("A quiet day")
+    expect(notes).toEqual([{ kind: "fact", subject: "the lamp", text: "The lamp is dim." }])
+    expect(gist).toBe("Lamp, road.")
+    expect(reflection).toBe("I keep returning to the lamp.")
+
+    // Each generation carries the material it reasons over.
+    expect(prompts[0]).toContain("2026-12-19")
+    expect(prompts[0]).toContain("I found the lamp.")
+    expect(prompts[1]).toContain("I found the lamp.")
+    expect(prompts[1]).toContain("JSON")
+    expect(prompts[2]).toContain("I found the lamp.")
+    expect(prompts[3]).toContain("A quiet day.")
+  })
+})

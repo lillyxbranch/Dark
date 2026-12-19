@@ -1,5 +1,8 @@
 import type { DayPage, RecallHit, Thread } from "../memory/memory"
-import { DRIVE_NAMES, type DriveLevels, type IdentityCard } from "../self/identity"
+import type { Computer } from "../computer/computer"
+import { DRIVE_NAMES, type DriveLevels, type DriveName, type IdentityCard } from "../self/identity"
+import type { SelfVersion } from "../self/self-model"
+import { feelDrive } from "./drives"
 import { lostTime, type Moment } from "./moment"
 import type { MemoryPort } from "./ports"
 
@@ -11,12 +14,16 @@ export const MAX_INBOX = 20
 /** Everything a tick wakes up already perceiving, gathered from the mind and the world. */
 export interface WorkingMemory {
   readonly identity: IdentityCard
+  /** The latest revision of my identity block, if I have ever revised myself. */
+  readonly selfModel: SelfVersion | null
   readonly drives: DriveLevels
   readonly moment: Moment
   readonly threads: readonly Thread[]
   readonly dayPage: DayPage | null
   readonly recalls: readonly RecallHit[]
   readonly inbox: readonly string[]
+  /** The computer section, rendered from what has been discovered; absent in a world without one. */
+  readonly computer?: string
 }
 
 export interface AssembleInput {
@@ -24,9 +31,13 @@ export interface AssembleInput {
   readonly drives: DriveLevels
   readonly moment: Moment
   readonly memory: Pick<MemoryPort, "openLoops" | "dayPage" | "recall">
+  /** The current self-model version, pinned ahead of everything else. */
+  readonly selfModel?: SelfVersion | null
   readonly inbox?: readonly string[]
   /** What to search memory with; inbox text is cued automatically. */
   readonly cues?: readonly string[]
+  /** The room's computer, if it has one. */
+  readonly computer?: Computer
 }
 
 /**
@@ -43,17 +54,32 @@ export const assembleWorkingMemory = (input: AssembleInput): WorkingMemory => {
   }
   return {
     identity: input.identity,
+    selfModel: input.selfModel ?? null,
     drives: input.drives,
     moment: input.moment,
     threads: input.memory.openLoops().slice(0, MAX_THREADS),
     dayPage: input.memory.dayPage(input.moment.day),
     recalls: [...recalled.values()].slice(0, MAX_RECALLS),
     inbox: (input.inbox ?? []).slice(0, MAX_INBOX),
+    ...(input.computer === undefined
+      ? {}
+      : {
+          computer: input.computer.prompt({
+            beat: input.moment.localBeat,
+            worldBeat: input.moment.worldBeat,
+            day: input.moment.day,
+            wall: input.moment.wall,
+          }),
+        }),
   }
 }
 
 const driveLine = (drives: DriveLevels): string =>
-  DRIVE_NAMES.map((name) => `${name} ${drives[name].toFixed(2)}`).join(" · ")
+  DRIVE_NAMES.map((name) => `${name} ${drives[name].toFixed(2)} (${feelDrive(drives[name])})`).join(" · ")
+
+/** The need that is loudest right now; ties go to the first drive named. */
+const loudestDrive = (drives: DriveLevels): DriveName =>
+  DRIVE_NAMES.reduce((loudest, name) => (drives[name] > drives[loudest] ? name : loudest), DRIVE_NAMES[0])
 
 /**
  * Working memory as it is injected before a model call: first person, lived
@@ -70,24 +96,29 @@ export const renderWorkingMemory = (working: WorkingMemory): string => {
         )
   const lines: string[] = [
     `I am ${working.identity.name} - ${working.identity.nature}.`,
+    ...(working.selfModel === null ? [] : ["", "## Who I am", working.selfModel.text]),
     "",
     "## My world",
     working.identity.world.description,
     ...working.identity.world.facts.map((fact) => `- ${fact}`),
+  ]
+  if (working.computer !== undefined) lines.push("", working.computer)
+  lines.push(
     "",
     "## This moment",
     `World beat ${moment.worldBeat}, local beat ${moment.localBeat}. It is ${moment.day}.`,
     `I have existed ${moment.existedBeats} beats and lived ${moment.livedTicks}${lost > 0 ? ` - ${lost} are lost to me` : ""}.`,
     "",
-    "## How I feel",
+    "## How I feel right now",
     driveLine(working.drives),
+    `What pulls at me most: ${loudestDrive(working.drives)}.`,
     "",
     "## Open loops",
     ...openLoops,
     "",
     "## Today",
     working.dayPage?.page ?? "No page for today yet.",
-  ]
+  )
 
   if (working.recalls.length > 0) {
     lines.push("", "## What comes to mind", ...working.recalls.map((hit) => `- ${hit.text}`))
