@@ -373,9 +373,10 @@ life(born_at, world_beats, lived_ticks, boots)      -- age
 ```
 
 **Write path, every tick:** assemble working memory → act → append *at most one*
-episode if the tick crossed a salience threshold (importance 1-10, embedded,
-day-tagged) → new beliefs become notes → recalled memories get `strength`
-reinforced with diminishing returns → update touched threads. Quiet ticks write
+episode from rest's journal (importance 1-10, embedded, day-tagged) → new
+beliefs become notes → recalled memories get `strength` reinforced with
+diminishing returns → update touched threads. A rest without its journal is
+refused, so a lived tick always writes its one episode; a failed tick writes
 nothing.
 
 **Consolidation ("sleep"):**
