@@ -1,0 +1,6 @@
+node_modules/
+.scratch/
+*.sqlite
+*.sqlite-*
+*.db
+vigil.db*
