@@ -2,14 +2,26 @@ import { Plugin, Tool } from "@opencode/plugin/effect"
 import { Cause, Deferred, type Duration, Effect, Ref, Schema, type Scope, Stream } from "effect"
 import { join } from "node:path"
 import { heartbeat } from "../brain/heartbeat"
+import { makeInbox } from "../brain/inbox"
 import { momentAt } from "../brain/moment"
 import { TickError, type Clock, type Model, type ToolExecute, type World } from "../brain/ports"
+import {
+  chatSense,
+  orderStatusSense,
+  perceivedText,
+  startSenses,
+  type PerceivedInput,
+} from "../brain/senses"
 import { defaultTickLimits, runTick, type TickLimits } from "../brain/tick"
 import { REST_TOOL_NAME, restTool } from "../brain/tools"
+import { MAX_INBOX } from "../brain/working-memory"
 import type { EventLog } from "../logging/event-log"
 import { makeMemory, type Memory } from "../memory/memory"
 import { pinVigilModel } from "../models/model"
 import { bootstrap } from "../self/identity"
+import { makeChat } from "../world/chat"
+import { makeComputer } from "../world/computer"
+import { makeOrderStatusFeed } from "../world/orders"
 
 /** The one plugin a Vigil boots with. */
 export const VIGIL_PLUGIN_ID = "vigil"
@@ -105,6 +117,19 @@ export const makeVigilPlugin = (log: EventLog, options: VigilPluginOptions = {})
               return momentAt({ worldBeat: beat, localBeat: beat, wall: now })
             }),
         }
+
+        // The computer starts off with no app discovered and notifications
+        // off; the senses below hear nothing from an app until Vigil has
+        // powered the computer on, discovered it, and (for order status)
+        // chosen to be notified. The clock is not here: every tick carries it.
+        const computer = yield* makeComputer()
+        const chat = yield* makeChat()
+        const orders = yield* makeOrderStatusFeed()
+        const inbox = yield* makeInbox<PerceivedInput>()
+        yield* startSenses(
+          [chatSense(chat.incoming, computer), orderStatusSense(orders.changes, computer)],
+          inbox,
+        )
 
         // One persistent session for the whole life of the process.
         const session = yield* ctx.session.create({ title: "Vigil", location: ctx.location }).pipe(
@@ -230,9 +255,19 @@ export const makeVigilPlugin = (log: EventLog, options: VigilPluginOptions = {})
             }),
         }
 
-        const tick = runTick({}, { model, memory, world, clock }, options.limits ?? defaultTickLimits).pipe(
-          Effect.tap((outcome) =>
-            Effect.sync(() =>
+        const tick = (inputs: readonly PerceivedInput[]) =>
+          Effect.gen(function* () {
+            yield* Effect.sync(() => {
+              for (const input of inputs) {
+                log.emit({ type: "vigil.input", source: "vigil", data: { sense: input.sense, text: input.text } })
+              }
+            })
+            const outcome = yield* runTick(
+              { inbox: inputs.map(perceivedText) },
+              { model, memory, world, clock },
+              options.limits ?? defaultTickLimits,
+            )
+            yield* Effect.sync(() =>
               log.emit({
                 type: "vigil.tick",
                 source: "vigil",
@@ -243,12 +278,15 @@ export const makeVigilPlugin = (log: EventLog, options: VigilPluginOptions = {})
                   thread: outcome.thread?.id ?? null,
                 },
               }),
-            ),
-          ),
-        )
+            )
+          })
 
         yield* heartbeat({
           interval: options.interval ?? HEARTBEAT_INTERVAL,
+          inbox,
+          // Working memory carries at most this many inputs; the rest stay in
+          // the inbox and wake the next tick immediately.
+          maxInputsPerTick: MAX_INBOX,
           tick,
           onError: (cause) =>
             Effect.sync(() =>
