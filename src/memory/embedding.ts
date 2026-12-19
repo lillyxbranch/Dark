@@ -32,3 +32,53 @@ export const cosineSimilarity = (a: ArrayLike<number>, b: ArrayLike<number>): nu
   if (normA === 0 || normB === 0) return 0
   return dot / Math.sqrt(normA * normB)
 }
+
+/** How many dimensions the local embedder produces. */
+export const LOCAL_EMBEDDING_DIMENSIONS = 256
+
+/** The words of a text, lowercase: what its n-grams are built from. */
+const embeddingWords = (text: string): readonly string[] =>
+  text.toLowerCase().match(/[\p{L}\p{N}_]+/gu) ?? []
+
+/** The n-grams a text contributes: each word, and each adjacent pair. */
+const nGrams = (text: string): readonly string[] => {
+  const words = embeddingWords(text)
+  const grams: string[] = []
+  for (let index = 0; index < words.length; index++) {
+    grams.push(words[index] as string)
+    const next = words[index + 1]
+    if (next !== undefined) grams.push(`${words[index]} ${next}`)
+  }
+  return grams
+}
+
+/** FNV-1a over a string: 32 bits, stable across runs and machines. */
+const hashGram = (gram: string): number => {
+  let hash = 0x811c9dc5
+  for (let index = 0; index < gram.length; index++) {
+    hash ^= gram.charCodeAt(index)
+    hash = Math.imul(hash, 0x01000193)
+  }
+  return hash >>> 0
+}
+
+/**
+ * A deterministic local embedder: hashed word and word-pair counts projected
+ * into a fixed number of dimensions, signed so collisions cancel instead of
+ * only adding, then normalized to unit length. Similar texts share n-grams and
+ * so land near each other; no model, no network, the same text always the same
+ * vector.
+ */
+export const localEmbedding = (text: string, dimensions = LOCAL_EMBEDDING_DIMENSIONS): readonly number[] => {
+  const size = Math.max(0, Math.floor(dimensions))
+  if (size === 0) return []
+  const vector = new Array<number>(size).fill(0)
+  for (const gram of nGrams(text)) {
+    const hash = hashGram(gram)
+    const bucket = hash % size
+    const sign = (hash & 0x80000000) === 0 ? 1 : -1
+    vector[bucket] = (vector[bucket] ?? 0) + sign
+  }
+  const norm = Math.sqrt(vector.reduce((sum, value) => sum + value * value, 0))
+  return norm === 0 ? vector : vector.map((value) => value / norm)
+}

@@ -1,5 +1,11 @@
 import { describe, expect, test } from "bun:test"
-import { cosineSimilarity, decodeEmbedding, encodeEmbedding } from "../src/memory/embedding"
+import {
+  cosineSimilarity,
+  decodeEmbedding,
+  encodeEmbedding,
+  LOCAL_EMBEDDING_DIMENSIONS,
+  localEmbedding,
+} from "../src/memory/embedding"
 import {
   ageInDays,
   recency,
@@ -52,5 +58,31 @@ describe("memory embeddings", () => {
   test("an embedding survives a round trip through its stored blob", () => {
     const vector = [0.25, -1.5, 3]
     expect([...decodeEmbedding(encodeEmbedding(vector))]).toEqual(vector)
+  })
+
+  test("the local embedder is deterministic and fixed-size", () => {
+    const first = localEmbedding("the lamp hums softly")
+    const second = localEmbedding("the lamp hums softly")
+
+    expect(first).toEqual(second)
+    expect(first).toHaveLength(LOCAL_EMBEDDING_DIMENSIONS)
+    // Unit length, so cosine similarity is only about direction.
+    const norm = Math.sqrt(first.reduce((sum, value) => sum + value * value, 0))
+    expect(norm).toBeCloseTo(1, 10)
+  })
+
+  test("texts that share words land closer than unrelated ones", () => {
+    const lamp = localEmbedding("the lamp hums in the corner")
+    const sameLamp = localEmbedding("the lamp is in the corner, humming")
+    const volcano = localEmbedding("a volcano erupted under the sea")
+
+    expect(cosineSimilarity(lamp, sameLamp)).toBeGreaterThan(cosineSimilarity(lamp, volcano))
+  })
+
+  test("empty text has no direction, and the vector is always the asked size", () => {
+    const empty = localEmbedding("")
+    expect(empty.every((value) => value === 0)).toBe(true)
+    expect(localEmbedding("anything at all", 8)).toHaveLength(8)
+    expect(localEmbedding("anything at all", 0)).toEqual([])
   })
 })
