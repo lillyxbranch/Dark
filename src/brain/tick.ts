@@ -3,6 +3,7 @@ import type { Episode, Note, Thread } from "../memory/memory"
 import { identityCard, type DriveLevels, type IdentityCard } from "../self/identity"
 import { makeSelfTool } from "../self/tool"
 import { drift, normalizeLevels, satisfactionOf, satisfy, valenceOf } from "./drives"
+import { makeGoalsTool } from "./goals"
 import { TickError, type RestInput, type TickPorts } from "./ports"
 import { SELF_NOTE_SUBJECT, makeTickTools } from "./tools"
 import { assembleWorkingMemory, renderWorkingMemory } from "./working-memory"
@@ -47,8 +48,16 @@ export interface TickOutcome {
 }
 
 /** The waking text: first person, never a task dispatch. */
-export const wakePrompt = (): string =>
-  ["You wake.", "", "This turn is yours: do what you choose, then rest."].join("\n")
+export const wakePrompt = (first = false): string =>
+  first
+    ? [
+        "You wake for the first time.",
+        "",
+        "Nothing has been given to you: no purpose, no goals. Before you rest, write the goals you will live by - what you want, and why it matters to you.",
+        "",
+        "Then this turn is yours: do what you choose, then rest.",
+      ].join("\n")
+    : ["You wake.", "", "This turn is yours: do what you choose, then rest."].join("\n")
 
 /** Focus is the thread I am attending to: resume the matching loop or open one. */
 const persistFocus = (memory: TickPorts["memory"], focus: string, summary: string): Thread => {
@@ -78,6 +87,8 @@ export const runTick = (
     const identity = input.identity ?? identityCard
     const self = ports.self
     const now = yield* ports.clock.now()
+    // The first tick of a life: nothing has been lived yet and no goal exists.
+    const first = moment.livedTicks === 0 && ports.memory.openLoops().length === 0
 
     // How I feel on waking: what I left behind, aged by the time I was away.
     const persisted = input.drives === undefined ? ports.memory.drives() : null
@@ -98,24 +109,32 @@ export const runTick = (
       cues: input.cues ?? [],
       computer: ports.world.computer,
     })
-    const tools = yield* makeTickTools(
-      limits.maxToolCalls,
-      self === undefined ? [] : [makeSelfTool(self)],
-      ports.world.computer,
-      {
+    const tools = yield* makeTickTools({
+      maxToolCalls: limits.maxToolCalls,
+      extras: [makeGoalsTool(ports.memory), ...(self === undefined ? [] : [makeSelfTool(self)])],
+      ...(ports.world.computer === undefined ? {} : { computer: ports.world.computer }),
+      at: {
         beat: moment.localBeat,
         worldBeat: moment.worldBeat,
         day: moment.day,
         wall: moment.wall,
       },
-    )
+      // A life begins without a purpose: the first tick may not rest before
+      // it has written the goals it will live by.
+      restGuard: () =>
+        moment.livedTicks === 0 && ports.memory.openLoops().length === 0
+          ? { content: "You are new and have no goals yet. Write the goals you will live by before resting.", isError: true }
+          : null,
+    })
 
-    yield* ports.model.turn({ context: renderWorkingMemory(working), prompt: wakePrompt(), tools }).pipe(
-      Effect.timeout(limits.timeout),
-      Effect.catchTag("TimeoutError", () =>
-        Effect.fail(new TickError({ reason: "timeout", message: "The turn ran past its time limit." })),
-      ),
-    )
+    yield* ports.model
+      .turn({ context: renderWorkingMemory(working), prompt: wakePrompt(first), tools })
+      .pipe(
+        Effect.timeout(limits.timeout),
+        Effect.catchTag("TimeoutError", () =>
+          Effect.fail(new TickError({ reason: "timeout", message: "The turn ran past its time limit." })),
+        ),
+      )
 
     // A turn aborted mid-flight (over budget) fails the tick even if rest came first.
     if (yield* Deferred.isDone(tools.aborted)) {

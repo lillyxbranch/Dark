@@ -130,7 +130,7 @@ describe("action: the computer as Vigil's hands inside a tick", () => {
     await Effect.runPromise(runTick({}, { ...lived.ports, model }))
 
     const turn = model.turns[0]
-    expect(turn?.tools.specs.map((spec) => spec.name)).toEqual(["rest", "computer.power"])
+    expect(turn?.tools.specs.map((spec) => spec.name)).toEqual(["rest", "goals", "computer.power"])
     expect(turn?.context).toContain("## Your computer")
     expect(turn?.context).toContain("It is off")
   })

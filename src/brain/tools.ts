@@ -26,6 +26,23 @@ export interface TickTool {
   readonly execute: ToolExecute
 }
 
+/** Everything one bounded turn is made of. */
+export interface TickToolsOptions {
+  /** Tool calls one turn may make, rest included. */
+  readonly maxToolCalls: number
+  /** The turn's extra tools beyond rest (goal keeping, the self, ...). */
+  readonly extras?: readonly TickTool[]
+  /** The room's computer, if this body has one: its apps are tools too. */
+  readonly computer?: Computer
+  /** Where this beat stands, for the computer's quotas and cooldowns. */
+  readonly at?: WorldTime
+  /**
+   * Checked before rest is accepted. Returning an outcome refuses the rest
+   * (the model sees why and may keep working); null lets it through.
+   */
+  readonly restGuard?: () => ToolOutcome | null
+}
+
 /** Where rest's note to the future self lands in semantic memory. */
 export const SELF_NOTE_SUBJECT = "note to my future self"
 
@@ -66,30 +83,26 @@ export const parseRestInput = (input: unknown): RestInput => {
  * self-model) and exactly the computer's registered tools: what has been
  * discovered by this beat, no more.
  */
-export const makeTickTools = (
-  maxToolCalls: number,
-  extras: readonly TickTool[] = [],
-  computer?: Computer,
-  at: WorldTime = { beat: 0, day: "1970-01-01", wall: new Date(0).toISOString() },
-): Effect.Effect<TickTools> =>
+export const makeTickTools = (options: TickToolsOptions): Effect.Effect<TickTools> =>
   Effect.gen(function* () {
     const rest = yield* Deferred.make<RestInput>()
     const aborted = yield* Deferred.make<TickError>()
     const calls = yield* Ref.make(0)
+    const extras = options.extras ?? []
 
     const specs: ToolSpec[] = [
       restTool,
       ...extras.map((tool) => tool.spec),
-      ...(computer?.tools() ?? []).map((tool) => ({ name: tool.name, description: tool.description })),
+      ...(options.computer?.tools() ?? []).map((tool) => ({ name: tool.name, description: tool.description })),
     ]
 
     const execute: ToolExecute = (call: ToolCall) =>
       Effect.gen(function* () {
         const count = yield* Ref.updateAndGet(calls, (made) => made + 1)
-        if (count > maxToolCalls) {
+        if (count > options.maxToolCalls) {
           const error = new TickError({
             reason: "budget",
-            message: `This turn is capped at ${maxToolCalls} tool calls.`,
+            message: `This turn is capped at ${options.maxToolCalls} tool calls.`,
           })
           yield* Deferred.succeed(aborted, error)
           return yield* error
@@ -97,6 +110,7 @@ export const makeTickTools = (
         const extra = extras.find((tool) => tool.spec.name === call.name)
         if (extra !== undefined) return yield* extra.execute(call)
         if (call.name !== REST_TOOL_NAME) {
+          const computer = options.computer
           if (computer === undefined || !computer.tools().some((tool) => tool.name === call.name)) {
             return yield* new TickError({
               reason: "unknown-tool",
@@ -104,7 +118,10 @@ export const makeTickTools = (
             })
           }
           return yield* computer
-            .invoke(call, { at, ...(call.cancel === undefined ? {} : { cancel: call.cancel }) })
+            .invoke(call, {
+              at: options.at ?? { beat: 0, day: "1970-01-01", wall: new Date(0).toISOString() },
+              ...(call.cancel === undefined ? {} : { cancel: call.cancel }),
+            })
             .pipe(
               Effect.mapError((error) =>
                 error.reason === "cancelled"
@@ -116,6 +133,8 @@ export const makeTickTools = (
         if (yield* Deferred.isDone(rest)) {
           return { content: "You have already rested this turn.", isError: true } satisfies ToolOutcome
         }
+        const refused = options.restGuard?.() ?? null
+        if (refused !== null) return refused
         yield* Deferred.succeed(rest, parseRestInput(call.input))
         return { content: "You rest." } satisfies ToolOutcome
       })
