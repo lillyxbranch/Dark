@@ -131,6 +131,15 @@ export const runTick = (
     )
 
     const ts = now.toISOString()
+    // How much the episode matters: what rest said, else the subconscious's
+    // judgment of the telling. A failed judgment is no judgment, never a failed tick.
+    const judgedImportance =
+      rest.journal !== undefined && rest.importance === undefined && ports.subconscious !== undefined
+        ? yield* ports.subconscious.judgeEpisode({ text: rest.journal, context: input.inbox ?? [] }).pipe(
+            Effect.catchCause(() => Effect.succeed<number | undefined>(undefined)),
+          )
+        : undefined
+    const importance = rest.importance ?? judgedImportance
     const episode =
       rest.journal === undefined
         ? null
@@ -138,7 +147,7 @@ export const runTick = (
             summary: rest.journal,
             kind: "journal",
             ts,
-            importance: rest.importance,
+            ...(importance === undefined ? {} : { importance }),
             // Every episode carries how it felt: spoken if the model said so,
             // otherwise measured from what it did to my needs.
             valence: rest.valence ?? valenceOf(felt, drives),

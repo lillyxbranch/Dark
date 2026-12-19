@@ -3,6 +3,7 @@ import { Effect, Fiber } from "effect"
 import { TestClock } from "effect/testing"
 import { momentAt } from "../src/brain/moment"
 import { TickError, type Clock, type Model, type TickPorts, type ToolCall } from "../src/brain/ports"
+import type { EpisodeToJudge, Subconscious } from "../src/brain/subconscious"
 import { runTick } from "../src/brain/tick"
 import { makeMemory } from "../src/memory/memory"
 import { initialDrives } from "../src/self/identity"
@@ -183,6 +184,94 @@ describe("tick: one bounded turn of Vigil's life", () => {
     expect(second.episode?.id).toBe(first.episode?.id)
     expect(second.episode?.summary).toBe("first telling")
     expect(episodes(mem)).toBe(1)
+  })
+})
+
+describe("tick: how important the episode was", () => {
+  const judged = (importance: number): Pick<Subconscious, "judgeEpisode"> => ({
+    judgeEpisode: () => Effect.succeed(importance),
+  })
+
+  test("the subconscious judges the episode when rest does not say", async () => {
+    const outcome = await Effect.runPromise(
+      runTick(
+        {},
+        {
+          ...ports(scriptedModel({ calls: [rest({ journal: "I found the lamp." })] })),
+          subconscious: judged(9),
+        },
+      ),
+    )
+
+    expect(outcome.episode?.importance).toBe(9)
+  })
+
+  test("the judged importance is asked about the journal, in the light of what was in front of me", async () => {
+    const asked: EpisodeToJudge[] = []
+    const outcome = await Effect.runPromise(
+      runTick(
+        { inbox: ["Nova: did you see the lamp?"] },
+        {
+          ...ports(scriptedModel({ calls: [rest({ journal: "I found the lamp." })] })),
+          subconscious: {
+            judgeEpisode: (episode) =>
+              Effect.sync(() => {
+                asked.push(episode)
+                return 6
+              }),
+          },
+        },
+      ),
+    )
+
+    expect(outcome.episode?.importance).toBe(6)
+    expect(asked).toEqual([{ text: "I found the lamp.", context: ["Nova: did you see the lamp?"] }])
+  })
+
+  test("what rest says about importance wins over the judgment", async () => {
+    const outcome = await Effect.runPromise(
+      runTick(
+        {},
+        {
+          ...ports(scriptedModel({ calls: [rest({ journal: "I found the lamp.", importance: 3 })] })),
+          subconscious: judged(9),
+        },
+      ),
+    )
+
+    expect(outcome.episode?.importance).toBe(3)
+  })
+
+  test("a quiet tick asks nothing", async () => {
+    let asked = 0
+    await Effect.runPromise(
+      runTick(
+        {},
+        {
+          ...ports(scriptedModel({ calls: [rest({ focus: "the lamp" })] })),
+          subconscious: {
+            judgeEpisode: () => Effect.sync(() => { asked += 1; return 5 }),
+          },
+        },
+      ),
+    )
+
+    expect(asked).toBe(0)
+  })
+
+  test("a failing judgment still writes the episode", async () => {
+    const outcome = await Effect.runPromise(
+      runTick(
+        {},
+        {
+          ...ports(scriptedModel({ calls: [rest({ journal: "I found the lamp." })] })),
+          subconscious: { judgeEpisode: () => Effect.die(new Error("snap exploded")) },
+        },
+      ),
+    )
+
+    expect(outcome.episode?.summary).toBe("I found the lamp.")
+    expect(outcome.episode?.importance).toBe(5)
   })
 })
 

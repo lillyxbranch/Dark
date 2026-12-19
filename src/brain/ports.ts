@@ -2,6 +2,7 @@ import { Data, type Deferred, type Effect } from "effect"
 import type { Memory } from "../memory/memory"
 import type { SelfModel } from "../self/self-model"
 import type { Moment } from "./moment"
+import type { Subconscious } from "./subconscious"
 
 /**
  * What one tick needs from the mind.
@@ -96,6 +97,9 @@ export interface Clock {
   readonly now: () => Effect.Effect<Date>
 }
 
+/** The part of the subconscious a tick uses: how much this episode is worth. */
+export type SubconsciousPort = Pick<Subconscious, "judgeEpisode">
+
 /** The four things a tick runs against; tests replace every one of them. */
 export interface TickPorts {
   readonly model: Model
@@ -104,4 +108,6 @@ export interface TickPorts {
   readonly clock: Clock
   /** The identity block I may read and revise; absent in a bare tick. */
   readonly self?: SelfModel
+  /** The judgment that fills in an episode's importance when rest does not say. */
+  readonly subconscious?: SubconsciousPort
 }
