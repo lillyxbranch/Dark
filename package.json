@@ -1,0 +1,22 @@
+{
+  "name": "dark",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "description": "Vigil - a continuously living autonomous agent harness built on OpenCode.",
+  "scripts": {
+    "vigil": "bun run src/main.ts",
+    "test": "bun test",
+    "typecheck": "bunx tsc --noEmit"
+  },
+  "dependencies": {
+    "@effect/platform-bun": "4.1.0",
+    "@opencode/plugin": "2.6.4",
+    "@opencode/sdk": "2.6.4",
+    "effect": "4.1.0"
+  },
+  "devDependencies": {
+    "@types/bun": "^1.5.0",
+    "typescript": "^7.1.2"
+  }
+}
