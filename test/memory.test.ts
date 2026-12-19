@@ -120,3 +120,45 @@ describe("memory: threads", () => {
     expect(memory.openLoops()[0]?.id).toBe(first.id)
   })
 })
+
+describe("memory: day pages", () => {
+  test("episodes accrue into their day and a written page reads back", () => {
+    const memory = makeMemory({ now: () => new Date("2026-12-19T23:00:00.000Z") })
+    memory.writeEpisode({ summary: "morning", ts: "2026-12-19T08:00:00.000Z" })
+    memory.writeEpisode({ summary: "night", ts: "2026-12-19T22:00:00.000Z" })
+    memory.writeEpisode({ summary: "other day", ts: "2026-12-18T22:00:00.000Z" })
+
+    expect(memory.dayPage("2026-12-19")).toEqual({
+      day: "2026-12-19",
+      page: null,
+      episodeCount: 2,
+      consolidatedAt: null,
+    })
+
+    const consolidated = memory.writeDayPage({ day: "2026-12-19", page: "A day of two episodes." })
+    expect(consolidated.episodeCount).toBe(2)
+    expect(consolidated.consolidatedAt).toBe("2026-12-19T23:00:00.000Z")
+    expect(memory.dayPage("2026-12-19")?.page).toBe("A day of two episodes.")
+  })
+
+  test("a day that never happened has no page", () => {
+    const memory = makeMemory()
+    expect(memory.dayPage("2026-12-18")).toBeNull()
+  })
+})
+
+describe("memory: links", () => {
+  test("a link between memories reads back through rememberAbout", () => {
+    const memory = makeMemory()
+    const note = memory.writeNote({ kind: "concept", subject: "volcano", text: "A volcano erupts" })
+    const episode = memory.writeEpisode({ summary: "Saw a volcano" })
+
+    memory.link(episode.id, note.id, "explains")
+
+    expect(memory.rememberAbout("volcano").links).toContainEqual({
+      from: episode.id,
+      to: note.id,
+      rel: "explains",
+    })
+  })
+})

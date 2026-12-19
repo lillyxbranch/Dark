@@ -107,6 +107,22 @@ export interface Thread {
 /** What `touch` hands back: the strengthened memory itself. */
 export type TouchedMemory = Episode | Note | Thread
 
+export interface DayPageInput {
+  /** Calendar day, `YYYY-MM-DD`. */
+  readonly day: string
+  /** The night's summary of that day. */
+  readonly page: string
+}
+
+/** One day of Vigil's life: its page, how many episodes it held, when it was written. */
+export interface DayPage {
+  readonly day: string
+  /** The consolidated summary, `null` until the day has been written up. */
+  readonly page: string | null
+  readonly episodeCount: number
+  readonly consolidatedAt: string | null
+}
+
 export interface EntityMemory {
   readonly entity: string
   /** The current belief(s) about the entity. */
@@ -134,6 +150,9 @@ export interface Memory {
   readonly rememberAbout: (entity: string) => EntityMemory
   readonly recall: (query: string, k: number) => readonly RecallHit[]
   readonly openLoops: () => readonly Thread[]
+  readonly dayPage: (day: string) => DayPage | null
+  readonly writeDayPage: (input: DayPageInput) => DayPage
+  readonly link: (from: MemoryId, to: MemoryId, rel: string) => Link
   readonly touch: (id: MemoryId) => TouchedMemory | null
   readonly close: () => void
 }
@@ -174,6 +193,13 @@ interface ThreadRow {
   readonly summary: string
   readonly created: string
   readonly last_touched: string
+}
+
+interface DayRow {
+  readonly day: string
+  readonly page: string | null
+  readonly episode_count: number
+  readonly consolidated_at: string | null
 }
 
 const clamp = (value: number, min: number, max: number): number => Math.min(max, Math.max(min, value))
@@ -228,6 +254,13 @@ const toThread = (row: ThreadRow): Thread => ({
   summary: row.summary,
   createdAt: row.created,
   lastTouched: row.last_touched,
+})
+
+const toDayPage = (row: DayRow): DayPage => ({
+  day: row.day,
+  page: row.page,
+  episodeCount: row.episode_count,
+  consolidatedAt: row.consolidated_at,
 })
 
 /** Turn free text into a safe FTS5 MATCH expression (any term may match). */
@@ -316,6 +349,18 @@ export const makeMemory = (options: MemoryOptions = {}): Memory => {
   `)
   const touchThread = db.prepare(`UPDATE threads SET last_touched = ? WHERE id = ? RETURNING *`)
   const openThreads = db.prepare(`SELECT * FROM threads WHERE status = 'open' ORDER BY last_touched DESC, id DESC`)
+  // Writing an episode counts it into its day, creating the day on first sight.
+  const bumpDay = db.prepare(`
+    INSERT INTO days (day, episode_count) VALUES (?, 1)
+    ON CONFLICT(day) DO UPDATE SET episode_count = episode_count + 1
+  `)
+  const writeDay = db.prepare(`
+    INSERT INTO days (day, page, episode_count, consolidated_at)
+    VALUES (?, ?, (SELECT COUNT(*) FROM episodes WHERE day = ?), ?)
+    ON CONFLICT(day) DO UPDATE SET page = excluded.page,
+      episode_count = excluded.episode_count, consolidated_at = excluded.consolidated_at
+  `)
+  const getDay = db.prepare(`SELECT * FROM days WHERE day = ?`)
 
   /** Gather every candidate any retrieval method found, fused with RRF. */
   const gatherCandidates = (query: string): Candidate[] => {
@@ -357,19 +402,24 @@ export const makeMemory = (options: MemoryOptions = {}): Memory => {
   return {
     writeEpisode: (input) => {
       const ts = input.ts ?? now().toISOString()
+      const day = ts.slice(0, 10)
       const importance = clamp(input.importance ?? 5, 1, 10)
       const valence = clamp(input.valence ?? 0, -1, 1)
-      const inserted = insertEpisode.get(
-        ts,
-        ts.slice(0, 10),
-        input.kind ?? "journal",
-        input.summary,
-        input.detail ?? "",
-        importance,
-        valence,
-        importance / 10,
-        ts,
-      ) as { id: number }
+      const inserted = db.transaction(() => {
+        const row = insertEpisode.get(
+          ts,
+          day,
+          input.kind ?? "journal",
+          input.summary,
+          input.detail ?? "",
+          importance,
+          valence,
+          importance / 10,
+          ts,
+        ) as { id: number }
+        bumpDay.run(day)
+        return row
+      })()
       return toEpisode(getEpisode.get(inserted.id) as EpisodeRow)
     },
 
@@ -477,6 +527,22 @@ export const makeMemory = (options: MemoryOptions = {}): Memory => {
     },
 
     openLoops: () => (openThreads.all() as ThreadRow[]).map(toThread),
+
+    dayPage: (day) => {
+      const row = getDay.get(day) as DayRow | null
+      return row === null ? null : toDayPage(row)
+    },
+
+    writeDayPage: (input) => {
+      const at = now().toISOString()
+      writeDay.run(input.day, input.page, input.day, at)
+      return toDayPage(getDay.get(input.day) as DayRow)
+    },
+
+    link: (from, to, rel) => {
+      insertLink.run(from, to, rel, now().toISOString())
+      return { from, to, rel }
+    },
 
     close: () => db.close(),
   }

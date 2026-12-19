@@ -95,6 +95,15 @@ const migrations: readonly (readonly string[])[] = [
      )`,
     `CREATE INDEX threads_status ON threads(status, last_touched)`,
   ],
+  // v4: day pages - one row per day, consolidated nightly.
+  [
+    `CREATE TABLE days (
+       day TEXT PRIMARY KEY,
+       page TEXT,
+       episode_count INTEGER NOT NULL DEFAULT 0,
+       consolidated_at TEXT
+     )`,
+  ],
 ]
 
 /** Open (or create) a memory database and bring its schema up to date. */
