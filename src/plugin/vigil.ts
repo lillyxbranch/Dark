@@ -18,7 +18,9 @@ import { REST_TOOL_NAME, restTool } from "../brain/tools"
 import { MAX_INBOX } from "../brain/working-memory"
 import type { EventLog } from "../logging/event-log"
 import { makeMemory, type Memory } from "../memory/memory"
-import { pinVigilModel } from "../models/model"
+import { pinVigilModel, SAVANT } from "../models/model"
+import { sleepModelFrom } from "../sleep/model"
+import { bunCron, scheduleSleep, sleepJobs, type Cron } from "../sleep/schedule"
 import { bootstrap } from "../self/identity"
 import { makeSelfModel, selfRevisedEvent } from "../self/self-model"
 import { SELF_TOOL_NAME, selfTool } from "../self/tool"
@@ -39,6 +41,8 @@ export interface VigilPluginOptions {
   /** Fixed heartbeat interval in v0.1; the adaptive one arrives later. */
   readonly interval?: Duration.Input
   readonly limits?: TickLimits
+  /** Where sleep jobs are placed; defaults to the in-process Bun.cron. */
+  readonly cron?: Cron
 }
 
 /**
@@ -357,6 +361,42 @@ export const makeVigilPlugin = (log: EventLog, options: VigilPluginOptions = {})
               }),
             ),
         }).pipe(Effect.forkScoped)
+
+        // Sleep: the subconscious on the in-process cron. One-shot generative
+        // calls with Savant (Snap is a decision model and stays reserved for
+        // judgments), never a second conversation; each job is idempotent, so a
+        // restart only means the next run picks up whatever was missed.
+        const sleepModel = sleepModelFrom((prompt) =>
+          ctx.experimental.generate
+            .text({ prompt, model: SAVANT })
+            .pipe(Effect.map((generated) => generated.text)),
+        )
+        const cronJobs = scheduleSleep(
+          sleepJobs({ memory, model: sleepModel }).map((job) => ({
+            name: job.name,
+            run: job.run.pipe(
+              Effect.tap((report) =>
+                Effect.sync(() =>
+                  log.emit({
+                    type: `vigil.sleep.${job.name}`,
+                    source: "vigil",
+                    data: { ...(report as Record<string, unknown>) },
+                  }),
+                ),
+              ),
+            ),
+          })),
+          options.cron ?? bunCron,
+          (name, cause) =>
+            log.emit({
+              type: `vigil.sleep.${name}.failed`,
+              source: "vigil",
+              data: { cause: Cause.pretty(cause) },
+            }),
+        )
+        // Cron dies before the mind it reads from: registered after the mind's
+        // own finalizer, so it runs first.
+        yield* Effect.addFinalizer(() => Effect.sync(() => cronJobs.forEach((job) => job.stop())))
 
         yield* Effect.sync(() => log.emit({ type: "vigil.ready", source: "vigil", data: {} }))
         yield* Effect.addFinalizer(() => Effect.sync(() => log.emit({ type: "vigil.shutdown", source: "vigil", data: {} })))

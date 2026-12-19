@@ -1,0 +1,255 @@
+import { describe, expect, test } from "bun:test"
+import { Effect } from "effect"
+import { mkdtempSync, rmSync } from "node:fs"
+import { tmpdir } from "node:os"
+import { join } from "node:path"
+import { makeMemory, type Memory } from "../src/memory/memory"
+import { sleepJobs } from "../src/sleep/schedule"
+import { decay, nightly, rehearse, weekly } from "../src/sleep/sleep"
+import { fakeSleepModel, type FakeSleepModel } from "./support/sleep"
+
+const NOW = new Date("2026-12-19T23:00:00.000Z")
+
+const memory = () => makeMemory({ now: () => NOW })
+
+describe("sleep: nightly", () => {
+  test("a simulated day produces a readable day page", async () => {
+    const mind = memory()
+    mind.writeEpisode({ summary: "I found the lamp.", ts: "2026-12-19T08:00:00.000Z" })
+    mind.writeEpisode({ summary: "The lamp was dim.", ts: "2026-12-19T20:00:00.000Z" })
+    const model = fakeSleepModel()
+
+    const report = await Effect.runPromise(nightly({ memory: mind, model }))
+
+    expect(report.days).toEqual(["2026-12-19"])
+    expect(mind.dayPage("2026-12-19")?.page).toBe("A day: I found the lamp.; The lamp was dim.")
+    expect(mind.unconsolidatedDays()).toEqual([])
+    expect(model.dayPageCalls[0]?.episodes.map((episode) => episode.summary)).toEqual([
+      "I found the lamp.",
+      "The lamp was dim.",
+    ])
+  })
+
+  test("the night distills facts from episodes, and a changed belief supersedes the old one", async () => {
+    let now = NOW
+    const mind = makeMemory({ now: () => now })
+    const episode = mind.writeEpisode({ summary: "The lamp is dim.", ts: "2026-12-19T08:00:00.000Z" })
+    const first = fakeSleepModel({
+      extract: () => Effect.succeed([{ kind: "fact", subject: "the lamp", text: "The lamp is dim." }]),
+    })
+
+    await Effect.runPromise(nightly({ memory: mind, model: first }))
+
+    const believed = mind.rememberAbout("the lamp").current
+    expect(believed).toHaveLength(1)
+    expect(believed[0]?.sourceIds).toEqual([episode.id])
+    expect(mind.undistilledEpisodes(10)).toEqual([])
+
+    // The next day contradicts it: the old belief is closed, not erased.
+    now = new Date("2026-12-20T23:00:00.000Z")
+    mind.writeEpisode({ summary: "The lamp shines bright now.", ts: "2026-12-20T08:00:00.000Z" })
+    const second = fakeSleepModel({
+      extract: () => Effect.succeed([{ kind: "fact", subject: "the lamp", text: "The lamp shines bright." }]),
+    })
+    await Effect.runPromise(nightly({ memory: mind, model: second }))
+
+    const about = mind.rememberAbout("the lamp")
+    expect(about.current.map((note) => note.text)).toEqual(["The lamp shines bright."])
+    expect(about.history.map((note) => note.text)).toEqual(["The lamp is dim."])
+    const oldId = believed[0]?.id
+    const newId = about.current[0]?.id
+    if (oldId === undefined || newId === undefined) throw new Error("expected both versions")
+    expect(about.links).toContainEqual({ from: oldId, to: newId, rel: "supersedes" })
+  })
+
+  test("related notes are auto-linked, unrelated ones are not, and a relink stores nothing new", async () => {
+    const mind = memory()
+    const volcano = mind.writeNote({ kind: "fact", subject: "the volcano", text: "The volcano smokes at dawn" })
+    mind.writeNote({ kind: "fact", subject: "the kettle", text: "The kettle whistles when hot" })
+    const ridge = mind.writeNote({
+      kind: "fact",
+      subject: "the ridge",
+      text: "The ridge above the volcano is cold in dawn light",
+    })
+    const model = fakeSleepModel()
+
+    const report = await Effect.runPromise(nightly({ memory: mind, model }))
+
+    expect(report.links).toBe(1)
+    expect(mind.rememberAbout("the volcano").links).toContainEqual({
+      from: volcano.id,
+      to: ridge.id,
+      rel: "related",
+    })
+    expect(mind.rememberAbout("the kettle").links).toEqual([])
+
+    await Effect.runPromise(nightly({ memory: mind, model }))
+    expect(mind.rememberAbout("the volcano").links).toHaveLength(1)
+  })
+})
+
+describe("sleep: decay", () => {
+  test("fading episodes are compressed to gist and fading notes archived - never deleted", async () => {
+    let now = new Date("2026-10-01T12:00:00.000Z")
+    const mind = makeMemory({ now: () => now })
+    const staleNote = mind.writeNote({ kind: "fact", subject: "old belief", text: "The moon is a lamp" })
+
+    now = new Date("2026-12-19T12:00:00.000Z")
+    const old = mind.writeEpisode({
+      summary: "the old road",
+      detail: "Dust and long shadows.",
+      ts: "2026-10-01T12:00:00.000Z",
+      importance: 2,
+    })
+    const fresh = mind.writeEpisode({ summary: "the fresh road", ts: "2026-12-19T12:00:00.000Z", importance: 5 })
+    const model = fakeSleepModel()
+
+    const report = await Effect.runPromise(decay({ memory: mind, model }))
+
+    expect(report.compressed).toEqual([old.id])
+    expect(report.archived).toEqual([staleNote.id])
+    expect(model.gistCalls.map((memory) => memory.id)).toEqual([old.id])
+
+    // Nothing was deleted: the compressed episode still recalls (as its gist),
+    // and the archived note is still a readable belief.
+    expect(mind.dayPage("2026-10-01")?.episodeCount).toBe(1)
+    expect(mind.recall("road", 10).map((hit) => hit.id).sort()).toEqual([old.id, fresh.id].sort())
+    expect(mind.rememberAbout("old belief").current.map((note) => note.id)).toEqual([staleNote.id])
+
+    // A second pass over the same mind finds nothing left to wear away.
+    const again = await Effect.runPromise(decay({ memory: mind, model }))
+    expect(again.compressed).toEqual([])
+    expect(again.archived).toEqual([])
+    expect(model.gistCalls).toHaveLength(1)
+  })
+})
+
+describe("sleep: rehearsal", () => {
+  test("important fading memories are rehearsed once per fade; ordinary ones are left alone", async () => {
+    const mind = makeMemory({ now: () => new Date("2026-12-19T12:00:00.000Z") })
+    const important = mind.writeEpisode({
+      summary: "the promise",
+      ts: "2026-10-01T12:00:00.000Z",
+      importance: 9,
+    })
+    const ordinary = mind.writeEpisode({
+      summary: "a grey afternoon",
+      ts: "2026-10-01T12:00:00.000Z",
+      importance: 2,
+    })
+    const model = fakeSleepModel()
+
+    const report = await Effect.runPromise(rehearse({ memory: mind, model }))
+    expect(report.rehearsed).toEqual([important.id])
+
+    // Rehearsing refreshed it: it retains fully again and ordinary barely moved.
+    const retained = (id: string) => mind.fadingMemories(10).find((memory) => memory.id === id)?.retention
+    expect(retained(important.id)).toBe(1)
+    expect(retained(ordinary.id)).toBeLessThan(0.01)
+
+    const again = await Effect.runPromise(rehearse({ memory: mind, model }))
+    expect(again.rehearsed).toEqual([])
+  })
+
+  test("a rehearsed note resurfaces from the archive", async () => {
+    let now = new Date("2026-10-01T12:00:00.000Z")
+    const mind = makeMemory({ now: () => now })
+    const note = mind.writeNote({ kind: "fact", subject: "the promise", text: "I promised to return.", strength: 0.9 })
+    mind.archiveNote(note.id)
+
+    now = new Date("2026-12-19T12:00:00.000Z")
+    const report = await Effect.runPromise(rehearse({ memory: mind, model: fakeSleepModel() }))
+
+    expect(report.rehearsed).toEqual([note.id])
+    expect(mind.rememberAbout("the promise").current[0]?.archivedAt).toBeNull()
+    expect(mind.recall("promised", 5).map((hit) => hit.id)).toEqual([note.id])
+  })
+})
+
+describe("sleep: weekly", () => {
+  test("a week of day pages becomes one reflection, written once", async () => {
+    const mind = memory()
+    mind.writeDayPage({ day: "2026-12-17", page: "Short days." })
+    mind.writeDayPage({ day: "2026-12-18", page: "Long nights." })
+    const model = fakeSleepModel({ reflect: () => Effect.succeed("I keep returning to the lamp.") })
+
+    const report = await Effect.runPromise(weekly({ memory: mind, model }))
+
+    expect(report.reflection).not.toBeNull()
+    const subject = "weekly reflection through 2026-12-18"
+    expect(mind.rememberAbout(subject).current.map((note) => note.text)).toEqual([
+      "I keep returning to the lamp.",
+    ])
+    expect(model.reflectCalls[0]?.map((page) => page.day)).toEqual(["2026-12-17", "2026-12-18"])
+
+    const again = await Effect.runPromise(weekly({ memory: mind, model }))
+    expect(again.reflection).toBeNull()
+    expect(model.reflectCalls).toHaveLength(1)
+  })
+
+  test("duplicate notes are merged by archiving the copy, not deleting it", async () => {
+    const mind = memory()
+    const first = mind.writeNote({ kind: "fact", subject: "lamp", text: "The lamp is dim." })
+    const second = mind.writeNote({ kind: "fact", subject: "lamp again", text: "The lamp is dim." })
+    const model = fakeSleepModel()
+
+    const report = await Effect.runPromise(weekly({ memory: mind, model }))
+
+    expect(report.merged).toEqual([second.id])
+    expect(mind.currentNotes().map((note) => note.id)).toEqual([first.id])
+    expect(mind.rememberAbout("lamp again").current[0]?.archivedAt).not.toBeNull()
+    expect(mind.rememberAbout("lamp").links).toContainEqual({
+      from: second.id,
+      to: first.id,
+      rel: "duplicate",
+    })
+  })
+})
+
+describe("sleep: after a restart", () => {
+  test("a second night over the same mind repeats no work and loses nothing", async () => {
+    const directory = mkdtempSync(join(tmpdir(), "dark-sleep-"))
+    const file = join(directory, "vigil.db")
+    const now = new Date("2026-12-19T23:00:00.000Z")
+    const model = fakeSleepModel({
+      extract: () => Effect.succeed([{ kind: "fact", subject: "the lamp", text: "The lamp is dim." }]),
+      reflect: () => Effect.succeed("The lamp keeps returning."),
+    })
+
+    const sleep = async (memory: Memory): Promise<void> => {
+      for (const job of sleepJobs({ memory, model })) await Effect.runPromise(job.run)
+    }
+
+    try {
+      const before = makeMemory({ filename: file, now: () => now })
+      before.writeEpisode({ summary: "I found the lamp.", ts: "2026-12-19T08:00:00.000Z" })
+      before.writeEpisode({ summary: "an old road", ts: "2026-10-01T08:00:00.000Z", importance: 1 })
+      await sleep(before)
+      const page = before.dayPage("2026-12-19")?.page
+      const notes = before.currentNotes().map((note) => note.id)
+      before.close()
+
+      const callsAfterOneNight = {
+        days: model.dayPageCalls.length,
+        extracts: model.extractCalls.length,
+        gists: model.gistCalls.length,
+        reflections: model.reflectCalls.length,
+      }
+      expect(callsAfterOneNight).toEqual({ days: 2, extracts: 1, gists: 1, reflections: 1 })
+
+      // A new process over the same file: nothing is redone, nothing is lost.
+      const after = makeMemory({ filename: file, now: () => now })
+      await sleep(after)
+
+      expect(model.dayPageCalls).toHaveLength(callsAfterOneNight.days)
+      expect(model.extractCalls).toHaveLength(callsAfterOneNight.extracts)
+      expect(model.gistCalls).toHaveLength(callsAfterOneNight.gists)
+      expect(model.reflectCalls).toHaveLength(callsAfterOneNight.reflections)
+      expect(after.dayPage("2026-12-19")?.page).toBe(page)
+      expect(after.currentNotes().map((note) => note.id)).toEqual(notes)
+      after.close()
+    } finally {
+      rmSync(directory, { recursive: true, force: true })
+    }
+  })
+})
