@@ -1,0 +1,40 @@
+import { Effect } from "effect"
+import type { Moment } from "../../src/brain/moment"
+import type { Clock, Model, ModelTurn, ToolCall, World } from "../../src/brain/ports"
+
+/** One scripted model step: either it calls tools and the turn continues, or it speaks and the turn ends. */
+export type ScriptStep =
+  | { readonly calls: readonly ToolCall[] }
+  | { readonly text: string }
+
+export interface ScriptedModel extends Model {
+  /** Every turn the model was asked to run, in order - the seam's observable input. */
+  readonly turns: readonly ModelTurn[]
+}
+
+/**
+ * A model with a script: it plays the steps in order, executing tool calls
+ * through the turn the harness handed it, exactly as an agent loop would.
+ */
+export const scriptedModel = (...steps: readonly ScriptStep[]): ScriptedModel => {
+  const turns: ModelTurn[] = []
+  return {
+    turns,
+    turn: (input) =>
+      Effect.gen(function* () {
+        turns.push(input)
+        for (const step of steps) {
+          if (!("calls" in step)) return
+          for (const call of step.calls) yield* input.tools.execute(call)
+        }
+      }),
+  }
+}
+
+export const fixedWorld = (moment: Moment): World => ({
+  moment: () => Effect.succeed(moment),
+})
+
+export const fixedClock = (date: Date): Clock => ({
+  now: () => Effect.succeed(date),
+})

@@ -1,0 +1,102 @@
+import { Data, type Deferred, type Effect } from "effect"
+import type { Memory } from "../memory/memory"
+import type { Moment } from "./moment"
+
+/**
+ * What one tick needs from the mind.
+ *
+ * The port is a slice of the public `Memory` interface, so the real memory can
+ * be handed to a tick unchanged and a test can swap in any implementation of
+ * just these operations.
+ */
+export type MemoryPort = Pick<
+  Memory,
+  | "openLoops"
+  | "dayPage"
+  | "recall"
+  | "writeEpisode"
+  | "writeNote"
+  | "openThread"
+  | "updateThread"
+>
+
+/** One call the model asked the harness to make. */
+export interface ToolCall {
+  readonly id: string
+  readonly name: string
+  readonly input: unknown
+}
+
+/** What a tool hands back to the model. */
+export interface ToolOutcome {
+  readonly output?: unknown
+  readonly content?: string
+  /** The call was refused; the model sees why and may try something else. */
+  readonly isError?: boolean
+}
+
+export type TickFailureReason = "no-rest" | "budget" | "timeout" | "model" | "unknown-tool"
+
+/** One tick's failure: the loop survives it, the tick does not. */
+export class TickError extends Data.TaggedError("TickError")<{
+  readonly reason: TickFailureReason
+  readonly message: string
+}> {}
+
+export type ToolExecute = (call: ToolCall) => Effect.Effect<ToolOutcome, TickError>
+
+/** A tool as the model sees it; the host owns the real schema and executor. */
+export interface ToolSpec {
+  readonly name: string
+  readonly description: string
+}
+
+/** Everything rest was given: journal, a note to the future self and the focus. */
+export interface RestInput {
+  readonly journal?: string
+  readonly note?: string
+  readonly focus?: string
+  readonly importance?: number
+  readonly valence?: number
+}
+
+/** The tools of one bounded turn, and the state that closes it. */
+export interface TickTools {
+  readonly specs: readonly ToolSpec[]
+  readonly execute: ToolExecute
+  /** Completes with what rest was given: the only way a tick ends. */
+  readonly rest: Deferred.Deferred<RestInput>
+  /** Completes when the turn must stop because its call budget ran out. */
+  readonly aborted: Deferred.Deferred<TickError>
+  /** How many tool calls have been made so far. */
+  readonly calls: Effect.Effect<number>
+}
+
+/** One bounded agentic turn: the model reasons, calls tools, observes, repeats - until it rests. */
+export interface ModelTurn {
+  /** Working memory, as the host injects it through the session context hook. */
+  readonly context: string
+  readonly prompt: string
+  readonly tools: TickTools
+}
+
+export interface Model {
+  readonly turn: (input: ModelTurn) => Effect.Effect<void, TickError>
+}
+
+/** The world around the room: what time it is, and what tools this body has. */
+export interface World {
+  readonly moment: () => Effect.Effect<Moment>
+}
+
+export interface Clock {
+  readonly now: () => Effect.Effect<Date>
+}
+
+/** The four things a tick runs against; tests replace every one of them. */
+export interface TickPorts {
+  readonly model: Model
+  readonly memory: MemoryPort
+  readonly world: World
+  readonly clock: Clock
+}
