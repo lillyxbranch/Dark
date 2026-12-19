@@ -9,7 +9,7 @@ import { defaultTickLimits, runTick, type TickLimits } from "../brain/tick"
 import { REST_TOOL_NAME, restTool } from "../brain/tools"
 import type { EventLog } from "../logging/event-log"
 import { makeMemory, type Memory } from "../memory/memory"
-import { pinVigilModel, SNAP } from "../models/model"
+import { pinVigilModel, SAVANT } from "../models/model"
 import { sleepModelFrom } from "../sleep/model"
 import { bunCron, scheduleSleep, sleepJobs, type Cron } from "../sleep/schedule"
 import { bootstrap } from "../self/identity"
@@ -323,12 +323,13 @@ export const makeVigilPlugin = (log: EventLog, options: VigilPluginOptions = {})
             ),
         }).pipe(Effect.forkScoped)
 
-        // Sleep: the subconscious on the in-process cron. One-shot model calls
-        // with Snap, never a second conversation; each job is idempotent, so a
+        // Sleep: the subconscious on the in-process cron. One-shot generative
+        // calls with Savant (Snap is a decision model and stays reserved for
+        // judgments), never a second conversation; each job is idempotent, so a
         // restart only means the next run picks up whatever was missed.
         const sleepModel = sleepModelFrom((prompt) =>
           ctx.experimental.generate
-            .text({ prompt, model: SNAP })
+            .text({ prompt, model: SAVANT })
             .pipe(Effect.map((generated) => generated.text)),
         )
         const cronJobs = scheduleSleep(
