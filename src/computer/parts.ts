@@ -1,5 +1,6 @@
+import { CryptoHasher } from "bun"
 import { Cause, Effect, Exit, type Scope } from "effect"
-import { readdirSync, readFileSync } from "node:fs"
+import { readFileSync } from "node:fs"
 import { dirname, join, relative, resolve, sep } from "node:path"
 import { pathToFileURL } from "node:url"
 import type { ToolDefinition } from "./app"
@@ -156,9 +157,10 @@ const safeEntry = (main: string | undefined): string | null => {
 }
 
 export const filePartSource = (inventoryDir: string): PartSource => {
-  const entries = (): string[] => {
+  /** Every delivered manifest file, in directory-name order; an unreadable inventory is empty. */
+  const manifestFiles = (): string[] => {
     try {
-      return readdirSync(inventoryDir).sort()
+      return [...new Bun.Glob("*/part.json").scanSync({ cwd: inventoryDir, dot: true, followSymlinks: true })].sort()
     } catch {
       return []
     }
@@ -174,8 +176,8 @@ export const filePartSource = (inventoryDir: string): PartSource => {
 
   return {
     list: () =>
-      entries().flatMap((entry) => {
-        const manifest = readJson<DeliveredManifest>(join(inventoryDir, entry, "part.json"))
+      manifestFiles().flatMap((file) => {
+        const manifest = readJson<DeliveredManifest>(join(inventoryDir, file))
         return manifest === null || typeof manifest.id !== "string" ? [] : [manifest]
       }),
 
@@ -187,11 +189,21 @@ export const filePartSource = (inventoryDir: string): PartSource => {
       if (entry === null) return null
       const modulePath = join(directory, entry)
       const source = readFile(modulePath)
-      return source === null ? null : { manifest, modulePath, source }
+      if (source === null) return null
+      // The manifest's word about its source is checked, never trusted.
+      if (manifest.source_hash !== undefined && manifest.source_hash !== sourceHash(source)) return null
+      return { manifest, modulePath, source }
     },
 
     readFile,
   }
+}
+
+/** The sha256 hex of a delivered part's source: what its manifest's `source_hash` records. */
+export const sourceHash = (source: string): string => {
+  const hasher = new CryptoHasher("sha256")
+  hasher.update(source)
+  return hasher.digest("hex")
 }
 
 // ---------------------------------------------------------------------------
@@ -252,17 +264,23 @@ export const checkPartImports = (
       if (!specifier.startsWith(".")) {
         return { ok: false, reason: `it imports ${specifier}, which is not a harness module` }
       }
-      const target = resolve(directory, specifier)
+      // Bun's own resolver finds the file the specifier means; when nothing is
+      // on disk yet, the specifier's plain path is still checked for escaping.
+      let target: string
+      try {
+        target = Bun.resolveSync(specifier, directory)
+      } catch {
+        target = resolve(directory, specifier)
+      }
       const inside = relative(directory, target)
       if (inside !== "" && (inside.startsWith("..") || inside.startsWith(sep) || inside.startsWith("/"))) {
         return { ok: false, reason: `it imports ${specifier}, which leaves its own directory` }
       }
       if (readFile === undefined) continue
-      // Follow the file if it can be found - with the usual extension guesses.
-      const found = [target, `${target}.ts`, `${target}.js`, `${target}.mjs`, join(target, "index.ts"), join(target, "index.js")]
-        .map((candidate) => ({ candidate, text: readFile(candidate) }))
-        .find((entry) => entry.text !== null)
-      if (found?.text !== null && found?.text !== undefined) pending.push({ source: found.text, path: found.candidate })
+      // Follow the resolved file when it can be read: a helper may not smuggle
+      // in what the entry would have been refused for.
+      const text = readFile(target)
+      if (text !== null) pending.push({ source: text, path: target })
     }
   }
   return { ok: true, reason: "" }
