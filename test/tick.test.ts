@@ -147,4 +147,26 @@ describe("tick: one bounded turn of Vigil's life", () => {
     expect(outcome.thread?.status).toBe("open")
     expect(mem.openLoops().map((thread) => thread.title)).toEqual(["the lamp"])
   })
+
+  test("time is intrinsic: even with an empty inbox I wake into my moment and my age", async () => {
+    const model = scriptedModel({ calls: [rest({})] })
+
+    await Effect.runPromise(runTick({}, ports(model)))
+
+    const context = model.turns[0]?.context ?? ""
+    expect(context).toContain("World beat 12, local beat 5")
+    expect(context).toContain("I have existed 12 beats and lived 5")
+    expect(context).toContain("2026-12-19")
+  })
+
+  test("perceived inputs reach working memory in the order they arrived", async () => {
+    const model = scriptedModel({ calls: [rest({})] })
+
+    await Effect.runPromise(runTick({ inbox: ["first", "second", "third"] }, ports(model)))
+
+    const context = model.turns[0]?.context ?? ""
+    expect(context.indexOf("first")).toBeGreaterThanOrEqual(0)
+    expect(context.indexOf("first")).toBeLessThan(context.indexOf("second"))
+    expect(context.indexOf("second")).toBeLessThan(context.indexOf("third"))
+  })
 })
