@@ -76,7 +76,7 @@ describe("subconscious: judged by Snap", () => {
       }),
     )
 
-    expect(judgment).toEqual({ interrupt: true, novelty: 1, importance: 9 })
+    expect(judgment).toEqual({ interrupt: true, novelty: 1, importance: 9, source: "snap" })
     expect(asked).toHaveLength(1)
     expect(asked[0]?.input[0]).toBe("Nova: are you there?")
     expect(asked[0]?.questions.map((question) => `${question.type}:${question.name}`)).toEqual([
@@ -102,14 +102,14 @@ describe("subconscious: judged by Snap", () => {
   test("how important an episode is comes from a Snap score, 1..10", async () => {
     const decide = scriptedDecide([{ type: "score", name: "importance", score: 6, confidence: 0.8 }])
 
-    const importance = await Effect.runPromise(
+    const judged = await Effect.runPromise(
       Effect.gen(function* () {
         const subconscious = yield* makeSubconscious(decide)
         return yield* subconscious.judgeEpisode({ text: "I found a door that is not a door." })
       }),
     )
 
-    expect(importance).toBe(7)
+    expect(judged).toEqual({ importance: 7, source: "snap" })
   })
 
   test("what I heard before is part of the question, so novelty has a past", async () => {
@@ -143,7 +143,10 @@ describe("subconscious: Snap failing is only a weaker judgment", () => {
     )
 
     expect(judged.input).toEqual(heuristicInput("Nova: help!", []))
-    expect(judged.episode).toBe(heuristicEpisodeImportance({ text: "I found the lamp." }))
+    expect(judged.episode).toEqual({
+      importance: heuristicEpisodeImportance({ text: "I found the lamp." }),
+      source: "heuristic",
+    })
   })
 
   test("an error answer degrades only its own field", async () => {
@@ -166,6 +169,55 @@ describe("subconscious: Snap failing is only a weaker judgment", () => {
     expect(judgment.importance).toBe(fallback.importance)
   })
 
+  test("a noul near a coin flip is no judgment: the heuristic decides", async () => {
+    const decide = scriptedDecide([{ type: "predicate", name: "interrupt", probability: 0.52 }])
+
+    const judgment = await Effect.runPromise(
+      Effect.gen(function* () {
+        const subconscious = yield* makeSubconscious(decide)
+        return yield* subconscious.judgeInput("Nova: help, the computer is on fire!")
+      }),
+    )
+
+    // Snap was unsure, so the urgent words decided - and the source says so.
+    expect(judgment.interrupt).toBe(true)
+    expect(judgment.source).toBe("heuristic")
+  })
+
+  test("a low-confidence score falls back to the heuristic, field by field", async () => {
+    const decide = scriptedDecide([
+      { type: "predicate", name: "interrupt", probability: 0.9 },
+      { type: "score", name: "novelty", score: 4, confidence: 0.2 },
+      { type: "score", name: "importance", score: 8, confidence: 0.9 },
+    ])
+
+    const judgment = await Effect.runPromise(
+      Effect.gen(function* () {
+        const subconscious = yield* makeSubconscious(decide)
+        return yield* subconscious.judgeInput("Nova: are you there?")
+      }),
+    )
+
+    const fallback = heuristicInput("Nova: are you there?", [])
+    expect(judgment.novelty).toBe(fallback.novelty)
+    expect(judgment.importance).toBe(9)
+    expect(judgment.source).toBe("mixed")
+  })
+
+  test("a low-confidence episode score is the heuristic's, not Snap's", async () => {
+    const decide = scriptedDecide([{ type: "score", name: "importance", score: 9, confidence: 0.3 }])
+    const episode = { text: "I found the lamp." }
+
+    const judged = await Effect.runPromise(
+      Effect.gen(function* () {
+        const subconscious = yield* makeSubconscious(decide)
+        return yield* subconscious.judgeEpisode(episode)
+      }),
+    )
+
+    expect(judged).toEqual({ importance: heuristicEpisodeImportance(episode), source: "heuristic" })
+  })
+
   test("answers outside the scale are clamped, not trusted", async () => {
     const decide = scriptedDecide([
       { type: "predicate", name: "interrupt", probability: 7 },
@@ -180,6 +232,6 @@ describe("subconscious: Snap failing is only a weaker judgment", () => {
       }),
     )
 
-    expect(judgment).toEqual({ interrupt: true, novelty: 1, importance: 1 })
+    expect(judgment).toEqual({ interrupt: true, novelty: 1, importance: 1, source: "snap" })
   })
 })

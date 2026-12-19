@@ -31,6 +31,7 @@ import {
 } from "../computer/parts"
 import type { EventLog } from "../logging/event-log"
 import type { Memory, Thread } from "../memory/memory"
+import { SAVANT_TICK_MAX_TOKENS } from "../models/model"
 import { makeSavant, type Savant } from "../models/savant"
 import { makeSnap } from "../models/snap"
 import { sleepModelFrom } from "../sleep/model"
@@ -125,11 +126,28 @@ export const startLife = (options: LifeOptions): Effect.Effect<void, never, Scop
     // `new Date()` - so a test clock can drive the whole room.
     const clock: Clock = { now: () => Effect.map(EffectClock.currentTimeMillis, (millis) => new Date(millis)) }
 
+    // What every SubQ request carries for tracing: which room, which tick,
+    // which boot. Never a prompt, a key or anything Vigil said or saw.
+    let tickNumber = (memory.life()?.livedTicks ?? 0) + 1
+    let bootNumber = (memory.life()?.boots ?? 0) + 1
+    const metadata = (): Record<string, string | number> => ({
+      room: options.roomId,
+      tick: tickNumber,
+      boot: bootNumber,
+    })
+
     // The two SubQ clients behind the harness's ports: Savant thinks the
-    // ticks, Snap makes the cheap judgments. Both get the room's own key and
-    // a cache key per Vigil, so the shared prefix of its life is cached.
-    const savant = options.model ?? makeSavant({ promptCacheKey: `vigil:${options.roomId}` })
-    const decide = options.decide ?? makeSnap()
+    // ticks, Snap makes the cheap judgments. Both get the room's own key,
+    // a cache key per Vigil so the shared prefix of its life is cached, and
+    // a real output cap so a runaway answer is cut, not left to the window.
+    const savant =
+      options.model ??
+      makeSavant({
+        promptCacheKey: `vigil:${options.roomId}`,
+        maxTokens: SAVANT_TICK_MAX_TOKENS,
+        metadata,
+      })
+    const decide = options.decide ?? makeSnap({ metadata })
 
     // The subconscious: Snap judges what deserves attention, and the
     // deterministic heuristic takes over whenever Snap cannot answer.
@@ -144,9 +162,13 @@ export const startLife = (options: LifeOptions): Effect.Effect<void, never, Scop
         ),
       judgeEpisode: (episode) =>
         subconscious.judgeEpisode(episode).pipe(
-          Effect.tap((importance) =>
+          Effect.tap((judgment) =>
             Effect.sync(() =>
-              log.emit({ type: "vigil.importance", source: "vigil", data: { text: episode.text, importance } }),
+              log.emit({
+                type: "vigil.importance",
+                source: "vigil",
+                data: { text: episode.text, importance: judgment.importance, judgedBy: judgment.source },
+              }),
             ),
           ),
         ),
@@ -285,6 +307,8 @@ export const startLife = (options: LifeOptions): Effect.Effect<void, never, Scop
     )
     // The mind is the one source of truth for my age; wake has just saved it.
     const currentLife = () => memory.life() ?? reconciled.life
+    tickNumber = reconciled.life.livedTicks + 1
+    bootNumber = reconciled.life.boots
 
     // The room's day is counted in beats lived, never read off the wall.
     const localDay = (): string => localDayName(currentLife().bornAt, currentLife().livedTicks)
@@ -351,6 +375,8 @@ export const startLife = (options: LifeOptions): Effect.Effect<void, never, Scop
         yield* Effect.sync(() => {
           for (const input of inputs) memory.enqueueInbox({ item: input.text, source: input.sense })
         })
+        // The tick's identity is its ordinal: a retry keeps it, a lived tick moves on.
+        tickNumber = currentLife().livedTicks + 1
         const lived = yield* tickOnce({
           memory,
           clock,
@@ -441,7 +467,9 @@ export const startLife = (options: LifeOptions): Effect.Effect<void, never, Scop
     // calls with Savant (Snap is a decision model and stays reserved for
     // judgments), never a second conversation; each job is idempotent, so a
     // restart only means the next run picks up whatever was missed.
-    const sleepModel = sleepModelFrom((prompt) => savant.generate(prompt))
+    const sleepModel = sleepModelFrom((prompt, format) =>
+      savant.generate(prompt, format === undefined ? {} : { responseFormat: format }),
+    )
     const cronJobs = scheduleSleep(
       sleepJobs({ memory, model: sleepModel }).map((job) => ({
         name: job.name,

@@ -61,6 +61,45 @@ describe("tick: one bounded turn of Vigil's life", () => {
     expect(error.reason).toBe("no-rest")
   })
 
+  test("a truncated turn closes with a failed journal, not a bogus rest", async () => {
+    const mem = memory()
+    const truncated: Model = { turn: () => Effect.succeed({ truncated: true }) }
+
+    const outcome = await Effect.runPromise(runTick({}, ports(truncated, mem)))
+
+    expect(outcome.rest.journal).toContain("cut off")
+    // A failure earns no note to the future and no invented focus.
+    expect(outcome.rest.note).toBeUndefined()
+    expect(outcome.rest.focus).toBeUndefined()
+    expect(outcome.episode?.summary).toContain("cut off")
+    expect(episodes(mem)).toBe(1)
+  })
+
+  test("a truncated first tick still may not rest before writing its goals", async () => {
+    const truncated: Model = { turn: () => Effect.succeed({ truncated: true }) }
+    const fresh = atMoment({ livedTicks: 0 })
+
+    const error = await Effect.runPromise(
+      Effect.flip(runTick({}, tickPorts(truncated, { memory: memory(), world: fixedWorld(fresh) }))),
+    )
+
+    expect(error.reason).toBe("no-rest")
+  })
+
+  test("a rest that really happened wins over a truncated report", async () => {
+    const resting: Model = {
+      turn: (input) =>
+        Effect.gen(function* () {
+          yield* input.tools.execute(rest({ journal: "I finished it." }))
+          return { truncated: true }
+        }),
+    }
+
+    const outcome = await Effect.runPromise(runTick({}, ports(resting)))
+
+    expect(outcome.rest.journal).toBe("I finished it.")
+  })
+
   test("the turn is capped: the eleventh tool call fails the tick", async () => {
     const mem = memory()
     const calls = Array.from({ length: 11 }, (_, index) => rest({ journal: `journal ${index}` }, `call-${index}`))
@@ -278,7 +317,7 @@ describe("tick: one bounded turn of Vigil's life", () => {
 
 describe("tick: how important the episode was", () => {
   const judged = (importance: number): Pick<Subconscious, "judgeEpisode"> => ({
-    judgeEpisode: () => Effect.succeed(importance),
+    judgeEpisode: () => Effect.succeed({ importance, source: "snap" }),
   })
 
   test("the subconscious judges the episode when rest does not say", async () => {
@@ -306,7 +345,7 @@ describe("tick: how important the episode was", () => {
             judgeEpisode: (episode) =>
               Effect.sync(() => {
                 asked.push(episode)
-                return 6
+                return { importance: 6, source: "snap" as const }
               }),
           },
         },
@@ -339,7 +378,7 @@ describe("tick: how important the episode was", () => {
         {
           ...ports(scriptedModel({ calls: [rest({ importance: 4 })] })),
           subconscious: {
-            judgeEpisode: () => Effect.sync(() => { asked += 1; return 5 }),
+            judgeEpisode: () => Effect.sync(() => { asked += 1; return { importance: 5, source: "snap" as const } }),
           },
         },
       ),

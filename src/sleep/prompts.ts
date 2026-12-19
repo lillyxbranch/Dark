@@ -32,10 +32,10 @@ export const extractPrompt = (episodes: readonly Episode[]): string =>
     "Episodes:",
     ...episodes.map(episodeLine),
     "",
-    'Answer with ONLY a JSON array of objects like {"kind":"fact","subject":"the lamp","text":"The lamp is dim."}.',
+    'Answer with a JSON object like {"notes":[{"kind":"fact","subject":"the lamp","text":"The lamp is dim."}]}.',
     'kind is "fact", "reflection" or "skill"; subject is a short stable lowercase name for what the note is about.',
     "A skill note is a short how-to; give it the same subject as the skill it replaces so the old one is closed, not lost.",
-    "Use [] when nothing is worth keeping.",
+    "Use an empty notes list when nothing is worth keeping.",
   ].join("\n")
 
 export const gistPrompt = (memory: FadingMemory): string =>
@@ -54,25 +54,33 @@ export const reflectPrompt = (pages: readonly DayPage[]): string =>
     ...pages.map((page) => `## ${page.day}\n${page.page ?? ""}`),
     "",
     "Write one reflection, first person, 2 to 5 sentences, about patterns across these days.",
-    "Answer NONE when nothing surfaces.",
+    'Answer {"reflection": null} when nothing surfaces.',
   ].join("\n")
 
-/** Read a model's extraction answer: a JSON array, fenced or surrounded by prose, entries validated. */
-export const parseExtractedNotes = (answer: string): readonly ExtractedNote[] => {
-  const start = answer.indexOf("[")
-  const end = answer.lastIndexOf("]")
-  if (start === -1 || end <= start) return []
-
-  let parsed: unknown
+/** The first JSON value in an answer, fenced or surrounded by prose. */
+const jsonIn = (answer: string): unknown => {
+  const start = answer.search(/[[{]/)
+  if (start === -1) return undefined
+  const end = answer.lastIndexOf(answer[start] === "[" ? "]" : "}")
+  if (end <= start) return undefined
   try {
-    parsed = JSON.parse(answer.slice(start, end + 1))
+    return JSON.parse(answer.slice(start, end + 1)) as unknown
   } catch {
-    return []
+    return undefined
   }
-  if (!Array.isArray(parsed)) return []
+}
+
+/**
+ * Read a model's extraction answer, entries validated: either the structured
+ * `{"notes": [...]}` the schema asks for, or a bare JSON array as a fallback.
+ */
+export const parseExtractedNotes = (answer: string): readonly ExtractedNote[] => {
+  const parsed = jsonIn(answer)
+  const listed = Array.isArray(parsed) ? parsed : asRecord(parsed)?.notes
+  if (!Array.isArray(listed)) return []
 
   const notes: ExtractedNote[] = []
-  for (const entry of parsed) {
+  for (const entry of listed) {
     const record = asRecord(entry)
     if (record === null) continue
     const kind = record.kind
@@ -85,8 +93,47 @@ export const parseExtractedNotes = (answer: string): readonly ExtractedNote[] =>
   return notes
 }
 
-/** Read a model's weekly reflection: trimmed text, or nothing when it answered NONE. */
+/**
+ * Read a model's weekly reflection: the structured `{"reflection": ...}` the
+ * schema asks for, or trimmed text as a fallback, or nothing when it answered
+ * NONE.
+ */
 export const parseReflection = (answer: string): string | null => {
+  const structured = asRecord(jsonIn(answer))
+  if (structured !== null && "reflection" in structured) {
+    const reflection = asText(structured.reflection)
+    return reflection === undefined || reflection.toUpperCase() === "NONE" ? null : reflection
+  }
   const trimmed = answer.trim()
   return trimmed.length === 0 || trimmed.toUpperCase() === "NONE" ? null : trimmed
+}
+
+/** What extraction must answer: notes that can be stored as they are. */
+export const EXTRACTION_SCHEMA: Record<string, unknown> = {
+  type: "object",
+  properties: {
+    notes: {
+      type: "array",
+      items: {
+        type: "object",
+        properties: {
+          kind: { type: "string", enum: ["fact", "reflection", "skill"] },
+          subject: { type: "string" },
+          text: { type: "string" },
+        },
+        required: ["kind", "subject", "text"],
+        additionalProperties: false,
+      },
+    },
+  },
+  required: ["notes"],
+  additionalProperties: false,
+}
+
+/** What the weekly reflection must answer: one reflection, or null. */
+export const REFLECTION_SCHEMA: Record<string, unknown> = {
+  type: "object",
+  properties: { reflection: { type: ["string", "null"] } },
+  required: ["reflection"],
+  additionalProperties: false,
 }

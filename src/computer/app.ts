@@ -62,6 +62,8 @@ export interface Field {
   readonly required?: boolean
   /** Closed set of values, when the argument is an enum. */
   readonly values?: readonly string[]
+  /** What an object argument holds, when it has a known shape. */
+  readonly properties?: readonly Field[]
 }
 
 export type ToolHandler = (input: unknown, context: ToolContext) => Effect.Effect<ToolResult>
@@ -120,32 +122,52 @@ export const stringListField = (input: unknown, name: string): string[] | undefi
   return value.filter((item): item is string => typeof item === "string").map((item) => item.trim())
 }
 
-/** The JSON schema the harness sends for a tool's fields. */
-export const toolJsonSchema = (fields: readonly Field[] = []): Record<string, unknown> => {
-  const properties: Record<string, unknown> = {}
-  const required: string[] = []
-  for (const field of fields) {
-    const schema: Record<string, unknown> =
-      field.values === undefined
-        ? { type: field.type === "string[]" ? "array" : field.type }
-        : { type: field.type, enum: field.values }
-    if (field.type === "string[]") schema.items = { type: "string" }
-    schema.description = field.description
-    properties[field.name] = schema
-    if (field.required === true) required.push(field.name)
+/**
+ * One field's JSON schema.
+ *
+ * The API's strict tool mode has rules: every object forbids unknown keys and
+ * every property must be listed as required. So an optional argument is not
+ * left out of `required` - it is made nullable instead, and an enum carries
+ * `null` among its values.
+ */
+const fieldSchema = (field: Field): Record<string, unknown> => {
+  const type = field.type === "string[]" ? "array" : field.type
+  const optional = field.required !== true
+  const schema: Record<string, unknown> = { type: optional ? [type, "null"] : type }
+  if (field.type === "string[]") schema.items = { type: "string" }
+  if (field.values !== undefined) schema.enum = optional ? [...field.values, null] : field.values
+  if (field.type === "object") {
+    const nested = strictObject(field.properties ?? [])
+    schema.properties = nested.properties
+    schema.required = nested.required
+    schema.additionalProperties = false
   }
-  return { type: "object", properties, ...(required.length === 0 ? {} : { required }), additionalProperties: false }
+  schema.description = field.description
+  return schema
 }
+
+/** A strict object schema: every property present in `properties` is required. */
+const strictObject = (fields: readonly Field[]): Record<string, unknown> => {
+  const properties: Record<string, unknown> = {}
+  for (const field of fields) properties[field.name] = fieldSchema(field)
+  return { type: "object", properties, required: Object.keys(properties), additionalProperties: false }
+}
+
+/** The JSON schema the harness sends for a tool's fields, ready for strict mode. */
+export const toolJsonSchema = (fields: readonly Field[] = []): Record<string, unknown> => strictObject(fields)
+
+/** Help for one argument, and everything an object argument holds, indented. */
+const describeField = (field: Field, depth: number): readonly string[] => [
+  `${"    ".repeat(depth)}${field.name} (${field.type}${field.required === true ? ", required" : ""})${
+    field.values === undefined ? "" : ` one of ${field.values.join(" | ")}`
+  } - ${field.description}`,
+  ...(field.properties ?? []).flatMap((nested) => describeField(nested, depth + 1)),
+]
 
 /** Help for one tool: its name, what it does and every argument it takes. */
 export const describeTool = (tool: ToolDefinition): readonly string[] => [
   `- ${tool.name}: ${tool.description}`,
-  ...(tool.fields ?? []).map(
-    (field) =>
-      `    ${field.name} (${field.type}${field.required === true ? ", required" : ""})${
-        field.values === undefined ? "" : ` one of ${field.values.join(" | ")}`
-      } - ${field.description}`,
-  ),
+  ...(tool.fields ?? []).flatMap((field) => describeField(field, 2)),
 ]
 
 /** Help for one app: what it is and everything it can do, generated from its tools. */

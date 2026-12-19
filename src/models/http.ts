@@ -129,6 +129,28 @@ export const errorFromResponse = (
   })
 }
 
+/**
+ * What a caller attaches to a request for tracing: a few facts about where the
+ * call came from. Never prompts, keys or anything Vigil said or saw.
+ */
+export type RequestMetadata = () => Readonly<Record<string, string | number | undefined>>
+
+/** The API's metadata limits: at most 16 pairs, keys 64 and values 512 characters. */
+export const MAX_METADATA_PAIRS = 16
+
+/** Render metadata within the API's limits, dropping what was not given. */
+export const metadataOf = (
+  fields: Readonly<Record<string, string | number | undefined>>,
+): Record<string, string> => {
+  const metadata: Record<string, string> = {}
+  for (const [key, value] of Object.entries(fields)) {
+    if (value === undefined) continue
+    if (Object.keys(metadata).length >= MAX_METADATA_PAIRS) break
+    metadata[key.slice(0, 64)] = String(value).slice(0, 512)
+  }
+  return metadata
+}
+
 /** A response body's usage, when it reported one. */
 export const usageFrom = (raw: unknown): { input: number; output: number; reasoning?: number } | undefined => {
   const usage = asRecord(raw)

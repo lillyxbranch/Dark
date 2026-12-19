@@ -12,6 +12,9 @@ import { clamp, wordsOf } from "../shared/text"
  * heartbeat, or how much an episode is worth.
  */
 
+/** What decided a judgment: Snap's answer, the deterministic heuristic, or a mix of both. */
+export type JudgmentSource = "snap" | "heuristic" | "mixed"
+
 /** What the subconscious made of one perceived input. */
 export interface InputJudgment {
   /** Should this interrupt what I am doing, or wait for the next heartbeat? */
@@ -20,6 +23,8 @@ export interface InputJudgment {
   readonly novelty: number
   /** 1..10: how much it matters. */
   readonly importance: number
+  /** Which judge answered: Snap, the heuristic, or both. */
+  readonly source: JudgmentSource
 }
 
 /** A yes/no judgment, answered with a probability. */
@@ -80,12 +85,20 @@ export interface EpisodeToJudge {
   readonly context?: readonly string[]
 }
 
+/** What the subconscious made of one episode. */
+export interface EpisodeJudgment {
+  /** 1..10: how much it matters. */
+  readonly importance: number
+  /** Which judge answered: Snap, or the heuristic when Snap was unsure. */
+  readonly source: "snap" | "heuristic"
+}
+
 /** The subconscious as the harness uses it: judgments only, and it never fails. */
 export interface Subconscious {
   /** Judge one input before it may interrupt; recent inputs are remembered for novelty. */
   readonly judgeInput: (text: string) => Effect.Effect<InputJudgment>
   /** Judge how important an episode is, 1..10. */
-  readonly judgeEpisode: (episode: EpisodeToJudge) => Effect.Effect<number>
+  readonly judgeEpisode: (episode: EpisodeToJudge) => Effect.Effect<EpisodeJudgment>
 }
 
 /** Words that make an input feel like it is asking something of me right now. */
@@ -125,7 +138,7 @@ export const heuristicInput = (text: string, recent: readonly string[] = []): In
     1,
     10,
   )
-  return { interrupt: urgent || importance >= 8, novelty, importance }
+  return { interrupt: urgent || importance >= 8, novelty, importance, source: "heuristic" }
 }
 
 /** How charged a telling is: feelings, changes and discoveries matter more than errands. */
@@ -141,6 +154,12 @@ export const heuristicEpisodeImportance = (episode: EpisodeToJudge): number => {
 
 /** A predicate is acted on when the decision model believes it more likely than not. */
 export const INTERRUPT_THRESHOLD = 0.5
+
+/** A noul this close to a coin flip is no judgment: the heuristic answers instead. */
+export const UNSURE_NOUL = 0.15
+
+/** A score answered with less confidence than this is no judgment either. */
+export const MIN_CONFIDENCE = 0.5
 
 /** How many past inputs novelty is measured against (and the prompt carries). */
 export const RECENT_INPUTS = 8
@@ -204,14 +223,23 @@ export const probabilityOf = (answers: readonly DecisionAnswer[], name: string):
   return null
 }
 
-/** The level index a score answer carries, or null when it was not answered. */
-export const scoreOf = (answers: readonly DecisionAnswer[], name: string): number | null => {
+/** One score answer with its confidence, or null when it was not answered. */
+export const scoreAnswerOf = (
+  answers: readonly DecisionAnswer[],
+  name: string,
+): { readonly score: number; readonly confidence: number } | null => {
   for (const answer of answers) {
     if (answer.name !== name) continue
-    return answer.type === "score" && Number.isFinite(answer.score) ? answer.score : null
+    return answer.type === "score" && Number.isFinite(answer.score)
+      ? { score: answer.score, confidence: answer.confidence }
+      : null
   }
   return null
 }
+
+/** The level index a score answer carries, or null when it was not answered. */
+export const scoreOf = (answers: readonly DecisionAnswer[], name: string): number | null =>
+  scoreAnswerOf(answers, name)?.score ?? null
 
 /** One input's material: the input itself, and what it is being heard against. */
 const inputMaterial = (text: string, recent: readonly string[]): readonly string[] =>
@@ -254,23 +282,37 @@ export const makeSubconscious = (decide?: Decide): Effect.Effect<Subconscious> =
         // judgment read the buffer as it was when it started.
         yield* Ref.update(recent, (heard) => [...heard, text].slice(-RECENT_INPUTS))
 
-        const interrupt = probabilityOf(answers, "interrupt")
-        const novelty = scoreOf(answers, "novelty")
-        const importance = scoreOf(answers, "importance")
+        // Snap answers field by field, but only when it is sure: a noul near a
+        // coin flip or a low-confidence score is no judgment, and the
+        // heuristic's plain reading answers instead.
+        const probability = probabilityOf(answers, "interrupt")
+        const snapInterrupt =
+          probability !== null && Math.abs(probability - INTERRUPT_THRESHOLD) > UNSURE_NOUL ? probability : null
+        const novelty = scoreAnswerOf(answers, "novelty")
+        const snapNovelty = novelty !== null && novelty.confidence >= MIN_CONFIDENCE ? novelty : null
+        const importance = scoreAnswerOf(answers, "importance")
+        const snapImportance = importance !== null && importance.confidence >= MIN_CONFIDENCE ? importance : null
+        const fromSnap = [snapInterrupt, snapNovelty, snapImportance].filter((answer) => answer !== null).length
+
         return {
-          interrupt: interrupt === null ? fallback.interrupt : interrupt >= INTERRUPT_THRESHOLD,
-          novelty: novelty === null ? fallback.novelty : clamp(novelty / (NOVELTY_LEVELS.length - 1), 0, 1),
-          importance: importance === null ? fallback.importance : clamp(Math.round(importance + 1), 1, 10),
+          interrupt: snapInterrupt === null ? fallback.interrupt : snapInterrupt >= INTERRUPT_THRESHOLD,
+          novelty:
+            snapNovelty === null
+              ? fallback.novelty
+              : clamp(snapNovelty.score / (NOVELTY_LEVELS.length - 1), 0, 1),
+          importance:
+            snapImportance === null ? fallback.importance : clamp(Math.round(snapImportance.score + 1), 1, 10),
+          source: fromSnap === 3 ? "snap" : fromSnap === 0 ? "heuristic" : "mixed",
         } satisfies InputJudgment
       })
 
     const judgeEpisode = (episode: EpisodeToJudge) =>
       Effect.gen(function* () {
         const answers = yield* ask({ input: episodeMaterial(episode), questions: episodeQuestions })
-        const importance = scoreOf(answers, "importance")
-        return importance === null
-          ? heuristicEpisodeImportance(episode)
-          : clamp(Math.round(importance + 1), 1, 10)
+        const answer = scoreAnswerOf(answers, "importance")
+        return answer === null || answer.confidence < MIN_CONFIDENCE
+          ? { importance: heuristicEpisodeImportance(episode), source: "heuristic" as const }
+          : { importance: clamp(Math.round(answer.score + 1), 1, 10), source: "snap" as const }
       })
 
     return { judgeInput, judgeEpisode }

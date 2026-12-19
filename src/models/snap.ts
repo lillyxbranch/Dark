@@ -1,7 +1,14 @@
 import { Effect } from "effect"
 import type { Decide, DecisionAnswer, DecisionQuestion } from "../brain/subconscious"
 import { asNumber, asRecord, asText } from "../shared/read"
-import { parseRetryAfter, SubqError, withRetry, type RetryOptions } from "./http"
+import {
+  metadataOf,
+  parseRetryAfter,
+  SubqError,
+  withRetry,
+  type RequestMetadata,
+  type RetryOptions,
+} from "./http"
 import { SNAP_MODEL, SUBQ_BASE_URL, subqApiKey } from "./model"
 
 /**
@@ -79,6 +86,8 @@ export interface SnapOptions extends RetryOptions {
   readonly model?: string
   /** The platform fetch; tests hand in a fake and never touch the network. */
   readonly fetch?: typeof fetch
+  /** A few tracing facts (room, tick, boot) attached to every request. */
+  readonly metadata?: RequestMetadata
 }
 
 const describe = (cause: unknown): string => (cause instanceof Error ? cause.message : String(cause))
@@ -123,6 +132,7 @@ export const makeSnap = (options: SnapOptions = {}): Decide => {
         }
         const questions: Record<string, SnapQuestion> = {}
         for (const question of request.questions) questions[question.name] = snapQuestion(question)
+        const metadata = options.metadata === undefined ? {} : metadataOf(options.metadata())
 
         const response = yield* Effect.tryPromise({
           try: (signal) =>
@@ -133,6 +143,7 @@ export const makeSnap = (options: SnapOptions = {}): Decide => {
                 model,
                 state: request.input.join("\n\n"),
                 questions,
+                ...(Object.keys(metadata).length === 0 ? {} : { metadata }),
               }),
               signal,
             }),

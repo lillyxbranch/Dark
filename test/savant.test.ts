@@ -59,6 +59,9 @@ const sse = (events: readonly unknown[], options: { done?: boolean; cut?: number
 
 const delta = (fields: Record<string, unknown>): unknown => ({ choices: [{ index: 0, delta: fields }] })
 
+/** The last chunk of a stream: why generation stopped, and what it spent. */
+const finish = (reason: string): unknown => ({ choices: [{ index: 0, delta: {}, finish_reason: reason }] })
+
 const usageOf = (input: number, output: number, reasoning?: number): unknown => ({
   choices: [],
   usage: {
@@ -139,9 +142,11 @@ describe("savant: the tick's Chat Completions client", () => {
       { role: "system", content: "## working memory" },
       { role: "user", content: "You wake." },
     ])
-    const sentTools = sent?.body.tools as readonly { type: string; function: ToolSpec }[]
+    const sentTools = sent?.body.tools as readonly { type: string; function: ToolSpec & { strict?: boolean } }[]
     expect(sentTools.map((tool) => tool.type)).toEqual(["function", "function"])
-    expect(sentTools[1]?.function).toEqual(echo.spec)
+    expect(sentTools[1]?.function).toMatchObject(echo.spec)
+    // Strict mode: the API holds the model to the schema it was given.
+    expect(sentTools[1]?.function.strict).toBe(true)
   })
 
   test("tool calls run through the turn's tools and their results are sent back", async () => {
@@ -193,6 +198,131 @@ describe("savant: the tick's Chat Completions client", () => {
     const second = calls[1]?.body.messages as readonly Record<string, unknown>[]
     const result = second.find((message) => message.role === "tool")
     expect(result?.content).toBe("echoed: hi")
+  })
+
+  test("the configured output cap is sent with every tick request", async () => {
+    const fake = fakeFetch(answerAndRest("hello"))
+    const model = makeSavant({ apiKey: "test-key", fetch: fake.fetch, maxTokens: 32_000 })
+
+    await Effect.runPromise(model.turn(await turn()))
+
+    expect(fake.calls[0]?.body.max_tokens).toBe(32_000)
+  })
+
+  test("a truncated answer is retried once with a larger cap, bounded by the context", async () => {
+    const { fetch, calls } = fakeFetch(
+      sse([
+        delta({ reasoning: "rt1.spent", content: null }),
+        { ...(finish("length") as object), usage: { prompt_tokens: 100, completion_tokens: 60 } },
+      ]),
+      answerAndRest("the whole answer"),
+    )
+    const model = makeSavant({ apiKey: "test-key", fetch, maxTokens: 1_000 })
+
+    const report = await Effect.runPromise(model.turn(await turn()))
+
+    expect(calls).toHaveLength(2)
+    expect(calls[0]?.body.max_tokens).toBe(1_000)
+    expect(calls[1]?.body.max_tokens).toBe(2_000)
+    expect(report.truncated).toBeUndefined()
+  })
+
+  test("a second truncation ends the turn truncated, with no rest it did not make", async () => {
+    const truncated = () =>
+      sse([
+        delta({ content: null }),
+        { ...(finish("length") as object), usage: { prompt_tokens: 100, completion_tokens: 60 } },
+      ])
+    const { fetch, calls } = fakeFetch(truncated(), truncated())
+    const model = makeSavant({ apiKey: "test-key", fetch, maxTokens: 1_000 })
+    const input = await turn()
+
+    const report = await Effect.runPromise(model.turn(input))
+
+    expect(calls).toHaveLength(2)
+    expect(report.truncated).toBe(true)
+    expect(await Effect.runPromise(Deferred.isDone(input.tools.rest))).toBe(false)
+  })
+
+  test("without a cap there is nothing to grow: a truncated answer is final", async () => {
+    const { fetch, calls } = fakeFetch(sse([finish("length")]))
+    const model = makeSavant({ apiKey: "test-key", fetch })
+
+    const report = await Effect.runPromise(model.turn(await turn()))
+
+    expect(calls).toHaveLength(1)
+    expect(report.truncated).toBe(true)
+  })
+
+  test("a context overflow sheds the cued recalls and retries the request once", async () => {
+    const { fetch, calls } = fakeFetch(
+      json({ error: { message: "too big", code: "context_length_exceeded" } }, 400),
+      answerAndRest("done"),
+    )
+    const model = makeSavant({ apiKey: "test-key", fetch })
+
+    await Effect.runPromise(model.turn(await turn({ trimmedContext: "## the moment, without recalls" })))
+
+    expect(calls).toHaveLength(2)
+    const messages = calls[1]?.body.messages as readonly Record<string, unknown>[]
+    expect(messages[0]).toEqual({ role: "system", content: "## the moment, without recalls" })
+  })
+
+  test("a context overflow after tool calls drops the oldest exchange, keeping the newest", async () => {
+    const { fetch, calls } = fakeFetch(
+      sse([delta({ tool_calls: [{ index: 0, ...(callOf("echo", { text: "one" }, "a") as object) }] })]),
+      sse([delta({ tool_calls: [{ index: 0, ...(callOf("echo", { text: "two" }, "b") as object) }] })]),
+      json({ error: { message: "too big", code: "context_length_exceeded" } }, 400),
+      answerAndRest("done"),
+    )
+    const model = makeSavant({ apiKey: "test-key", fetch })
+
+    await Effect.runPromise(model.turn(await turn()))
+
+    expect(calls).toHaveLength(4)
+    const messages = calls[3]?.body.messages as readonly Record<string, unknown>[]
+    const contents = messages.map((message) => String(message.content ?? ""))
+    expect(contents.some((content) => content.includes("echoed: one"))).toBe(false)
+    expect(contents.some((content) => content.includes("echoed: two"))).toBe(true)
+  })
+
+  test("a second context overflow fails the tick with a context reason", async () => {
+    const overflow = () => json({ error: { message: "too big", code: "context_length_exceeded" } }, 400)
+    const model = makeSavant({ apiKey: "test-key", fetch: fakeFetch(overflow(), overflow()).fetch })
+
+    const error = await Effect.runPromise(Effect.flip(model.turn(await turn({ trimmedContext: "shorter" }))))
+
+    expect(error).toBeInstanceOf(TickError)
+    expect(error.reason).toBe("context")
+  })
+
+  test("every request carries a few tracing facts, never content", async () => {
+    const fake = fakeFetch(answerAndRest("hello"))
+    const model = makeSavant({
+      apiKey: "test-key",
+      fetch: fake.fetch,
+      metadata: () => ({ room: "room-01", tick: 3, boot: 2 }),
+    })
+
+    await Effect.runPromise(model.turn(await turn()))
+
+    expect(fake.calls[0]?.body.metadata).toEqual({ room: "room-01", tick: "3", boot: "2" })
+  })
+
+  test("generate may ask for a structured answer", async () => {
+    const { fetch, calls } = fakeFetch(json({ choices: [{ message: { role: "assistant", content: '{"notes":[]}' } }] }))
+    const model = makeSavant({ apiKey: "test-key", fetch })
+
+    await Effect.runPromise(
+      model.generate("keep what matters", {
+        responseFormat: { name: "extracted_notes", schema: { type: "object" } },
+      }),
+    )
+
+    expect(calls[0]?.body.response_format).toEqual({
+      type: "json_schema",
+      json_schema: { name: "extracted_notes", strict: true, schema: { type: "object" } },
+    })
   })
 
   test("usage adds up across a turn's requests, reasoning counted as output", async () => {
@@ -257,7 +387,7 @@ describe("savant: the tick's Chat Completions client", () => {
           error: {
             message: "too long",
             type: "invalid_request_error",
-            code: "context_length_exceeded",
+            code: "validation_error",
             param: "messages",
           },
         },
@@ -271,7 +401,7 @@ describe("savant: the tick's Chat Completions client", () => {
 
     expect(error).toBeInstanceOf(TickError)
     expect(error.reason).toBe("model")
-    expect(error.message).toContain("context_length_exceeded")
+    expect(error.message).toContain("validation_error")
     expect(error.message).toContain("too long")
     expect(calls).toHaveLength(1)
   })

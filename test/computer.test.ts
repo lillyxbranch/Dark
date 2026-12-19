@@ -230,8 +230,8 @@ describe("computer: my hands, discovered", () => {
   })
 })
 
-describe("the tool surface as the host sees it", () => {
-  test("fields become a JSON schema with required names and enums", () => {
+describe("the tool surface as the harness sees it", () => {
+  test("fields become a strict JSON schema: all required, optional ones nullable, enums closed", () => {
     const schema = toolJsonSchema([
       { name: "text", type: "string", description: "what to say", required: true },
       { name: "kind", type: "string", description: "which sort", values: ["a", "b"] },
@@ -242,10 +242,42 @@ describe("the tool surface as the host sees it", () => {
       type: "object",
       properties: {
         text: { type: "string", description: "what to say" },
-        kind: { type: "string", enum: ["a", "b"], description: "which sort" },
-        tags: { type: "array", items: { type: "string" }, description: "labels" },
+        kind: { type: ["string", "null"], enum: ["a", "b", null], description: "which sort" },
+        tags: { type: ["array", "null"], items: { type: "string" }, description: "labels" },
       },
-      required: ["text"],
+      required: ["text", "kind", "tags"],
+      additionalProperties: false,
+    })
+  })
+
+  test("an object field is a strict object of its own, never an open one", () => {
+    const schema = toolJsonSchema([
+      {
+        name: "draft",
+        type: "object",
+        description: "how it might be built",
+        properties: [
+          { name: "language", type: "string", description: "what it is written in", required: true },
+          { name: "files", type: "string[]", description: "what it touches" },
+        ],
+      },
+    ])
+
+    expect(schema).toEqual({
+      type: "object",
+      properties: {
+        draft: {
+          type: ["object", "null"],
+          properties: {
+            language: { type: "string", description: "what it is written in" },
+            files: { type: ["array", "null"], items: { type: "string" }, description: "what it touches" },
+          },
+          required: ["language", "files"],
+          additionalProperties: false,
+          description: "how it might be built",
+        },
+      },
+      required: ["draft"],
       additionalProperties: false,
     })
   })
