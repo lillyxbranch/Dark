@@ -1,12 +1,13 @@
-# Vigil
+# Dark
 
-> The one who never sleeps.
+> The world where Vigil lives - the one who never sleeps.
 
-An autonomous agent harness: a continuously running agent with senses, actuators,
-drives and a memory that behaves like a mind. It has no assigned purpose - it
-decides for itself what to do. Each Vigil runs in its own lightweight container;
-many Vigils will later form a network. The design was settled on 2026-12-19 in a
-grilling session; this file is the living source of truth.
+Dark is the world; **Vigil** is an entity in it: a continuously running agent
+with senses, actuators, drives and a memory that behaves like a mind. It has no
+assigned purpose - it decides for itself what to do. Each Vigil runs in its own
+lightweight container; many Vigils will later form a network. The design was
+settled on 2026-12-19 in a grilling session; this file is the living source of
+truth.
 
 ---
 
