@@ -1,7 +1,8 @@
 import { Effect } from "effect"
 import type { Thread } from "../memory/memory"
+import { asRecord, asText } from "../shared/read"
 import type { MemoryPort, ToolOutcome, ToolSpec } from "./ports"
-import type { TickTool } from "./tools"
+import type { TickTool } from "./ports"
 
 /**
  * Goals: the list I carry across ticks.
@@ -29,7 +30,7 @@ export const findGoal = (memory: Pick<GoalsMemoryPort, "openLoops">, key: string
   return goals.find((goal) => goal.id === key) ?? goals.find((goal) => goal.title.trim().toLowerCase() === wanted)
 }
 
-const asText = (value: unknown): string => (typeof value === "string" ? value.trim() : "")
+const asTextOrEmpty = (value: unknown): string => asText(value) ?? ""
 
 /**
  * One goals-tool call, as the model sees its result.
@@ -38,10 +39,10 @@ const asText = (value: unknown): string => (typeof value === "string" ? value.tr
  * a confused call never costs me the turn.
  */
 export const runGoalsTool = (memory: GoalsMemoryPort, input: unknown): ToolOutcome => {
-  const record = typeof input === "object" && input !== null ? (input as Record<string, unknown>) : {}
+  const record = asRecord(input) ?? {}
   const action = typeof record.action === "string" ? record.action : "list"
-  const title = asText(record.title)
-  const summary = asText(record.summary)
+  const title = asTextOrEmpty(record.title)
+  const summary = asTextOrEmpty(record.summary)
 
   switch (action) {
     case "list": {

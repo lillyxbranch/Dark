@@ -10,8 +10,8 @@ entities exist and act.
 ## Vigil
 
 "Vigil: The one who never sleeps" - an autonomous entity living in Dark. It has
-senses, actuators, drives, a memory and a self. One Vigil runs per container;
-many may later form a network. Not a chatbot and not a tool: it has no assigned
+senses, actuators, drives, a memory and a self. One Vigil runs per room; many
+rooms may later form a network. Not a chatbot and not a tool: it has no assigned
 purpose and decides for itself what to do.
 
 ## Tick
@@ -49,7 +49,8 @@ between 0 and 1 that drifts upward over time and is satisfied by actions.
 
 ## Thread
 
-An open loop: a goal or intention that persists across ticks.
+An open loop: a goal or intention that persists across ticks. Today *thread*,
+*goal* and *open loop* are the same record; the words are aliases, not layers.
 
 ## Focus
 
@@ -64,8 +65,9 @@ grows; the core is never rewritten.
 
 ## Working memory
 
-The bounded context assembled each tick from the self block, threads, today's
-day page, recent episodes and cued recalls.
+The bounded context assembled each tick from the self block, drives, this
+moment, threads, today's day page, cued recalls, the inbox, attached prompt
+sections and what attention settled on.
 
 ## Day page
 

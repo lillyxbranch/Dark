@@ -3,18 +3,18 @@ import { mkdtempSync, rmSync } from "node:fs"
 import { tmpdir } from "node:os"
 import { join } from "node:path"
 import { makeMemory } from "../src/memory/memory"
+import { NOW, testMemory } from "./support/fixtures"
 
-const NOW = new Date("2026-12-19T12:00:00.000Z")
 
 describe("memory: harness state", () => {
   test("an unwritten key is nothing", () => {
-    const memory = makeMemory({ now: () => NOW })
+    const memory = testMemory()
     expect(memory.readState("breath")).toBeNull()
     memory.close()
   })
 
   test("state is written and read back whole", () => {
-    const memory = makeMemory({ now: () => NOW })
+    const memory = testMemory()
     const value = JSON.stringify({ intervalMs: 60_000, day: "2026-12-19", spent: 1_000 })
 
     memory.writeState("breath", value)
@@ -24,7 +24,7 @@ describe("memory: harness state", () => {
   })
 
   test("writing again replaces the value instead of piling up", () => {
-    const memory = makeMemory({ now: () => NOW })
+    const memory = testMemory()
     memory.writeState("breath", "first")
     memory.writeState("breath", "second")
     expect(memory.readState("breath")).toBe("second")
@@ -32,7 +32,7 @@ describe("memory: harness state", () => {
   })
 
   test("different keys are different facts", () => {
-    const memory = makeMemory({ now: () => NOW })
+    const memory = testMemory()
     memory.writeState("breath", "slow")
     memory.writeState("runner", "room-07")
     expect(memory.readState("breath")).toBe("slow")

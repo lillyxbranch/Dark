@@ -2,10 +2,10 @@ import { describe, expect, test } from "bun:test"
 import { makeMemory } from "../src/memory/memory"
 import type { VigilEventInput } from "../src/logging/event"
 import { makeSelfModel, selfRevisedEvent, type SelfVersion } from "../src/self/self-model"
+import { NOW, testMemory } from "./support/fixtures"
 
-const NOW = new Date("2026-12-19T12:00:00.000Z")
 
-const memory = () => makeMemory({ now: () => NOW })
+const memory = () => testMemory()
 
 describe("self-model: the identity block I may rewrite", () => {
   test("is empty at birth: I have not said anything about myself yet", () => {

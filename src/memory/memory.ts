@@ -9,6 +9,7 @@ import {
   stabilityDays,
 } from "./ranking"
 import { openMemoryDatabase } from "./schema"
+import { clamp, wordsOf } from "../shared/text"
 
 /** A reference to one memory across the tables: `episode:12`, `note:3`, ... */
 export type MemoryId = string
@@ -373,8 +374,6 @@ interface PartRow {
   readonly activated_at: string | null
 }
 
-const clamp = (value: number, min: number, max: number): number => Math.min(max, Math.max(min, value))
-
 /** How many rows each retrieval method contributes before reranking. */
 const CANDIDATE_LIMIT = 50
 
@@ -461,8 +460,8 @@ const toPartState = (row: PartRow): PartState => ({
 
 /** Turn free text into a safe FTS5 MATCH expression (any term may match). */
 export const toFtsQuery = (query: string): string | null => {
-  const terms = query.match(/[\p{L}\p{N}_]+/gu)
-  if (terms === null || terms.length === 0) return null
+  const terms = wordsOf(query)
+  if (terms.length === 0) return null
   return terms.map((term) => `"${term}"`).join(" OR ")
 }
 

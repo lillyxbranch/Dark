@@ -12,8 +12,7 @@ import type { LifeRecord } from "../src/memory/memory"
 import { makeMemory } from "../src/memory/memory"
 import { initialDrives } from "../src/self/identity"
 import { fixedClock, fixedWorld, scriptedModel } from "./support/ports"
-
-const NOW = new Date("2026-12-19T12:00:00.000Z")
+import { DAY, NOW, rest, testMemory } from "./support/fixtures"
 
 const life = (patch: Partial<LifeRecord> = {}): LifeRecord => ({
   bornAt: "2026-12-19T10:00:00.000Z",
@@ -26,7 +25,7 @@ const life = (patch: Partial<LifeRecord> = {}): LifeRecord => ({
 
 describe("memory: the life record", () => {
   test("a life is written once, read back, and replaced - never duplicated", () => {
-    const memory = makeMemory({ now: () => NOW })
+    const memory = testMemory()
     expect(memory.life()).toBeNull()
 
     memory.saveLife(life())
@@ -40,7 +39,7 @@ describe("memory: the life record", () => {
 
 describe("memory: the durable inbox", () => {
   test("inputs wait in the inbox until they are consumed, and never come back after", () => {
-    const memory = makeMemory({ now: () => NOW })
+    const memory = testMemory()
     const first = memory.enqueueInbox({ item: "the operator left a note" })
     const second = memory.enqueueInbox({ item: "a knock at the door", source: "chat" })
 
@@ -59,7 +58,7 @@ describe("memory: the durable inbox", () => {
 
 describe("memory: one episode per work", () => {
   test("writing the same work twice keeps the first episode and counts it once", () => {
-    const memory = makeMemory({ now: () => NOW })
+    const memory = testMemory()
 
     const first = memory.writeEpisode({ summary: "I found the lamp.", workKey: "tick:7" })
     const second = memory.writeEpisode({ summary: "I found the lamp again.", workKey: "tick:7" })
@@ -70,7 +69,7 @@ describe("memory: one episode per work", () => {
   })
 
   test("different work and keyless episodes are never merged", () => {
-    const memory = makeMemory({ now: () => NOW })
+    const memory = testMemory()
 
     memory.writeEpisode({ summary: "one", workKey: "tick:7" })
     memory.writeEpisode({ summary: "two", workKey: "tick:8" })
@@ -143,7 +142,7 @@ describe("survival: waking after a restart", () => {
 
 describe("survival: the boot", () => {
   test("waking reconciles the life against the clock, saves it, and hands back the waiting inbox", async () => {
-    const memory = makeMemory({ now: () => NOW })
+    const memory = testMemory()
     memory.enqueueInbox({ item: "a note from the operator" })
 
     const first = await Effect.runPromise(wake({ memory, clock: fixedClock(NOW), beat: "1 minute" }))
@@ -163,7 +162,7 @@ describe("survival: the boot", () => {
   })
 
   test("advancing life consumes its inputs in the same durable step", () => {
-    const memory = makeMemory({ now: () => NOW })
+    const memory = testMemory()
     const waiting = memory.enqueueInbox({ item: "a knock" })
 
     const next = memory.advanceLife({ consumed: [waiting.id], life: life({ livedTicks: 101, worldBeats: 121 }) })
@@ -176,7 +175,7 @@ describe("survival: the boot", () => {
 
 describe("survival: one heartbeat with bookkeeping", () => {
   test("a tick consumes only the inputs it carried; the rest wait for the next tick", async () => {
-    const memory = makeMemory({ now: () => NOW })
+    const memory = testMemory()
     for (let index = 0; index < MAX_INBOX + 5; index++) memory.enqueueInbox({ item: `input ${index}` })
 
     let carried: readonly string[] = []
@@ -210,7 +209,7 @@ describe("survival: one heartbeat with bookkeeping", () => {
   })
 
   test("a completed tick consumes its backlog and is lived; a failed one leaves the backlog and only passes a beat", async () => {
-    const memory = makeMemory({ now: () => NOW })
+    const memory = testMemory()
     memory.enqueueInbox({ item: "a knock" })
     const before = life({ worldBeats: 120, livedTicks: 100 })
 
@@ -221,7 +220,7 @@ describe("survival: one heartbeat with bookkeeping", () => {
         life: before,
         tick: (input) =>
           runTick(input, {
-            model: scriptedModel({ calls: [{ id: "call-1", name: "rest", input: { journal: "I answered it." } }] }),
+            model: scriptedModel({ calls: [rest({ journal: "I answered it." })] }),
             memory,
             world: fixedWorld(momentAt({ worldBeat: 120, localBeat: 100, wall: NOW })),
             clock: fixedClock(NOW),
@@ -256,10 +255,8 @@ describe("survival: one heartbeat with bookkeeping", () => {
 })
 
 describe("survival: a kill and a restart", () => {
-  const DAY = "2026-12-19"
-  const T0 = new Date("2026-12-19T12:00:00.000Z")
+    const T0 = new Date("2026-12-19T12:00:00.000Z")
   const T1 = new Date("2026-12-19T13:10:00.000Z")
-  const rest = (input: unknown): ToolCall => ({ id: "call-1", name: "rest", input })
 
   test("missed time is accounted, backlogged inputs survive, and retried work writes no second episode", async () => {
     const room = mkdtempSync(join(tmpdir(), "dark-survival-"))

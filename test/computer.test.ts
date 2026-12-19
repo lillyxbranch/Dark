@@ -2,7 +2,7 @@ import { describe, expect, test } from "bun:test"
 import { Deferred, Effect, Fiber, Ref } from "effect"
 import { toolJsonSchema, type App, type CallRecord, type ToolContext } from "../src/computer/app"
 import { makeCalculatorApp } from "../src/computer/apps/calculator"
-import { makeComputer } from "../src/computer/computer"
+import { availabilityOf, makeComputer } from "../src/computer/computer"
 
 const at = { beat: 1, worldBeat: 1, day: "2026-12-19", wall: "2026-12-19T12:00:00.000Z" }
 const context: ToolContext = { at }
@@ -24,6 +24,15 @@ const names = (computer: ReturnType<typeof make>["computer"]): string[] => compu
 const invoke = (computer: ReturnType<typeof make>["computer"], name: string, input: unknown = {}, ctx = context) =>
   Effect.runPromise(computer.invoke({ id: "call-1", name, input }, ctx))
 
+/** Power the machine on and open every named app, as a living turn would. */
+const wakeUp = async (
+  computer: ReturnType<typeof make>["computer"],
+  apps: readonly string[],
+): Promise<void> => {
+  await invoke(computer, "computer.power", { on: true })
+  for (const app of apps) await invoke(computer, "computer.open", { app })
+}
+
 describe("computer: my hands, discovered", () => {
   test("before it is on, the only interface is the power toggle", () => {
     const { computer } = make()
@@ -31,24 +40,55 @@ describe("computer: my hands, discovered", () => {
     expect(computer.prompt(at)).toContain("It is off")
   })
 
-  test("powering on reveals the apps and registers their tools", async () => {
+  test("powering on wakes the machine but opens no app: discovery is one at a time", async () => {
     const { computer } = make()
     const result = await invoke(computer, "computer.power", { on: true })
 
     expect(result.isError).toBeUndefined()
     const registered = names(computer)
-    expect(registered).toContain("calculator.compute")
-    expect(registered).toContain("notes.list")
-    expect(registered).toContain("computer.access")
-    expect(registered).toContain("computer.notifications")
+    expect(registered).toEqual(["computer.power", "computer.access", "computer.notifications", "computer.open", "computer.help"])
+    expect(registered).not.toContain("calculator.compute")
     expect(computer.prompt(at)).toContain("It is on")
+    expect(computer.prompt(at)).toContain("Nothing is open yet")
+  })
+
+  test("opening one app discovers just that app and registers its tools", async () => {
+    const { computer } = make()
+    await invoke(computer, "computer.power", { on: true })
+
+    const opened = await invoke(computer, "computer.open", { app: "calculator" })
+
+    expect(opened.isError).toBeUndefined()
+    expect(names(computer)).toContain("calculator.compute")
+    expect(names(computer)).not.toContain("notes.list")
+    expect(computer.discovered()).toEqual(["calculator"])
     expect(computer.prompt(at)).toContain("calculator")
-    expect(computer.prompt(at)).toContain("notes")
+    expect(computer.prompt(at)).not.toContain("notes")
+
+    await invoke(computer, "computer.open", { app: "notes" })
+    expect(computer.discovered()).toEqual(["calculator", "notes"])
+    expect(names(computer)).toContain("notes.list")
+  })
+
+  test("an app is discovered only while the computer is on, and only if it exists", async () => {
+    const { computer } = make()
+    // While off, the open tool does not exist at all: only power is reachable.
+    const whileOff = await Effect.runPromise(
+      Effect.flip(computer.invoke({ id: "open-off", name: "computer.open", input: { app: "chat" } }, context)),
+    )
+    expect(whileOff.reason).toBe("unknown-tool")
+    expect(computer.discovered()).toEqual([])
+
+    await invoke(computer, "computer.power", { on: true })
+    const unknown = await invoke(computer, "computer.open", { app: "chat" })
+    expect(unknown.isError).toBe(true)
+    expect(unknown.content).toContain("chat")
+    expect(computer.discovered()).toEqual([])
   })
 
   test("powering off takes the apps away but not the knowledge of them", async () => {
     const { computer } = make()
-    await invoke(computer, "computer.power", { on: true })
+    await wakeUp(computer, ["calculator", "notes"])
     await invoke(computer, "computer.power", { on: false })
 
     expect(names(computer)).toEqual(["computer.power"])
@@ -56,11 +96,12 @@ describe("computer: my hands, discovered", () => {
 
     await invoke(computer, "computer.power", { on: true })
     expect(names(computer)).toContain("calculator.compute")
+    expect(names(computer)).toContain("notes.list")
   })
 
   test("access can be denied to myself: app calls are refused, the toggles still work", async () => {
     const { computer } = make()
-    await invoke(computer, "computer.power", { on: true })
+    await wakeUp(computer, ["calculator"])
     await invoke(computer, "computer.access", { on: false })
 
     const refused = await invoke(computer, "calculator.compute", { expression: "1+1" })
@@ -82,21 +123,36 @@ describe("computer: my hands, discovered", () => {
     expect(computer.prompt(at)).toContain("Notifications are on")
   })
 
+  test("the availability port answers from power, discovery and notifications", async () => {
+    const { computer } = make()
+    const availability = availabilityOf(computer)
+
+    expect(await Effect.runPromise(availability.appAvailable("calculator"))).toBe(false)
+    await wakeUp(computer, ["calculator"])
+    expect(await Effect.runPromise(availability.appAvailable("calculator"))).toBe(true)
+    expect(await Effect.runPromise(availability.appAvailable("notes"))).toBe(false)
+    expect(await Effect.runPromise(availability.notificationsEnabled())).toBe(false)
+
+    await invoke(computer, "computer.notifications", { on: true })
+    expect(await Effect.runPromise(availability.notificationsEnabled())).toBe(true)
+  })
+
   test("every call is logged, refusals included", async () => {
     const { computer, calls } = make()
-    await invoke(computer, "computer.power", { on: true })
+    await wakeUp(computer, ["calculator"])
     await invoke(computer, "calculator.compute", { expression: "2+2" })
     await invoke(computer, "computer.access", { on: false })
     await invoke(computer, "calculator.compute", { expression: "3+3" })
 
     expect(calls.map((record) => record.name)).toEqual([
       "computer.power",
+      "computer.open",
       "calculator.compute",
       "computer.access",
       "calculator.compute",
     ])
-    expect(calls[1]?.ok).toBe(true)
-    expect(calls[3]?.ok).toBe(false)
+    expect(calls[2]?.ok).toBe(true)
+    expect(calls[4]?.ok).toBe(false)
   })
 
   test("a tool that was never discovered cannot be called", async () => {
@@ -107,14 +163,34 @@ describe("computer: my hands, discovered", () => {
 
   test("each app offers help on demand, generated from what it can do", async () => {
     const { computer } = make()
-    await invoke(computer, "computer.power", { on: true })
+    await wakeUp(computer, ["calculator"])
 
     const help = await invoke(computer, "calculator.help")
     expect(help.content).toContain("calculator.compute")
 
     const computerHelp = await invoke(computer, "computer.help")
     expect(computerHelp.content).toContain("computer.power")
+    expect(computerHelp.content).toContain("computer.open")
     expect(computerHelp.content).toContain("computer.access")
+  })
+
+  test("a part's app is opened like any other, and detached when the part leaves", async () => {
+    const { computer } = make([])
+    const partApp: App = {
+      name: "weather_eye",
+      summary: "a part of me: weather_eye",
+      tools: [{ name: "weather_eye.look", description: "Look outside.", handler: () => Effect.succeed({ content: "clear" }) }],
+    }
+    computer.attach(partApp)
+    await invoke(computer, "computer.power", { on: true })
+
+    expect(names(computer)).not.toContain("weather_eye.look")
+    await invoke(computer, "computer.open", { app: "weather_eye" })
+    expect(names(computer)).toContain("weather_eye.look")
+
+    computer.detach("weather_eye")
+    expect(names(computer)).not.toContain("weather_eye.look")
+    expect(computer.discovered()).not.toContain("weather_eye")
   })
 
   test("cancelling a call stops it in flight", async () => {
@@ -139,7 +215,7 @@ describe("computer: my hands, discovered", () => {
       ],
     }
     const { computer } = make([slow])
-    await invoke(computer, "computer.power", { on: true })
+    await wakeUp(computer, ["notes"])
 
     const cancel = Deferred.makeUnsafe<void>()
     const fiber = Effect.runFork(

@@ -1,4 +1,5 @@
 import type { DayPage, Episode, FadingMemory } from "../memory/memory"
+import { asRecord, asText } from "../shared/read"
 import type { DayToSleep, ExtractedNote } from "./model"
 
 /**
@@ -27,12 +28,13 @@ export const dayPagePrompt = ({ day, episodes }: DayToSleep): string =>
 export const extractPrompt = (episodes: readonly Episode[]): string =>
   [
     "You are the sleeping part of Vigil's mind, keeping what is durable from lived experience.",
-    "Distill the episodes below into facts (what is true about the world or myself) and reflections (what I understood).",
+    "Distill the episodes below into facts (what is true about the world or myself), reflections (what I understood) and skills (how to do something, rewritten when a procedure failed).",
     "Episodes:",
     ...episodes.map(episodeLine),
     "",
     'Answer with ONLY a JSON array of objects like {"kind":"fact","subject":"the lamp","text":"The lamp is dim."}.',
-    'kind is "fact" or "reflection"; subject is a short stable lowercase name for what the note is about.',
+    'kind is "fact", "reflection" or "skill"; subject is a short stable lowercase name for what the note is about.',
+    "A skill note is a short how-to; give it the same subject as the skill it replaces so the old one is closed, not lost.",
     "Use [] when nothing is worth keeping.",
   ].join("\n")
 
@@ -55,14 +57,6 @@ export const reflectPrompt = (pages: readonly DayPage[]): string =>
     "Answer NONE when nothing surfaces.",
   ].join("\n")
 
-const asRecord = (value: unknown): Record<string, unknown> | null =>
-  typeof value === "object" && value !== null && !Array.isArray(value)
-    ? (value as Record<string, unknown>)
-    : null
-
-const asText = (value: unknown): string | null =>
-  typeof value === "string" && value.trim().length > 0 ? value.trim() : null
-
 /** Read a model's extraction answer: a JSON array, fenced or surrounded by prose, entries validated. */
 export const parseExtractedNotes = (answer: string): readonly ExtractedNote[] => {
   const start = answer.indexOf("[")
@@ -84,7 +78,8 @@ export const parseExtractedNotes = (answer: string): readonly ExtractedNote[] =>
     const kind = record.kind
     const subject = asText(record.subject)
     const text = asText(record.text)
-    if ((kind !== "fact" && kind !== "reflection") || subject === null || text === null) continue
+    if ((kind !== "fact" && kind !== "reflection" && kind !== "skill") || subject === undefined || text === undefined)
+      continue
     notes.push({ kind, subject, text })
   }
   return notes

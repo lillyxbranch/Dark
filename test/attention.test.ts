@@ -2,8 +2,8 @@ import { describe, expect, test } from "bun:test"
 import { attend, driveRelevance, nextFocus, noveltyOf, rankGoals, urgencyOf } from "../src/brain/attention"
 import type { Thread } from "../src/memory/memory"
 import { DRIVE_NAMES, type DriveLevels } from "../src/self/identity"
+import { NOW } from "./support/fixtures"
 
-const NOW = new Date("2026-12-19T12:00:00.000Z")
 const MINUTE = 60_000
 
 const minutesAgo = (minutes: number): string => new Date(NOW.getTime() - minutes * MINUTE).toISOString()

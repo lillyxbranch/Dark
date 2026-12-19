@@ -11,6 +11,8 @@
  * inputs, and this module says how long to wait before the next one.
  */
 
+import { clamp } from "../shared/text"
+
 /** The rhythm's shape, in milliseconds. */
 export interface BreathConfig {
   /** Where a fresh breath starts: one minute. */
@@ -53,8 +55,6 @@ export interface Breath {
   /** Tokens/compute spent today. */
   readonly spent: number
 }
-
-const clamp = (value: number, min: number, max: number): number => Math.min(max, Math.max(min, value))
 
 const finite = (value: number): boolean => Number.isFinite(value)
 

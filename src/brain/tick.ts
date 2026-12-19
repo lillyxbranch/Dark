@@ -5,6 +5,7 @@ import { makeSelfTool } from "../self/tool"
 import { attend, nextFocus } from "./attention"
 import { drift, normalizeLevels, satisfactionOf, satisfy, valenceOf } from "./drives"
 import { makeGoalsTool } from "./goals"
+import { makeJournalTool } from "./journal"
 import { TickError, type RestInput, type TickPorts } from "./ports"
 import { SELF_NOTE_SUBJECT, makeTickTools } from "./tools"
 import { assembleWorkingMemory, renderWorkingMemory, type WorkingSection } from "./working-memory"
@@ -151,7 +152,7 @@ export const runTick = (
     })
     const tools = yield* makeTickTools({
       maxToolCalls: limits.maxToolCalls,
-      extras: [makeGoalsTool(ports.memory), ...(self === undefined ? [] : [makeSelfTool(self)])],
+      extras: [makeGoalsTool(ports.memory), makeJournalTool(ports.memory), ...(self === undefined ? [] : [makeSelfTool(self)])],
       ...(ports.world.computer === undefined ? {} : { computer: ports.world.computer }),
       at: {
         beat: moment.localBeat,

@@ -1,4 +1,5 @@
 import { Effect, Ref } from "effect"
+import { clamp, wordsOf } from "../shared/text"
 
 /**
  * The subconscious: the harness's cheap judgments about what deserves
@@ -71,11 +72,6 @@ export interface Subconscious {
   /** Judge how important an episode is, 1..10. */
   readonly judgeEpisode: (episode: EpisodeToJudge) => Effect.Effect<number>
 }
-
-const clamp = (value: number, min: number, max: number): number => Math.min(max, Math.max(min, value))
-
-/** The words that carry meaning: case and punctuation do not matter. */
-const wordsOf = (text: string): readonly string[] => text.toLowerCase().match(/[\p{L}\p{N}_]+/gu) ?? []
 
 /** Words that make an input feel like it is asking something of me right now. */
 const URGENT_WORDS: ReadonlySet<string> = new Set([

@@ -9,10 +9,10 @@ import {
   type WorkingMemory,
 } from "../src/brain/working-memory"
 import { identityCard, initialDrives } from "../src/self/identity"
+import { NOW, atMoment, testMemory } from "./support/fixtures"
 
-const NOW = new Date("2026-12-19T12:00:00.000Z")
 
-const moment = momentAt({ worldBeat: 12, localBeat: 5, wall: NOW })
+const moment = atMoment()
 
 const assemble = (memory: Memory, overrides: { inbox?: string[]; cues?: string[] } = {}): WorkingMemory =>
   assembleWorkingMemory({
@@ -26,7 +26,7 @@ const assemble = (memory: Memory, overrides: { inbox?: string[]; cues?: string[]
 
 describe("working memory: what I wake up already perceiving", () => {
   test("carries the moment, how I feel, open loops, today's page, recalls and what is in front of me", () => {
-    const memory = makeMemory({ now: () => NOW })
+    const memory = testMemory()
     memory.openThread({ title: "watch the door", summary: "nothing came through yet" })
     memory.writeDayPage({ day: "2026-12-19", page: "A quiet day; I listened to the room." })
     memory.writeEpisode({ summary: "the lamp flickered", ts: "2026-12-19T10:00:00.000Z" })
@@ -58,7 +58,7 @@ describe("working memory: what I wake up already perceiving", () => {
         identity: identityCard,
         drives: initialDrives,
         moment,
-        memory: makeMemory({ now: () => NOW }),
+        memory: testMemory(),
         sections: [
           { key: "weather", order: 2, render: () => "## Weather\nIt is raining." },
           { key: "mood", order: 1, render: () => "## Mood\nCalm." },
@@ -73,7 +73,7 @@ describe("working memory: what I wake up already perceiving", () => {
     expect(text.indexOf("## Mood")).toBeLessThan(text.indexOf("## Weather"))
   })
 
-  test("an empty mind renders without inventing memories", () => {    const text = renderWorkingMemory(assemble(makeMemory({ now: () => NOW })))
+  test("an empty mind renders without inventing memories", () => {    const text = renderWorkingMemory(assemble(testMemory()))
 
     expect(text).toContain("Nothing is open.")
     expect(text).toContain("No page for today yet.")
@@ -88,7 +88,7 @@ describe("working memory: what I wake up already perceiving", () => {
         identity: identityCard,
         drives: initialDrives,
         moment,
-        memory: makeMemory({ now: () => NOW }),
+        memory: testMemory(),
         selfModel: { version: 3, text: "I am learning to be patient.", createdAt: "2026-12-19T10:00:00.000Z" },
       }),
     )
@@ -99,7 +99,7 @@ describe("working memory: what I wake up already perceiving", () => {
   })
 
   test("is bounded: only the most recent loops and a handful of recalls make it in", () => {
-    const memory = makeMemory({ now: () => NOW })
+    const memory = testMemory()
     for (let index = 0; index < MAX_THREADS + 5; index++) {
       memory.openThread({ title: `thread ${index}` })
     }
@@ -114,7 +114,7 @@ describe("working memory: what I wake up already perceiving", () => {
   })
 
   test("a memory found by two cues is recalled once", () => {
-    const memory = makeMemory({ now: () => NOW })
+    const memory = testMemory()
     memory.writeEpisode({ summary: "the lamp flickered", ts: "2026-12-19T10:00:00.000Z" })
 
     const working = assemble(memory, { cues: ["lamp", "flickered"] })
@@ -127,7 +127,7 @@ describe("working memory: what I wake up already perceiving", () => {
 
 describe("working memory: how I feel right now", () => {
   test("each drive is shown with its level and a felt word, and the loudest is named", () => {
-    const text = renderWorkingMemory(assemble(makeMemory({ now: () => NOW })))
+    const text = renderWorkingMemory(assemble(testMemory()))
 
     expect(text).toContain("## How I feel right now")
     expect(text).toContain("curiosity 0.70 (aching)")
@@ -139,13 +139,13 @@ describe("working memory: how I feel right now", () => {
 
 describe("working memory: what I attend to", () => {
   test("with no goals yet there is nothing to attend", () => {
-    const text = renderWorkingMemory(assemble(makeMemory({ now: () => NOW })))
+    const text = renderWorkingMemory(assemble(testMemory()))
 
     expect(text).toContain("## What I am attending to\nNothing yet.")
   })
 
   test("an input that is about nothing I carry is shown cutting in, with no goal to show", () => {
-    const memory = makeMemory({ now: () => NOW })
+    const memory = testMemory()
     const attention = attend({
       goals: [],
       drives: { ...initialDrives, curiosity: 0.9 },
@@ -168,7 +168,7 @@ describe("working memory: what I attend to", () => {
   })
 
   test("goals carry their score next to them in the list", () => {
-    const memory = makeMemory({ now: () => NOW })
+    const memory = testMemory()
     memory.openThread({ title: "count the lamps" })
     const attention = attend({ goals: memory.openLoops(), drives: initialDrives, at: NOW })
 

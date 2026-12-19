@@ -1,5 +1,6 @@
 import { Effect } from "effect"
 import type { Link, Memory, Note } from "../memory/memory"
+import { termsOf } from "../shared/text"
 import type { SleepModel } from "./model"
 
 /** What one sleep job runs against: the mind, and the model work of sleep. */
@@ -19,23 +20,6 @@ export const RELATED_LINK = "related"
 
 /** Two notes are related when they share at least this many meaningful terms. */
 export const MIN_SHARED_TERMS = 2
-
-/** Words too common to say anything about what a note is about. */
-const STOPWORDS = new Set([
-  "and", "are", "but", "for", "from", "had", "has", "have", "her", "his", "into", "its", "not",
-  "one", "our", "out", "she", "that", "the", "their", "them", "then", "there", "these", "they",
-  "this", "those", "was", "were", "what", "when", "where", "which", "who", "will", "with", "you",
-  "your", "above", "about", "after", "again", "all", "any", "because", "been", "before", "being",
-  "below", "between", "both", "can", "could", "did", "does", "doing", "down", "during", "each",
-  "few", "more", "most", "now", "off", "once", "only", "other", "over", "same", "should", "some",
-  "such", "than", "through", "too", "under", "until", "very", "while", "would",
-])
-
-/** The meaningful words of a text: lowercase, long enough, not a stopword. */
-export const termsOf = (text: string): readonly string[] =>
-  (text.toLowerCase().match(/[\p{L}\p{N}_]+/gu) ?? []).filter(
-    (term) => term.length >= 3 && !STOPWORDS.has(term),
-  )
 
 /** The meaningful words two texts share, sorted - how related they read. */
 export const sharedTerms = (a: string, b: string): readonly string[] => {

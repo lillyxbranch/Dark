@@ -1,6 +1,11 @@
 import { Effect, Queue, Stream } from "effect"
 
-/** Every status an order can carry, as the builder writes them. */
+/**
+ * Every status an order can carry, as the builder writes them.
+ *
+ * This is the one declaration: the Amazon app's order files and the
+ * order-status sense both speak this vocabulary, under these names.
+ */
 export const ORDER_STATUSES = [
   "accepted",
   "rejected",
@@ -10,12 +15,22 @@ export const ORDER_STATUSES = [
   "cancelled",
 ] as const
 
-export type OrderStatus = (typeof ORDER_STATUSES)[number]
+export type OrderStatusName = (typeof ORDER_STATUSES)[number]
+
+/** The builder's answer to one order, as written in `<order-id>.status.json`. */
+export interface OrderStatusFile {
+  readonly status: OrderStatusName
+  readonly by?: string
+  readonly at?: string
+  readonly note?: string
+  readonly part_id?: string
+  readonly history?: readonly unknown[]
+}
 
 /** One change in one order's life, as the Amazon app learns it. */
 export interface OrderStatusChange {
   readonly orderId: string
-  readonly status: OrderStatus
+  readonly status: OrderStatusName
   readonly note?: string
 }
 
@@ -46,12 +61,12 @@ export const makeOrderStatusFeed = (
 /** One order as the watcher reads it: the app file's shape, structurally. */
 export interface WatchedOrder {
   readonly order: { readonly id: string }
-  readonly status: { readonly status: OrderStatus; readonly note?: string } | null
+  readonly status: OrderStatusFile | null
   readonly cancelled: boolean
 }
 
 /** What an order says right now: its status file, or a cancel, or nothing yet. */
-export const orderStatusOf = (entry: WatchedOrder): { readonly status: OrderStatus; readonly note?: string } | null => {
+export const orderStatusOf = (entry: WatchedOrder): { readonly status: OrderStatusName; readonly note?: string } | null => {
   if (entry.cancelled) return { status: "cancelled" }
   if (entry.status === null) return null
   return entry.status.note === undefined
@@ -61,7 +76,7 @@ export const orderStatusOf = (entry: WatchedOrder): { readonly status: OrderStat
 
 export interface OrderStatusDiff {
   readonly changes: readonly OrderStatusChange[]
-  readonly seen: ReadonlyMap<string, OrderStatus>
+  readonly seen: ReadonlyMap<string, OrderStatusName>
 }
 
 /**
@@ -69,7 +84,7 @@ export interface OrderStatusDiff {
  * An order with no status yet is not a change - there is nothing to say.
  */
 export const orderStatusChanges = (
-  seen: ReadonlyMap<string, OrderStatus>,
+  seen: ReadonlyMap<string, OrderStatusName>,
   entries: readonly WatchedOrder[],
 ): OrderStatusDiff => {
   const next = new Map(seen)
@@ -113,7 +128,7 @@ export const watchOrderStatus = (
   options: OrderStatusWatchOptions,
 ): Effect.Effect<never> =>
   Effect.gen(function* () {
-    let seen = new Map<string, OrderStatus>()
+    let seen = new Map<string, OrderStatusName>()
     yield* Effect.forever(
       Effect.gen(function* () {
         const diff = orderStatusChanges(seen, options.source.listOrders())

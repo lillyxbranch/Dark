@@ -16,6 +16,7 @@ export type MemoryPort = Pick<
   Memory,
   | "openLoops"
   | "dayPage"
+  | "episodesOfDay"
   | "recall"
   | "touch"
   | "writeEpisode"
@@ -59,6 +60,18 @@ export type ToolExecute = (call: ToolCall) => Effect.Effect<ToolOutcome, TickErr
 export interface ToolSpec {
   readonly name: string
   readonly description: string
+}
+
+/**
+ * Any tool a turn may use beyond rest: its description and behaviour.
+ *
+ * It lives here, beside the other harness types, because both the brain's
+ * tools and the self-model's tool are built from it - the brain must not
+ * depend on the self to name its own seam.
+ */
+export interface TickTool {
+  readonly spec: ToolSpec
+  readonly execute: ToolExecute
 }
 
 /** Everything rest was given: journal, a note to the future self and the focus. */

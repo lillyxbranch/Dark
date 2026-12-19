@@ -92,8 +92,6 @@ export interface Limits {
   /** Record one completed action. */
   readonly consume: (key: string, at: WorldTime) => void
   readonly view: (key: string, at: WorldTime) => LimitView
-  /** Every action kind that has a rule, in declaration order. */
-  readonly keys: () => readonly string[]
 }
 
 /**
@@ -109,8 +107,6 @@ export const makeLimits = (
   rules: Readonly<Record<string, LimitRule>> = {},
   store: LimitCounterStore = inMemoryLimitStore(),
 ): Limits => {
-  const keys = Object.keys(rules)
-
   /** The counter for this day: a stored one from another day has expired. */
   const counter = (key: string, day: string): Counted => {
     const existing = store.read(key)
@@ -160,7 +156,5 @@ export const makeLimits = (
         readyInBeats,
       }
     },
-
-    keys: () => keys,
   }
 }

@@ -9,21 +9,13 @@ import { makeComputer } from "../src/computer/computer"
 import { makeMemory } from "../src/memory/memory"
 import { initialDrives } from "../src/self/identity"
 import { fixedClock, fixedWorld, scriptedModel } from "./support/ports"
+import { DAY, NOW, atMoment, rest, testMemory, tickPorts } from "./support/fixtures"
 
-const NOW = new Date("2026-12-19T12:00:00.000Z")
-const DAY = "2026-12-19"
-const moment = momentAt({ worldBeat: 12, localBeat: 5, wall: NOW })
+const moment = atMoment()
 
-const memory = () => makeMemory({ now: () => NOW })
+const memory = () => testMemory()
 
-const ports = (model: Model, mem = memory()): TickPorts => ({
-  model,
-  memory: mem,
-  world: fixedWorld(moment),
-  clock: fixedClock(NOW),
-})
-
-const rest = (input: unknown, id = "call-1"): ToolCall => ({ id, name: "rest", input })
+const ports = (model: Model, mem = memory()): TickPorts => tickPorts(model, { memory: mem, world: fixedWorld(moment) })
 
 /** Episodes persisted for the tick's day, counted through the public memory API. */
 const episodes = (mem: ReturnType<typeof memory>): number => mem.dayPage(DAY)?.episodeCount ?? 0
@@ -52,13 +44,13 @@ describe("tick: one bounded turn of Vigil's life", () => {
     expect(episodes(mem)).toBe(1)
   })
 
-  test("a quiet tick - rest without a journal - writes no episode", async () => {
+  test("a rest missing its payload is refused, so the turn cannot end", async () => {
     const mem = memory()
-    const outcome = await Effect.runPromise(
-      runTick({}, ports(scriptedModel({ calls: [rest({ focus: "the lamp" })] }), mem)),
+    const error = await Effect.runPromise(
+      fail(mem)(scriptedModel({ calls: [rest({ journal: undefined })] })),
     )
 
-    expect(outcome.episode).toBeNull()
+    expect(error.reason).toBe("no-rest")
     expect(mem.dayPage(DAY)).toBeNull()
   })
 
@@ -151,7 +143,7 @@ describe("tick: one bounded turn of Vigil's life", () => {
     const turn = model.turns[0]
     expect(turn?.context).toContain("watch the door")
     expect(turn?.context).toContain("a knock")
-    expect(turn?.tools.specs.map((spec) => spec.name)).toEqual(["rest", "goals"])
+    expect(turn?.tools.specs.map((spec) => spec.name)).toEqual(["rest", "goals", "journal"])
     expect(turn?.prompt).toContain("You wake.")
   })
 
@@ -305,13 +297,13 @@ describe("tick: how important the episode was", () => {
     expect(outcome.episode?.importance).toBe(3)
   })
 
-  test("a quiet tick asks nothing", async () => {
+  test("rest's own importance is never judged", async () => {
     let asked = 0
     await Effect.runPromise(
       runTick(
         {},
         {
-          ...ports(scriptedModel({ calls: [rest({ focus: "the lamp" })] })),
+          ...ports(scriptedModel({ calls: [rest({ importance: 4 })] })),
           subconscious: {
             judgeEpisode: () => Effect.sync(() => { asked += 1; return 5 }),
           },

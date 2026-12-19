@@ -3,19 +3,19 @@ import { mkdtempSync, rmSync } from "node:fs"
 import { tmpdir } from "node:os"
 import { join } from "node:path"
 import { makeMemory } from "../src/memory/memory"
+import { NOW, testMemory } from "./support/fixtures"
 
-const NOW = new Date("2026-12-19T12:00:00.000Z")
 const FELT = { survival: 0.4, energy: 0.6, curiosity: 0.7, coherence: 0.5, social: 0.2 }
 
 describe("memory: drives", () => {
   test("a mind that has never felt anything has no drives yet", () => {
-    const memory = makeMemory({ now: () => NOW })
+    const memory = testMemory()
     expect(memory.drives()).toBeNull()
     memory.close()
   })
 
   test("how I feel is written and read back", () => {
-    const memory = makeMemory({ now: () => NOW })
+    const memory = testMemory()
 
     const written = memory.writeDrives(FELT)
 

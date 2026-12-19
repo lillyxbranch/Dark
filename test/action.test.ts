@@ -17,9 +17,9 @@ import { inMemoryParts, registryBody } from "../src/computer/parts"
 import { makeMemory } from "../src/memory/memory"
 import { makeLoopbackBus, type LoopbackBus } from "../src/world/chat"
 import { fixedClock, scriptedModel } from "./support/ports"
+import { NOW, atMoment, rest, testMemory } from "./support/fixtures"
 
-const NOW = new Date("2026-12-19T12:00:00.000Z")
-const moment = momentAt({ worldBeat: 12, localBeat: 5, wall: NOW })
+const moment = atMoment()
 const at = { beat: moment.localBeat, worldBeat: moment.worldBeat, day: moment.day, wall: moment.wall }
 const dirs: string[] = []
 
@@ -70,7 +70,7 @@ const room = (extraApps: readonly App[] = []): Room => {
   return {
     ports: {
       model: scriptedModel(),
-      memory: makeMemory({ now: () => NOW }),
+      memory: testMemory(),
       world: { moment: () => Effect.succeed(moment), computer },
       clock: fixedClock(NOW),
     },
@@ -82,33 +82,38 @@ const room = (extraApps: readonly App[] = []): Room => {
 }
 
 const call = (name: string, input: unknown, id = name): ToolCall => ({ id, name, input })
-const rest = (input: unknown = {}): ToolCall => call("rest", input, "rest-1")
 
 describe("action: the computer as Vigil's hands inside a tick", () => {
   test("one tick powers the computer, computes, keeps a note, speaks and orders a part", async () => {
     const lived = room()
     const model = scriptedModel(
       { calls: [call("computer.power", { on: true })] },
+      { calls: [call("computer.open", { app: "calculator" })] },
       { calls: [call("calculator.compute", { expression: "6 * 7" })] },
+      { calls: [call("computer.open", { app: "notes" })] },
       { calls: [call("notes.write", { title: "lamp", text: "the lamp hums" })] },
-      { calls: [call("notes.read", { title: "lamp" })] },
+      { calls: [call("computer.open", { app: "chat" })] },
       { calls: [call("chat.send", { text: "hello from room-07" })] },
+      { calls: [call("computer.open", { app: "amazon" })] },
       { calls: [call("amazon.request", { kind: "sense", name: "weather_eye", purpose: "to see the sky" })] },
       { calls: [rest({ journal: "I used my hands today." })] },
     )
 
     const outcome = await Effect.runPromise(runTick({}, { ...lived.ports, model }))
 
-    expect(outcome.toolCalls).toBe(7)
+    expect(outcome.toolCalls).toBe(10)
     expect(outcome.episode?.summary).toBe("I used my hands today.")
     expect(lived.notes.get("lamp")).toBe("the lamp hums")
     expect(lived.chat.said().map((message) => message.text)).toEqual(["hello from room-07"])
     expect(lived.calls.map((record) => record.name)).toEqual([
       "computer.power",
+      "computer.open",
       "calculator.compute",
+      "computer.open",
       "notes.write",
-      "notes.read",
+      "computer.open",
       "chat.send",
+      "computer.open",
       "amazon.request",
     ])
     expect(lived.calls.every((record) => record.ok)).toBe(true)
@@ -131,7 +136,7 @@ describe("action: the computer as Vigil's hands inside a tick", () => {
     await Effect.runPromise(runTick({}, { ...lived.ports, model }))
 
     const turn = model.turns[0]
-    expect(turn?.tools.specs.map((spec) => spec.name)).toEqual(["rest", "goals", "computer.power"])
+    expect(turn?.tools.specs.map((spec) => spec.name)).toEqual(["rest", "goals", "journal", "computer.power"])
     expect(turn?.context).toContain("## Your computer")
     expect(turn?.context).toContain("It is off")
   })
@@ -140,6 +145,9 @@ describe("action: the computer as Vigil's hands inside a tick", () => {
     const lived = room()
     const first = scriptedModel(
       { calls: [call("computer.power", { on: true })] },
+      { calls: [call("computer.open", { app: "calculator" })] },
+      { calls: [call("computer.open", { app: "chat" })] },
+      { calls: [call("computer.open", { app: "amazon" })] },
       { calls: [call("chat.send", { text: "one" })] },
       { calls: [rest()] },
     )
@@ -158,8 +166,17 @@ describe("action: the computer as Vigil's hands inside a tick", () => {
 
   test("the room has no shell and no file system: every tool is an app or rest", async () => {
     const lived = room()
+    const opens = ["calculator", "notes", "chat", "amazon"].map((app) => ({
+      calls: [call("computer.open", { app })],
+    }))
     await Effect.runPromise(
-      runTick({}, { ...lived.ports, model: scriptedModel({ calls: [call("computer.power", { on: true })], }, { calls: [rest()] }) }),
+      runTick(
+        {},
+        {
+          ...lived.ports,
+          model: scriptedModel({ calls: [call("computer.power", { on: true })] }, ...opens, { calls: [rest()] }),
+        },
+      ),
     )
 
     const computer = lived.ports.world.computer
@@ -191,6 +208,7 @@ describe("action: the computer as Vigil's hands inside a tick", () => {
     const cancel = Deferred.makeUnsafe<void>()
     const model = scriptedModel(
       { calls: [call("computer.power", { on: true })] },
+      { calls: [call("computer.open", { app: "notes" })] },
       { calls: [{ ...call("notes.slow", {}), cancel: Deferred.await(cancel) }] },
     )
 

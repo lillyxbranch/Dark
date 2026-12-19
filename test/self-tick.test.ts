@@ -6,21 +6,13 @@ import { runTick } from "../src/brain/tick"
 import { makeMemory } from "../src/memory/memory"
 import { makeSelfModel, type SelfModel, type SelfVersion } from "../src/self/self-model"
 import { fixedClock, fixedWorld, scriptedModel } from "./support/ports"
+import { NOW, rest, testMemory, tickPorts } from "./support/fixtures"
 
-const NOW = new Date("2026-12-19T12:00:00.000Z")
-const moment = momentAt({ worldBeat: 12, localBeat: 5, wall: NOW })
+const memory = () => testMemory()
 
-const memory = () => makeMemory({ now: () => NOW })
+const ports = (model: Model, mem = memory(), self: SelfModel = makeSelfModel({ memory: mem })): TickPorts =>
+  tickPorts(model, { memory: mem, self })
 
-const ports = (model: Model, mem = memory(), self: SelfModel = makeSelfModel({ memory: mem })): TickPorts => ({
-  model,
-  memory: mem,
-  world: fixedWorld(moment),
-  clock: fixedClock(NOW),
-  self,
-})
-
-const rest = (): ToolCall => ({ id: "rest-1", name: "rest", input: {} })
 const revise = (text: string, id = "self-1"): ToolCall => ({ id, name: "self", input: { action: "revise", text } })
 
 describe("the self in a tick", () => {
@@ -29,7 +21,7 @@ describe("the self in a tick", () => {
 
     await Effect.runPromise(runTick({}, ports(model)))
 
-    expect(model.turns[0]?.tools.specs.map((spec) => spec.name)).toEqual(["rest", "goals", "self"])
+    expect(model.turns[0]?.tools.specs.map((spec) => spec.name)).toEqual(["rest", "goals", "journal", "self"])
   })
 
   test("a revision made in one tick is who I am in the next", async () => {

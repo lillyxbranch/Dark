@@ -12,6 +12,8 @@ import type { RoomOptions } from "./options"
  */
 export interface RoomLayout {
   readonly id: string
+  /** How many rooms the world is made to hold, as configured. */
+  readonly capacity: number
   /** The world directory, absolute. */
   readonly world: string
   /** `world/orders/<id>`: what the room asks the world to build. */
@@ -33,6 +35,7 @@ export const roomLayout = (options: RoomOptions, cwd: string): RoomLayout => {
   const data = absolute(options.dataDir, cwd)
   return {
     id: options.roomId,
+    capacity: options.capacity,
     world,
     orders: join(world, "orders", options.roomId),
     inventory: join(world, "inventory", options.roomId),

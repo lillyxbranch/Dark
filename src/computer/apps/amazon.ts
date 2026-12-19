@@ -14,6 +14,9 @@ import {
 } from "../app"
 import type { Limits } from "../limits"
 import type { PartsBody } from "../parts"
+import { asRecord } from "../../shared/read"
+import { oneLine } from "../../shared/text"
+import { type OrderStatusFile } from "../../world/orders"
 
 /**
  * Amazon: ordering parts from the world.
@@ -30,9 +33,6 @@ export type OrderKind = (typeof ORDER_KINDS)[number]
 
 export const ORDER_PRIORITIES = ["low", "normal", "high"] as const
 export type OrderPriority = (typeof ORDER_PRIORITIES)[number]
-
-export const ORDER_STATUSES = ["accepted", "rejected", "building", "delivered", "failed", "cancelled"] as const
-export type OrderStatusName = (typeof ORDER_STATUSES)[number]
 
 export interface OrderInterface {
   readonly inputs?: readonly string[]
@@ -59,16 +59,6 @@ export interface OrderFile extends OrderSpec {
     readonly local_beat: number
     readonly wall: string
   }
-}
-
-/** The builder's answer, written only by the builder. */
-export interface OrderStatus {
-  readonly status: OrderStatusName
-  readonly by?: string
-  readonly at?: string
-  readonly note?: string
-  readonly part_id?: string
-  readonly history?: readonly unknown[]
 }
 
 /** The room's request to stop an order. */
@@ -99,7 +89,7 @@ export interface FeedbackFile {
 /** One order as the room can see it: the request, the builder's word, any cancel. */
 export interface OrderEntry {
   readonly order: OrderFile
-  readonly status: OrderStatus | null
+  readonly status: OrderStatusFile | null
   readonly cancelled: boolean
 }
 
@@ -164,7 +154,7 @@ export const fileAmazonWorld = (options: FileAmazonWorldOptions): AmazonWorld =>
           return [
             {
               order,
-              status: readJson<OrderStatus>(join(options.ordersDir, `${order.id}.status.json`)),
+              status: readJson<OrderStatusFile>(join(options.ordersDir, `${order.id}.status.json`)),
               cancelled: readJson<CancelFile>(join(options.ordersDir, `${order.id}.cancel.json`)) !== null,
             },
           ]
@@ -223,9 +213,6 @@ const requestedAt = (at: WorldTime): OrderFile["requested_at"] => ({
   wall: at.wall,
 })
 
-const oneLine = (value: string, max = 200): string =>
-  value.length <= max ? value : `${value.slice(0, max - 1)}…`
-
 export const makeAmazonApp = (options: AmazonOptions): App => {
   const maxPending = options.maxPending ?? MAX_PENDING_ORDERS
   const maxActiveParts = options.maxActiveParts ?? MAX_ACTIVE_PARTS
@@ -275,7 +262,7 @@ export const makeAmazonApp = (options: AmazonOptions): App => {
         const inputs = stringListField(input, "inputs")
         const outputs = stringListField(input, "outputs")
         const rationale = textField(input, "rationale")
-        const draft = input !== null && typeof input === "object" ? (input as Record<string, unknown>).draft : undefined
+        const draft = asRecord(input)?.draft
         const id = newOrderId()
         const order: OrderFile = {
           id,
