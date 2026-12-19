@@ -56,6 +56,12 @@ An open loop: a goal or intention that persists across ticks.
 The thread currently attended to, chosen by drive relevance × urgency × novelty
 and preemptable by salient input.
 
+## Part
+
+A replaceable module Vigil attaches at a stable point - `Sense`, `Actuator` or
+`PromptSection` - stored on its data volume. Parts are the only way Vigil's code
+grows; the core is never rewritten.
+
 ## Working memory
 
 The bounded context assembled each tick from the self block, threads, today's

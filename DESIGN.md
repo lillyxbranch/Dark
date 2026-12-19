@@ -67,8 +67,10 @@ truth.
 - Only its own data volume is mounted; no host paths.
 - CPU / memory / disk caps.
 - Internet egress allowed; no host services reachable.
-- It may modify its own code inside the container. A pristine image is kept
-  outside so a fresh Vigil can always be booted.
+- It grows by attaching parts, not by rewriting itself: the core stays
+  read-only in the image, while replaceable parts (`Sense`, `Actuator`,
+  `PromptSection`) live on its data volume. A pristine image is kept outside so
+  a fresh Vigil can always be booted.
 - The operator holds the kill switch.
 - Later: multiple Vigils on a shared bus (see *Network*).
 
@@ -239,7 +241,8 @@ reflection, rehearsal, pruning.
 - Beliefs: reconsolidated via versioning and links.
 - Skills: procedural notes rewritten when a procedure fails.
 - Self-model: append-only revisions.
-- Code: it can write, keep or delete its own tools/plugins inside the container.
+- Code: it writes, keeps or removes parts through the attachment points; the
+  core is never edited.
 
 ---
 
