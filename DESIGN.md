@@ -109,6 +109,16 @@ Time is intrinsic perception, never discovered: every tick carries it.
 
 ---
 
+## Metabolism and limits
+
+Action is bounded by the room's physics, felt rather than lectured:
+
+- **Per-action quotas**: Amazon orders (e.g. 3 per local day, max 5 pending), chat messages (e.g. 10 per day), notes (size per note and total volume cap), active parts (e.g. 10).
+- **Cooldowns** in local beats between actions of the same kind (e.g. one order per 10 beats).
+- **Burst**: at most one action of a kind per tick.
+- Tool calls per tick are already bounded by the tick itself; Snap calls have their own budget.
+- Limits live with counters in the room's database and reset by local day. The prompt shows remaining capacity ("orders left today: 2 · chat ready in 4 beats"); a call over the limit is refused plainly and logged. No moralizing.
+
 ## Progressive disclosure
 
 Vigil is born knowing almost nothing, and the world reveals itself through use.
