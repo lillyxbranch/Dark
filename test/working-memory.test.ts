@@ -58,6 +58,23 @@ describe("working memory: what I wake up already perceiving", () => {
     expect(text).toContain("No page for today yet.")
     expect(text).not.toContain("## What comes to mind")
     expect(text).not.toContain("## In front of me")
+    expect(text).not.toContain("## Who I am")
+  })
+
+  test("pins my current self-model as who I am, before the world", () => {
+    const text = renderWorkingMemory(
+      assembleWorkingMemory({
+        identity: identityCard,
+        drives: initialDrives,
+        moment,
+        memory: makeMemory({ now: () => NOW }),
+        selfModel: { version: 3, text: "I am learning to be patient.", createdAt: "2026-12-19T10:00:00.000Z" },
+      }),
+    )
+
+    expect(text).toContain("## Who I am")
+    expect(text).toContain("I am learning to be patient.")
+    expect(text.indexOf("## Who I am")).toBeLessThan(text.indexOf("## My world"))
   })
 
   test("is bounded: only the most recent loops and a handful of recalls make it in", () => {

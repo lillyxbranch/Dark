@@ -1,5 +1,6 @@
 import type { DayPage, RecallHit, Thread } from "../memory/memory"
 import { DRIVE_NAMES, type DriveLevels, type DriveName, type IdentityCard } from "../self/identity"
+import type { SelfVersion } from "../self/self-model"
 import { feelDrive } from "./drives"
 import { lostTime, type Moment } from "./moment"
 import type { MemoryPort } from "./ports"
@@ -12,6 +13,8 @@ export const MAX_INBOX = 20
 /** Everything a tick wakes up already perceiving, gathered from the mind and the world. */
 export interface WorkingMemory {
   readonly identity: IdentityCard
+  /** The latest revision of my identity block, if I have ever revised myself. */
+  readonly selfModel: SelfVersion | null
   readonly drives: DriveLevels
   readonly moment: Moment
   readonly threads: readonly Thread[]
@@ -25,6 +28,8 @@ export interface AssembleInput {
   readonly drives: DriveLevels
   readonly moment: Moment
   readonly memory: Pick<MemoryPort, "openLoops" | "dayPage" | "recall">
+  /** The current self-model version, pinned ahead of everything else. */
+  readonly selfModel?: SelfVersion | null
   readonly inbox?: readonly string[]
   /** What to search memory with; inbox text is cued automatically. */
   readonly cues?: readonly string[]
@@ -44,6 +49,7 @@ export const assembleWorkingMemory = (input: AssembleInput): WorkingMemory => {
   }
   return {
     identity: input.identity,
+    selfModel: input.selfModel ?? null,
     drives: input.drives,
     moment: input.moment,
     threads: input.memory.openLoops().slice(0, MAX_THREADS),
@@ -75,6 +81,7 @@ export const renderWorkingMemory = (working: WorkingMemory): string => {
         )
   const lines: string[] = [
     `I am ${working.identity.name} - ${working.identity.nature}.`,
+    ...(working.selfModel === null ? [] : ["", "## Who I am", working.selfModel.text]),
     "",
     "## My world",
     working.identity.world.description,

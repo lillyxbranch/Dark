@@ -1,6 +1,7 @@
 import { Deferred, Duration, Effect } from "effect"
 import type { Episode, Note, Thread } from "../memory/memory"
 import { identityCard, type DriveLevels, type IdentityCard } from "../self/identity"
+import { makeSelfTool } from "../self/tool"
 import { drift, normalizeLevels, satisfactionOf, satisfy, valenceOf } from "./drives"
 import { TickError, type RestInput, type TickPorts } from "./ports"
 import { SELF_NOTE_SUBJECT, makeTickTools } from "./tools"
@@ -70,6 +71,7 @@ export const runTick = (
   Effect.gen(function* () {
     const moment = yield* ports.world.moment()
     const identity = input.identity ?? identityCard
+    const self = ports.self
     const now = yield* ports.clock.now()
 
     // How I feel on waking: what I left behind, aged by the time I was away.
@@ -86,10 +88,11 @@ export const runTick = (
       drives: felt,
       moment,
       memory: ports.memory,
+      selfModel: self?.current() ?? null,
       inbox: input.inbox ?? [],
       cues: input.cues ?? [],
     })
-    const tools = yield* makeTickTools(limits.maxToolCalls)
+    const tools = yield* makeTickTools(limits.maxToolCalls, self === undefined ? [] : [makeSelfTool(self)])
 
     yield* ports.model.turn({ context: renderWorkingMemory(working), prompt: wakePrompt(), tools }).pipe(
       Effect.timeout(limits.timeout),
