@@ -162,3 +162,30 @@ describe("memory: links", () => {
     })
   })
 })
+
+describe("memory: hybrid recall", () => {
+  // A toy embedder with two semantic axes, so synonyms land together without
+  // sharing any word with the query.
+  const embed = (text: string): number[] => {
+    const words = new Set(text.toLowerCase().match(/[a-z]+/g) ?? [])
+    const axis = (lexicon: readonly string[]) => (lexicon.some((word) => words.has(word)) ? 1 : 0)
+    return [axis(["cat", "feline", "nap", "keyboard"]), axis(["volcano", "erupt", "lava", "mountain"])]
+  }
+
+  test("vector similarity surfaces a memory with no keyword overlap", () => {
+    const memory = makeMemory({ embed })
+    memory.writeEpisode({ summary: "A cat slept on the keyboard" })
+
+    const hits = memory.recall("feline", 3)
+    expect(hits.map((hit) => hit.text)).toEqual(["A cat slept on the keyboard"])
+  })
+
+  test("a memory found by both keyword and vector outranks one found only by vector", () => {
+    const memory = makeMemory({ embed })
+    memory.writeEpisode({ summary: "volcano erupts" })
+    memory.writeEpisode({ summary: "lava mountain" })
+
+    const hits = memory.recall("volcano", 5)
+    expect(hits.map((hit) => hit.text)).toEqual(["volcano erupts", "lava mountain"])
+  })
+})

@@ -1,3 +1,4 @@
+import { cosineSimilarity, decodeEmbedding, encodeEmbedding } from "./embedding"
 import {
   ageInDays,
   importanceFactor,
@@ -164,6 +165,7 @@ interface EpisodeRow {
   readonly kind: string
   readonly summary: string
   readonly detail: string
+  readonly embedding: Uint8Array | null
   readonly importance: number
   readonly valence: number
   readonly strength: number
@@ -178,6 +180,7 @@ interface NoteRow {
   readonly kind: NoteKind
   readonly subject: string
   readonly text: string
+  readonly embedding: Uint8Array | null
   readonly strength: number
   readonly valid_from: string
   readonly valid_to: string | null
@@ -287,8 +290,8 @@ export const makeMemory = (options: MemoryOptions = {}): Memory => {
   const now = options.now ?? (() => new Date())
 
   const insertEpisode = db.prepare(`
-    INSERT INTO episodes (ts, day, kind, summary, detail, importance, valence, strength, last_access)
-    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+    INSERT INTO episodes (ts, day, kind, summary, detail, embedding, importance, valence, strength, last_access)
+    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
     RETURNING id
   `)
   const getEpisode = db.prepare(`SELECT * FROM episodes WHERE id = ?`)
@@ -299,8 +302,8 @@ export const makeMemory = (options: MemoryOptions = {}): Memory => {
     LIMIT ?
   `)
   const insertNote = db.prepare(`
-    INSERT INTO notes (created, updated, kind, subject, text, strength, valid_from, source_ids, last_access)
-    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+    INSERT INTO notes (created, updated, kind, subject, text, embedding, strength, valid_from, source_ids, last_access)
+    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
     RETURNING id
   `)
   const getNote = db.prepare(`SELECT * FROM notes WHERE id = ?`)
@@ -361,12 +364,11 @@ export const makeMemory = (options: MemoryOptions = {}): Memory => {
       episode_count = excluded.episode_count, consolidated_at = excluded.consolidated_at
   `)
   const getDay = db.prepare(`SELECT * FROM days WHERE day = ?`)
+  const embeddableEpisodes = db.prepare(`SELECT * FROM episodes WHERE embedding IS NOT NULL`)
+  const embeddableNotes = db.prepare(`SELECT * FROM notes WHERE embedding IS NOT NULL AND valid_to IS NULL`)
 
   /** Gather every candidate any retrieval method found, fused with RRF. */
   const gatherCandidates = (query: string): Candidate[] => {
-    const match = toFtsQuery(query)
-    if (match === null) return []
-
     const candidates = new Map<MemoryId, Candidate>()
     const add = (id: MemoryId, rank: number, make: () => Omit<Candidate, "id" | "fused">): void => {
       const prior = candidates.get(id)
@@ -374,27 +376,70 @@ export const makeMemory = (options: MemoryOptions = {}): Memory => {
       candidates.set(id, { ...(prior ?? make()), id, fused })
     }
 
-    const episodeHits = searchEpisodes.all(match, CANDIDATE_LIMIT) as EpisodeRow[]
-    episodeHits.forEach((row, index) =>
-      add(`episode:${row.id}`, index + 1, () => ({
-        type: "episode",
-        text: row.summary,
-        lastAccess: row.last_access,
-        importance01: importanceFactor(row.importance / 10),
-        accessCount: row.access_count,
-      })),
-    )
+    const match = toFtsQuery(query)
+    if (match !== null) {
+      const episodeHits = searchEpisodes.all(match, CANDIDATE_LIMIT) as EpisodeRow[]
+      episodeHits.forEach((row, index) =>
+        add(`episode:${row.id}`, index + 1, () => ({
+          type: "episode",
+          text: row.summary,
+          lastAccess: row.last_access,
+          importance01: importanceFactor(row.importance / 10),
+          accessCount: row.access_count,
+        })),
+      )
 
-    const noteHits = searchNotes.all(match, CANDIDATE_LIMIT) as NoteRow[]
-    noteHits.forEach((row, index) =>
-      add(`note:${row.id}`, index + 1, () => ({
-        type: "note",
-        text: row.text,
-        lastAccess: row.last_access,
-        importance01: importanceFactor(row.strength),
-        accessCount: row.access_count,
-      })),
-    )
+      const noteHits = searchNotes.all(match, CANDIDATE_LIMIT) as NoteRow[]
+      noteHits.forEach((row, index) =>
+        add(`note:${row.id}`, index + 1, () => ({
+          type: "note",
+          text: row.text,
+          lastAccess: row.last_access,
+          importance01: importanceFactor(row.strength),
+          accessCount: row.access_count,
+        })),
+      )
+    }
+
+    // Vector easiness: no ANN index in v0.1, so rank every embedded memory.
+    const queryEmbedding = options.embed?.(query)
+    if (queryEmbedding !== undefined) {
+      const fuseVectors = <Row extends { readonly embedding: Uint8Array | null }>(
+        rows: readonly Row[],
+        describe: (row: Row) => { readonly id: MemoryId; readonly make: () => Omit<Candidate, "id" | "fused"> },
+      ): void => {
+        rows
+          .map((row) => ({
+            ...describe(row),
+            similarity: cosineSimilarity(queryEmbedding, decodeEmbedding(row.embedding as Uint8Array)),
+          }))
+          .filter((entry) => entry.similarity > 0)
+          .sort((a, b) => b.similarity - a.similarity || a.id.localeCompare(b.id))
+          .slice(0, CANDIDATE_LIMIT)
+          .forEach((entry, index) => add(entry.id, index + 1, entry.make))
+      }
+
+      fuseVectors(embeddableEpisodes.all() as EpisodeRow[], (row) => ({
+        id: `episode:${row.id}`,
+        make: () => ({
+          type: "episode",
+          text: row.summary,
+          lastAccess: row.last_access,
+          importance01: importanceFactor(row.importance / 10),
+          accessCount: row.access_count,
+        }),
+      }))
+      fuseVectors(embeddableNotes.all() as NoteRow[], (row) => ({
+        id: `note:${row.id}`,
+        make: () => ({
+          type: "note",
+          text: row.text,
+          lastAccess: row.last_access,
+          importance01: importanceFactor(row.strength),
+          accessCount: row.access_count,
+        }),
+      }))
+    }
 
     return [...candidates.values()]
   }
@@ -405,6 +450,9 @@ export const makeMemory = (options: MemoryOptions = {}): Memory => {
       const day = ts.slice(0, 10)
       const importance = clamp(input.importance ?? 5, 1, 10)
       const valence = clamp(input.valence ?? 0, -1, 1)
+      const embedding =
+        input.embedding ??
+        options.embed?.([input.summary, input.detail ?? ""].join("\n").trim())
       const inserted = db.transaction(() => {
         const row = insertEpisode.get(
           ts,
@@ -412,6 +460,7 @@ export const makeMemory = (options: MemoryOptions = {}): Memory => {
           input.kind ?? "journal",
           input.summary,
           input.detail ?? "",
+          embedding === undefined ? null : encodeEmbedding(embedding),
           importance,
           valence,
           importance / 10,
@@ -429,6 +478,7 @@ export const makeMemory = (options: MemoryOptions = {}): Memory => {
       if (current !== null && current.text === input.text) return toNote(current)
 
       const strength = clamp(input.strength ?? 0.5, 0, 1)
+      const embedding = input.embedding ?? options.embed?.(input.text)
       const id = db.transaction(() => {
         if (current !== null) closeNote.run(at, at, current.id)
         const inserted = insertNote.get(
@@ -437,6 +487,7 @@ export const makeMemory = (options: MemoryOptions = {}): Memory => {
           input.kind,
           input.subject,
           input.text,
+          embedding === undefined ? null : encodeEmbedding(embedding),
           strength,
           at,
           JSON.stringify(input.sourceIds ?? []),
