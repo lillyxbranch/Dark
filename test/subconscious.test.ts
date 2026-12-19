@@ -1,0 +1,185 @@
+import { describe, expect, test } from "bun:test"
+import { Effect } from "effect"
+import {
+  heuristicEpisodeImportance,
+  heuristicInput,
+  makeSubconscious,
+  type Decide,
+  type DecisionAnswer,
+  type DecisionRequest,
+} from "../src/brain/subconscious"
+
+/** A decision model with a script: it answers the same way every time and records what it was asked. */
+const scriptedDecide = (
+  answers: readonly DecisionAnswer[],
+  asked: DecisionRequest[] = [],
+): Decide => (request) => {
+  asked.push(request)
+  return Effect.succeed(answers)
+}
+
+describe("subconscious: the deterministic judgment when Snap cannot help", () => {
+  test("quiet chatter is not worth interrupting", () => {
+    expect(heuristicInput("Nova: the lamp is still by the door").interrupt).toBe(false)
+  })
+
+  test("an urgent input is worth interrupting", () => {
+    expect(heuristicInput("Nova: help, the computer is on fire!").interrupt).toBe(true)
+  })
+
+  test("a repeated input is no longer novel; a fresh one is", () => {
+    const first = heuristicInput("the lamp is by the door")
+    const again = heuristicInput("the lamp is by the door", ["the lamp is by the door"])
+    const different = heuristicInput("a stranger knocked twice", ["the lamp is by the door"])
+
+    expect(first.novelty).toBe(1)
+    expect(again.novelty).toBe(0)
+    expect(different.novelty).toBeGreaterThan(again.novelty)
+  })
+
+  test("importance is always on the 1..10 scale", () => {
+    for (const text of ["", "hi", "I realized the room has no exit and it changed everything I believe!"]) {
+      const importance = heuristicInput(text).importance
+      expect(importance).toBeGreaterThanOrEqual(1)
+      expect(importance).toBeLessThanOrEqual(10)
+    }
+  })
+
+  test("a substantial episode is more important than a passing one", () => {
+    const passing = heuristicEpisodeImportance({ text: "I checked the lamp." })
+    const substantial = heuristicEpisodeImportance({
+      text: "I discovered that the wall is not a wall: the room has no exit, and I decided to stop looking for one. I felt afraid, then calm.",
+      context: ["Nova: are you there?"],
+    })
+
+    expect(substantial).toBeGreaterThan(passing)
+    expect(substantial).toBeLessThanOrEqual(10)
+  })
+})
+
+describe("subconscious: judged by Snap", () => {
+  test("one input is one decisions call asking to interrupt, how novel and how important", async () => {
+    const asked: DecisionRequest[] = []
+    const decide = scriptedDecide(
+      [
+        { type: "predicate", name: "interrupt", probability: 0.9 },
+        { type: "score", name: "novelty", score: 4, confidence: 0.9 },
+        { type: "score", name: "importance", score: 8, confidence: 0.9 },
+      ],
+      asked,
+    )
+
+    const judgment = await Effect.runPromise(
+      Effect.gen(function* () {
+        const subconscious = yield* makeSubconscious(decide)
+        return yield* subconscious.judgeInput("Nova: are you there?")
+      }),
+    )
+
+    expect(judgment).toEqual({ interrupt: true, novelty: 1, importance: 9 })
+    expect(asked).toHaveLength(1)
+    expect(asked[0]?.input[0]).toBe("Nova: are you there?")
+    expect(asked[0]?.questions.map((question) => `${question.type}:${question.name}`)).toEqual([
+      "predicate:interrupt",
+      "score:novelty",
+      "score:importance",
+    ])
+  })
+
+  test("a low interrupt probability lets the input wait for the heartbeat", async () => {
+    const decide = scriptedDecide([{ type: "predicate", name: "interrupt", probability: 0.2 }])
+
+    const judgment = await Effect.runPromise(
+      Effect.gen(function* () {
+        const subconscious = yield* makeSubconscious(decide)
+        return yield* subconscious.judgeInput("Nova: the lamp is still here")
+      }),
+    )
+
+    expect(judgment.interrupt).toBe(false)
+  })
+
+  test("how important an episode is comes from a Snap score, 1..10", async () => {
+    const decide = scriptedDecide([{ type: "score", name: "importance", score: 6, confidence: 0.8 }])
+
+    const importance = await Effect.runPromise(
+      Effect.gen(function* () {
+        const subconscious = yield* makeSubconscious(decide)
+        return yield* subconscious.judgeEpisode({ text: "I found a door that is not a door." })
+      }),
+    )
+
+    expect(importance).toBe(7)
+  })
+
+  test("what I heard before is part of the question, so novelty has a past", async () => {
+    const asked: DecisionRequest[] = []
+    const decide = scriptedDecide([], asked)
+
+    await Effect.runPromise(
+      Effect.gen(function* () {
+        const subconscious = yield* makeSubconscious(decide)
+        yield* subconscious.judgeInput("Nova: the lamp is here")
+        yield* subconscious.judgeInput("Nova: a stranger is here")
+      }),
+    )
+
+    expect(asked[1]?.input.join("\n")).toContain("Nova: the lamp is here")
+  })
+})
+
+describe("subconscious: Snap failing is only a weaker judgment", () => {
+  test("a failed decisions call leaves the deterministic judgment in place", async () => {
+    const decide: Decide = () => Effect.fail(new Error("snap is down"))
+
+    const judged = await Effect.runPromise(
+      Effect.gen(function* () {
+        const subconscious = yield* makeSubconscious(decide)
+        return {
+          input: yield* subconscious.judgeInput("Nova: help!"),
+          episode: yield* subconscious.judgeEpisode({ text: "I found the lamp." }),
+        }
+      }),
+    )
+
+    expect(judged.input).toEqual(heuristicInput("Nova: help!", []))
+    expect(judged.episode).toBe(heuristicEpisodeImportance({ text: "I found the lamp." }))
+  })
+
+  test("an error answer degrades only its own field", async () => {
+    const decide = scriptedDecide([
+      { type: "predicate", name: "interrupt", probability: 0.95 },
+      { type: "error", name: "novelty", reason: "refusal" },
+      { type: "error", name: "importance", reason: "refusal" },
+    ])
+
+    const judgment = await Effect.runPromise(
+      Effect.gen(function* () {
+        const subconscious = yield* makeSubconscious(decide)
+        return yield* subconscious.judgeInput("Nova: hello")
+      }),
+    )
+
+    const fallback = heuristicInput("Nova: hello")
+    expect(judgment.interrupt).toBe(true)
+    expect(judgment.novelty).toBe(fallback.novelty)
+    expect(judgment.importance).toBe(fallback.importance)
+  })
+
+  test("answers outside the scale are clamped, not trusted", async () => {
+    const decide = scriptedDecide([
+      { type: "predicate", name: "interrupt", probability: 7 },
+      { type: "score", name: "novelty", score: 99, confidence: 1 },
+      { type: "score", name: "importance", score: -4, confidence: 1 },
+    ])
+
+    const judgment = await Effect.runPromise(
+      Effect.gen(function* () {
+        const subconscious = yield* makeSubconscious(decide)
+        return yield* subconscious.judgeInput("Nova: hello")
+      }),
+    )
+
+    expect(judgment).toEqual({ interrupt: true, novelty: 1, importance: 1 })
+  })
+})

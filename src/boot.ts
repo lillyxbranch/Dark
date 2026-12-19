@@ -1,7 +1,7 @@
 import { OpenCode } from "@opencode/sdk/effect"
 import { Effect } from "effect"
 import type { EventLog } from "./logging/event-log"
-import { makeVigilPlugin } from "./plugin/vigil"
+import { makeVigilPlugin, type VigilPluginOptions } from "./plugin/vigil"
 
 export interface BootOptions {
   readonly log: EventLog
@@ -13,6 +13,8 @@ export interface BootOptions {
    * server) leaks into them.
    */
   readonly configContent?: string
+  /** Room-specific harness options: the mind's file, the room's id. */
+  readonly pluginOptions?: VigilPluginOptions
 }
 
 const describeCause = (cause: unknown): unknown =>
@@ -36,7 +38,7 @@ export const boot = (options: BootOptions) =>
       // Vigil's provider and models are declared in opencode.jsonc, so the
       // models.dev catalog is not needed - and not fetching it keeps boot offline.
       models: { fetch: false },
-      plugins: [makeVigilPlugin(options.log)],
+      plugins: [makeVigilPlugin(options.log, options.pluginOptions)],
       log: {
         // OpenCode's info logs mirror the event stream we already forward, so
         // keep only warnings and errors from the host itself.

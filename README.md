@@ -18,7 +18,8 @@ that behaves like a mind. See `DESIGN.md` for the living design.
 
 ```
 src/
-  main.ts            entrypoint: boot, then live until SIGINT
+  main.ts            entrypoint: configure the room, then live until interrupted
+  runner/            the room process: argv/env, world and data volumes, signals
   boot.ts            boots the embedded OpenCode host with exactly one Vigil plugin
   plugin/vigil.ts    the Vigil plugin: one session, the heartbeat, rest tool and context hook
   brain/             the tick harness: working memory, the bounded turn and the heartbeat
@@ -26,18 +27,57 @@ src/
   logging/           the single event stream: JSONL + readable tail renderings
   memory/            the mind: SQLite journal, notes, threads, day pages and recall
   self/              identity card and bootstrap state (empty memory, zero goals)
+  compat/            bundler-only stand-ins for optional native/peer dependencies
 test/                hermetic tests: no network, no real model calls
 ```
 
-## Running
+## Running a room
+
+A room is one process with one id and its own data volume:
 
 ```sh
 bun install
-bun run vigil        # JSONL on stdout, readable tail on stderr; Ctrl+C to stop
+bun run vigil          # room-01, using ./world and ./data/room-01
 bun test
 bun run typecheck
 ```
 
-Every event - Vigil's own (`vigil.boot`, `vigil.identity`, ...) and every OpenCode event it
-perceives - is written once as a JSONL line and once as a readable tail line, both rendered
-from the same event value.
+`bun run vigil` starts one room. Its flags (also readable from the environment):
+
+| Flag | Environment | Default | Meaning |
+|---|---|---|---|
+| `--room <id>` | `DARK_ROOM_ID` | `room-01` | the room's id (one path segment) |
+| `--world <dir>` | `DARK_WORLD_DIR` | `world` | the shared world directory |
+| `--data <dir>` | `DARK_DATA_DIR` | `data/<id>` | the room's own data volume |
+| `-h`, `--help` | | | usage |
+
+The room creates its shelves in the world (`world/orders/<id>/`,
+`world/inventory/<id>/`), its data directory (the SQLite mind at
+`<data>/vigil.db` and OpenCode's data root under it), then boots. Each room gets
+its own OpenCode data root, so rooms can run side by side - start a second
+terminal:
+
+```sh
+bun run vigil --room room-02 --data data/room-02
+```
+
+`SIGINT` (Ctrl+C) and `SIGTERM` interrupt the room gracefully: the current
+turn is interrupted, finalizers run (the plugin logs `vigil.shutdown`, the
+mind is closed) and the process exits 0.
+
+## The single binary
+
+```sh
+bun run build        # bun build --compile -> dist/vigil
+./dist/vigil --room room-03 --world /srv/dark/world --data /srv/dark/rooms/03
+```
+
+The binary is self-contained: it embeds the Bun runtime, the harness and the
+OpenCode SDK, so it runs where no `node_modules` or source exists. `src/compat/`
+holds bundler-only stand-ins for optional native/peer dependencies the room
+never uses (the Claude Agent provider SDK and OpenCode's PTY binding); the
+tsconfig `paths` map them only when bundling.
+
+Every event - Vigil's own (`vigil.room`, `vigil.boot`, `vigil.identity`, ...) and every
+OpenCode event it perceives - is written once as a JSONL line and once as a readable
+tail line, both rendered from the same event value.

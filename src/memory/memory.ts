@@ -266,6 +266,10 @@ export interface Memory {
   readonly drives: () => DriveState | null
   /** Persist how I feel now; replaces the previous state. */
   readonly writeDrives: (levels: Readonly<Record<string, number>>) => DriveState
+  /** A small harness fact kept between lives (the breath), or null if never written. */
+  readonly readState: (key: string) => string | null
+  /** Keep a harness fact; writing the same key again replaces it. */
+  readonly writeState: (key: string, value: string) => void
   readonly close: () => void
 }
 
@@ -582,6 +586,11 @@ export const makeMemory = (options: MemoryOptions = {}): Memory => {
   const readDriveRows = db.prepare(`SELECT name, level, updated_at FROM drives ORDER BY name`)
   const clearDrives = db.prepare(`DELETE FROM drives`)
   const saveDrive = db.prepare(`INSERT INTO drives (name, level, updated_at) VALUES (?, ?, ?)`)
+  const readStateRow = db.prepare(`SELECT value FROM harness_state WHERE key = ?`)
+  const saveStateRow = db.prepare(`
+    INSERT INTO harness_state (key, value, updated_at) VALUES (?, ?, ?)
+    ON CONFLICT(key) DO UPDATE SET value = excluded.value, updated_at = excluded.updated_at
+  `)
 
   /** Gather every candidate any retrieval method found, fused with RRF. */
   const gatherCandidates = (query: string): Candidate[] => {
@@ -952,6 +961,12 @@ export const makeMemory = (options: MemoryOptions = {}): Memory => {
         for (const [name, level] of Object.entries(levels)) saveDrive.run(name, level, at)
       })()
       return { levels: { ...levels }, updatedAt: at }
+    },
+
+    readState: (key) => (readStateRow.get(key) as { value: string } | null)?.value ?? null,
+
+    writeState: (key, value) => {
+      saveStateRow.run(key, value, now().toISOString())
     },
 
     close: () => db.close(),

@@ -1,8 +1,9 @@
 import { describe, expect, test } from "bun:test"
-import { Effect } from "effect"
+import { Effect, Stream } from "effect"
 import type { ToolContext, ToolResult } from "../src/computer/app"
-import { loopbackChat, makeChatApp } from "../src/computer/apps/chat"
+import { makeChatApp } from "../src/computer/apps/chat"
 import { makeLimits } from "../src/computer/limits"
+import { makeLoopbackBus } from "../src/world/chat"
 
 const context: ToolContext = { at: { beat: 1, day: "2026-12-19", wall: "2026-12-19T12:00:00.000Z" } }
 
@@ -14,24 +15,35 @@ const call = async (app: ReturnType<typeof makeChatApp>, name: string, input: un
 
 describe("chat: the only way to another room", () => {
   test("a sent message reaches the bus under my own name", async () => {
-    const bus = loopbackChat()
+    const bus = await Effect.runPromise(makeLoopbackBus())
     const chat = makeChatApp({ bus, from: "Vigil", limits: makeLimits({ "chat.send": { perDay: 10, label: "messages" } }) })
 
     const result = await call(chat, "chat.send", { text: "hello, is anyone there?" })
 
     expect(result.isError).toBeUndefined()
-    expect(bus.messages()).toHaveLength(1)
-    expect(bus.messages()[0]?.from).toBe("Vigil")
-    expect(bus.messages()[0]?.text).toBe("hello, is anyone there?")
+    expect(bus.said()).toHaveLength(1)
+    expect(bus.said()[0]?.from).toBe("Vigil")
+    expect(bus.said()[0]?.text).toBe("hello, is anyone there?")
+  })
+
+  test("what I say on the bus is what the bus carries - identity included", async () => {
+    const bus = await Effect.runPromise(makeLoopbackBus())
+    const chat = makeChatApp({ bus, from: "Nova", limits: makeLimits({}) })
+
+    await call(chat, "chat.send", { text: "are you awake?" })
+    const heard = await Effect.runPromise(bus.incoming.pipe(Stream.take(1), Stream.runCollect))
+
+    expect([...heard]).toEqual([{ from: "Nova", text: "are you awake?" }])
   })
 
   test("an empty message is refused", async () => {
-    const chat = makeChatApp({ bus: loopbackChat(), from: "Vigil", limits: makeLimits({}) })
+    const bus = await Effect.runPromise(makeLoopbackBus())
+    const chat = makeChatApp({ bus, from: "Vigil", limits: makeLimits({}) })
     expect((await call(chat, "chat.send", { text: "   " })).isError).toBe(true)
   })
 
   test("the daily quota is enforced and shown as remaining capacity", async () => {
-    const bus = loopbackChat()
+    const bus = await Effect.runPromise(makeLoopbackBus())
     const limits = makeLimits({ "chat.send": { perDay: 2, label: "messages" } })
     const chat = makeChatApp({ bus, from: "Vigil", limits })
 
@@ -40,22 +52,23 @@ describe("chat: the only way to another room", () => {
     const third = await call(chat, "chat.send", { text: "three" }, { at: { ...context.at, beat: 3 } })
 
     expect(third.isError).toBe(true)
-    expect(bus.messages()).toHaveLength(2)
+    expect(bus.said()).toHaveLength(2)
     expect(chat.capacity?.(context.at)).toContain("0")
   })
 
   test("one message per beat", async () => {
-    const bus = loopbackChat()
+    const bus = await Effect.runPromise(makeLoopbackBus())
     const chat = makeChatApp({ bus, from: "Vigil", limits: makeLimits({ "chat.send": { perDay: 10 } }) })
     await call(chat, "chat.send", { text: "one" })
 
     const again = await call(chat, "chat.send", { text: "two" })
     expect(again.isError).toBe(true)
-    expect(bus.messages()).toHaveLength(1)
+    expect(bus.said()).toHaveLength(1)
   })
 
   test("help explains the chat", async () => {
-    const chat = makeChatApp({ bus: loopbackChat(), from: "Vigil", limits: makeLimits({}) })
+    const bus = await Effect.runPromise(makeLoopbackBus())
+    const chat = makeChatApp({ bus, from: "Vigil", limits: makeLimits({}) })
     expect((await call(chat, "chat.help", {})).content).toContain("chat.send")
   })
 })

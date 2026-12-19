@@ -1,0 +1,141 @@
+import { describe, expect, test } from "bun:test"
+import { mkdtempSync, rmSync, statSync } from "node:fs"
+import { tmpdir } from "node:os"
+import { join } from "node:path"
+import { parseRoomArgs } from "../src/runner/options"
+import { prepareRoom, roomLayout } from "../src/runner/room"
+
+describe("parseRoomArgs", () => {
+  test("with nothing given, starts the default room in world/ and data/<room>/", () => {
+    expect(parseRoomArgs({ args: [], env: {} })).toEqual({
+      kind: "room",
+      options: { roomId: "room-01", worldDir: "world", dataDir: join("data", "room-01") },
+    })
+  })
+
+  test("room id is configurable and carries its own default data directory", () => {
+    expect(parseRoomArgs({ args: ["--room", "room-02"], env: {} })).toEqual({
+      kind: "room",
+      options: { roomId: "room-02", worldDir: "world", dataDir: join("data", "room-02") },
+    })
+  })
+
+  test("world and data directories are configurable, with --flag=value accepted", () => {
+    expect(
+      parseRoomArgs({
+        args: ["--room=room-07", "--world=/srv/dark/world", "--data", "/srv/dark/rooms/07"],
+        env: {},
+      }),
+    ).toEqual({
+      kind: "room",
+      options: { roomId: "room-07", worldDir: "/srv/dark/world", dataDir: "/srv/dark/rooms/07" },
+    })
+  })
+
+  test("the environment configures a room, and flags win over it", () => {
+    const env = { DARK_ROOM_ID: "room-env", DARK_WORLD_DIR: "/env/world", DARK_DATA_DIR: "/env/data" }
+    expect(parseRoomArgs({ args: [], env })).toEqual({
+      kind: "room",
+      options: { roomId: "room-env", worldDir: "/env/world", dataDir: "/env/data" },
+    })
+    expect(parseRoomArgs({ args: ["--room", "room-flag"], env })).toEqual({
+      kind: "room",
+      options: { roomId: "room-flag", worldDir: "/env/world", dataDir: "/env/data" },
+    })
+  })
+
+  test("an explicit data flag wins even when only the room id comes from a flag", () => {
+    expect(
+      parseRoomArgs({
+        args: ["--room", "room-flag"],
+        env: { DARK_DATA_DIR: "/env/data" },
+      }),
+    ).toEqual({
+      kind: "room",
+      options: { roomId: "room-flag", worldDir: "world", dataDir: "/env/data" },
+    })
+  })
+
+  test.each(["", ".", "..", "a/b", "room 1", "room\\1", "-room"])(
+    "rejects %p as a room id: it would escape or confuse its volumes",
+    (roomId) => {
+      const parsed = parseRoomArgs({ args: ["--room", roomId], env: {} })
+      expect(parsed.kind).toBe("error")
+    },
+  )
+
+  test("rejects an unknown option instead of silently ignoring it", () => {
+    expect(parseRoomArgs({ args: ["--rooms", "x"], env: {} })).toEqual({
+      kind: "error",
+      message: "unknown option: --rooms",
+    })
+  })
+
+  test("rejects an option that is missing its value", () => {
+    expect(parseRoomArgs({ args: ["--room"], env: {} })).toEqual({
+      kind: "error",
+      message: "option --room needs a value",
+    })
+    expect(parseRoomArgs({ args: ["--data="], env: {} })).toEqual({
+      kind: "error",
+      message: "option --data needs a value",
+    })
+  })
+
+  test("accepts dotted room ids, but not ones too long to be a sensible name", () => {
+    expect(parseRoomArgs({ args: ["--room", "room.v1"], env: {} }).kind).toBe("room")
+    expect(parseRoomArgs({ args: ["--room", "r".repeat(65)], env: {} }).kind).toBe("error")
+  })
+
+  test("--help asks for usage rather than starting a room", () => {
+    expect(parseRoomArgs({ args: ["--help"], env: {} }).kind).toBe("help")
+    expect(parseRoomArgs({ args: ["-h"], env: {} }).kind).toBe("help")
+  })
+})
+
+describe("roomLayout", () => {
+  test("a room owns its order and inventory shelves, its mind and its OpenCode data", () => {
+    const layout = roomLayout({ roomId: "room-03", worldDir: "/w", dataDir: "/d" }, "/cwd")
+    expect(layout).toEqual({
+      id: "room-03",
+      world: "/w",
+      orders: join("/w", "orders", "room-03"),
+      inventory: join("/w", "inventory", "room-03"),
+      data: "/d",
+      database: join("/d", "vigil.db"),
+      opencodeData: join("/d", "opencode", "data"),
+    })
+  })
+
+  test("relative directories resolve against the directory the room was started from", () => {
+    const layout = roomLayout({ roomId: "room-01", worldDir: "world", dataDir: join("data", "room-01") }, "/srv/dark")
+    expect(layout.world).toBe("/srv/dark/world")
+    expect(layout.data).toBe("/srv/dark/data/room-01")
+    expect(layout.orders).toBe("/srv/dark/world/orders/room-01")
+    expect(layout.database).toBe("/srv/dark/data/room-01/vigil.db")
+  })
+})
+
+describe("prepareRoom", () => {
+  test("creates the world shelves and the room's data directory before it boots", () => {
+    const root = mkdtempSync(join(tmpdir(), "dark-room-"))
+    try {
+      const layout = prepareRoom(
+        { roomId: "room-09", worldDir: join(root, "world"), dataDir: join(root, "data") },
+        root,
+      )
+
+      expect(statSync(layout.orders).isDirectory()).toBe(true)
+      expect(statSync(layout.inventory).isDirectory()).toBe(true)
+      expect(statSync(layout.data).isDirectory()).toBe(true)
+      expect(statSync(layout.opencodeData).isDirectory()).toBe(true)
+
+      // Idempotent: booting the same room again is a no-op, not an error.
+      expect(prepareRoom({ roomId: "room-09", worldDir: join(root, "world"), dataDir: join(root, "data") }, root)).toEqual(
+        layout,
+      )
+    } finally {
+      rmSync(root, { recursive: true, force: true })
+    }
+  })
+})
