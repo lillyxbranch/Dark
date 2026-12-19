@@ -48,7 +48,7 @@ export interface Computer {
   readonly invoke: (call: ComputerCall, context: ToolContext) => Effect.Effect<ToolResult, ComputerError>
   /** The `## Your computer` section: discovered state, never a code constant. */
   readonly prompt: (at: WorldTime) => string
-  /** Bumps whenever the registered tool set changes, so a host knows to reload. */
+  /** Bumps whenever the registered tool set changes, so the harness knows to reload. */
   readonly revision: () => number
   /** A part brought a new app into my body: its tools exist from now on. */
   readonly attach: (app: App) => void

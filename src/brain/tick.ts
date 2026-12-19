@@ -6,7 +6,7 @@ import { attend, nextFocus } from "./attention"
 import { drift, normalizeLevels, satisfactionOf, satisfy, valenceOf } from "./drives"
 import { makeGoalsTool } from "./goals"
 import { makeJournalTool } from "./journal"
-import { TickError, type RestInput, type TickPorts } from "./ports"
+import { TickError, type ReasoningEffort, type RestInput, type TickPorts, type TokenUsage } from "./ports"
 import { SELF_NOTE_SUBJECT, makeTickTools } from "./tools"
 import { assembleWorkingMemory, renderWorkingMemory, type WorkingSection } from "./working-memory"
 
@@ -48,6 +48,11 @@ export interface TickInput {
   readonly workKey?: string
   /** Prompt-section parts attached to my body, rendered into working memory. */
   readonly sections?: readonly WorkingSection[]
+  /**
+   * Which try at this tick's work this is: 1 (or absent) the first, more when
+   * earlier attempts failed. The same work keeps its identity across retries.
+   */
+  readonly attempt?: number
 }
 
 /** What one tick leaves behind: its rest, at most one episode, and how I feel now. */
@@ -61,6 +66,25 @@ export interface TickOutcome {
   readonly toolCalls: number
   /** The drive levels after this tick's living, already persisted. */
   readonly drives: DriveLevels
+  /** What the turn spent in tokens, when the model could measure it. */
+  readonly usage?: TokenUsage
+}
+
+/**
+ * How hard this tick asks me to think, from what holds me:
+ *
+ * - `max` when I am stuck: this is a retry of work that already failed, or
+ *   something cut in that I had not accounted for;
+ * - `high` when a thread holds me: the ordinary work of thinking;
+ * - `low` on a routine beat with nothing in particular to attend to.
+ */
+export const reasoningEffortFor = (input: {
+  readonly focus: Thread | null
+  readonly interrupted?: boolean
+  readonly attempt?: number
+}): ReasoningEffort => {
+  if ((input.attempt ?? 1) > 1 || input.interrupted === true) return "max"
+  return input.focus === null ? "low" : "high"
 }
 
 /** The waking text: first person, never a task dispatch. */
@@ -168,8 +192,17 @@ export const runTick = (
           : null,
     })
 
-    yield* ports.model
-      .turn({ context: renderWorkingMemory(working), prompt: wakePrompt(first), tools })
+    const report = yield* ports.model
+      .turn({
+        context: renderWorkingMemory(working),
+        prompt: wakePrompt(first),
+        tools,
+        reasoningEffort: reasoningEffortFor({
+          focus: attention.focus,
+          interrupted: attention.interruption !== null,
+          ...(input.attempt === undefined ? {} : { attempt: input.attempt }),
+        }),
+      })
       .pipe(
         Effect.timeout(limits.timeout),
         Effect.catchTag("TimeoutError", () =>
@@ -253,5 +286,14 @@ export const runTick = (
     // next life) wakes from here instead of re-living old time.
     ports.memory.writeDrives(drives)
 
-    return { rest, episode, note, thread, focus, toolCalls, drives }
+    return {
+      rest,
+      episode,
+      note,
+      thread,
+      focus,
+      toolCalls,
+      drives,
+      ...(report.usage === undefined ? {} : { usage: report.usage }),
+    }
   })

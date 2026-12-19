@@ -1,0 +1,145 @@
+import { Data, Duration, Effect, Result } from "effect"
+import { asNumber, asRecord, asText } from "../shared/read"
+
+/**
+ * The HTTP under SubQ: one error type, one retry policy, and the defensive
+ * reading of whatever the API answered.
+ *
+ * The API's own rules are the source of truth here: `429` carries
+ * `Retry-After`, `5xx` is temporary and worth backing off, a `400` is my
+ * request's fault and retrying it changes nothing.
+ */
+
+/** One failed SubQ call: what the API answered, and what it said. */
+export class SubqError extends Data.TaggedError("SubqError")<{
+  /** The HTTP status; 0 when the request never got an answer. */
+  readonly status: number
+  /** The API's machine-readable code (`validation_error`, `rate_limit_exceeded`, ...). */
+  readonly code: string
+  readonly message: string
+  /** For 429: how long the API asked us to wait, from `Retry-After`. */
+  readonly retryAfterMs?: number
+  /** The request field the API blamed, when it named one. */
+  readonly param?: string
+}> {}
+
+export interface RetryOptions {
+  /** How many extra attempts after the first. Defaults to 3. */
+  readonly attempts?: number
+  readonly baseDelayMs?: number
+  readonly maxDelayMs?: number
+  /** Where the waiting happens; tests pass a recorder to stay instant. */
+  readonly sleep?: (ms: number) => Effect.Effect<void>
+  /** A 0..1 jitter source; deterministic in tests. */
+  readonly random?: () => number
+}
+
+export const DEFAULT_RETRY_ATTEMPTS = 3
+export const DEFAULT_RETRY_BASE_MS = 500
+/** A Retry-After longer than this is clamped: a room waits at most a few minutes. */
+export const DEFAULT_RETRY_MAX_MS = 60_000
+
+/**
+ * `Retry-After` is either a number of seconds or an HTTP date; read it as
+ * milliseconds from now. An unreadable header is no instruction.
+ */
+export const parseRetryAfter = (value: string | null, now: number = Date.now()): number | undefined => {
+  if (value === null) return undefined
+  const text = value.trim()
+  if (text.length === 0) return undefined
+  const seconds = Number(text)
+  if (Number.isFinite(seconds)) return Math.max(0, Math.round(seconds * 1000))
+  const at = Date.parse(text)
+  return Number.isNaN(at) ? undefined : Math.max(0, at - now)
+}
+
+/** Whether a failed call is worth trying again: rate limited or server trouble. */
+export const isRetryable = (error: SubqError): boolean => error.status === 429 || error.status >= 500
+
+/**
+ * How long to wait before the next attempt (1-based): the API's own
+ * `Retry-After` when it gave one, else exponential backoff with jitter so
+ * many rooms retrying together do not knock in lockstep.
+ */
+export const retryDelayMs = (error: SubqError, attempt: number, options: RetryOptions = {}): number => {
+  const max = options.maxDelayMs ?? DEFAULT_RETRY_MAX_MS
+  if (error.retryAfterMs !== undefined) return Math.min(max, Math.max(0, error.retryAfterMs))
+  const base = options.baseDelayMs ?? DEFAULT_RETRY_BASE_MS
+  const cap = Math.min(max, base * 2 ** Math.max(0, attempt - 1))
+  const jitter = options.random?.() ?? Math.random()
+  // 50%..100% of the cap: jittered, but never longer than the backoff says.
+  return Math.round(cap * (0.5 + jitter / 2))
+}
+
+/**
+ * Run a call, retrying only what the API says is temporary. A retryable
+ * failure waits and tries again up to `attempts` times; anything else - a
+ * bad request, a bad key - fails at once, because asking again cannot help.
+ */
+export const withRetry = <A>(
+  call: Effect.Effect<A, SubqError>,
+  options: RetryOptions = {},
+): Effect.Effect<A, SubqError> =>
+  Effect.gen(function* () {
+    const attempts = options.attempts ?? DEFAULT_RETRY_ATTEMPTS
+    const wait = options.sleep ?? ((ms: number) => Effect.sleep(Duration.millis(ms)))
+    let attempt = 0
+    while (true) {
+      const result = yield* Effect.result(call)
+      if (Result.isSuccess(result)) return result.success
+      attempt += 1
+      if (!isRetryable(result.failure) || attempt > attempts) return yield* Effect.fail(result.failure)
+      yield* wait(retryDelayMs(result.failure, attempt, options))
+    }
+  })
+
+/** Parse a body as JSON; anything else stays as its text. */
+export const jsonOrText = (text: string): unknown => {
+  try {
+    return JSON.parse(text) as unknown
+  } catch {
+    return text
+  }
+}
+
+/**
+ * The API's own error out of either shape it uses: Chat Completions nests it
+ * under `error`, the Decisions API under `detail`.
+ */
+export const errorFromResponse = (
+  status: number,
+  body: string,
+  retryAfter: string | null = null,
+): SubqError => {
+  const parsed = asRecord(jsonOrText(body))
+  const detail = asRecord(parsed?.detail)
+  const error = asRecord(parsed?.error)
+  const code =
+    asText(detail?.error_type) ?? asText(error?.code) ?? asText(error?.type) ?? `http_${status}`
+  const message =
+    asText(detail?.message) ?? asText(error?.message) ?? (body.trim().length > 0 ? body.trim() : `HTTP ${status}`)
+  const param = asText(error?.param)
+  const waited = parseRetryAfter(retryAfter)
+  return new SubqError({
+    status,
+    code,
+    message,
+    ...(waited === undefined ? {} : { retryAfterMs: waited }),
+    ...(param === undefined ? {} : { param }),
+  })
+}
+
+/** A response body's usage, when it reported one. */
+export const usageFrom = (raw: unknown): { input: number; output: number; reasoning?: number } | undefined => {
+  const usage = asRecord(raw)
+  if (usage === null) return undefined
+  const input = asNumber(usage.prompt_tokens) ?? asNumber(usage.input_tokens)
+  const output = asNumber(usage.completion_tokens) ?? asNumber(usage.output_tokens)
+  if (input === undefined && output === undefined) return undefined
+  const reasoning = asNumber(asRecord(usage.completion_tokens_details)?.reasoning_tokens)
+  return {
+    input: input ?? 0,
+    output: output ?? 0,
+    ...(reasoning === undefined ? {} : { reasoning }),
+  }
+}

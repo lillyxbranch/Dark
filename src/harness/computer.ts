@@ -17,8 +17,8 @@ import { makeOrderStatusFeed, watchOrderStatus, type OrderStatusFeed } from "../
  * chat bus both halves of the chat share, the order-status feed the builder's
  * files are watched through, and the limits that are the room's physics.
  *
- * Nothing here knows about OpenCode or the tick loop: the plugin hands in the
- * mind and the body, and gets back the machine it acts through.
+ * Nothing here knows about the tick loop: the harness hands in the mind and the
+ * body, and gets back the machine it acts through.
  */
 
 export interface RoomComputer {

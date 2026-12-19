@@ -29,6 +29,15 @@ export interface PredicateQuestion {
   readonly instructions: string
 }
 
+/** A pick among named options, answered with the choice and its confidence. */
+export interface ChoiceQuestion {
+  readonly type: "choice"
+  readonly name: string
+  readonly instructions: string
+  /** The options to pick between. */
+  readonly options: readonly string[]
+}
+
 /** An ordered judgment, answered as a probability-weighted level. */
 export interface ScoreQuestion {
   readonly type: "score"
@@ -38,11 +47,17 @@ export interface ScoreQuestion {
   readonly levels: readonly string[]
 }
 
-export type DecisionQuestion = PredicateQuestion | ScoreQuestion
+export type DecisionQuestion = PredicateQuestion | ChoiceQuestion | ScoreQuestion
 
-/** One answer of a decision model: a probability, a level, or why it could not say. */
+/** One answer of a decision model: a probability, a pick, a level, or why it could not say. */
 export type DecisionAnswer =
   | { readonly type: "predicate"; readonly name: string; readonly probability: number }
+  | {
+      readonly type: "choice"
+      readonly name: string
+      readonly choice: string
+      readonly confidence: number
+    }
   | { readonly type: "score"; readonly name: string; readonly score: number; readonly confidence: number }
   | { readonly type: "error"; readonly name: string; readonly reason: string; readonly message?: string }
 
@@ -54,7 +69,7 @@ export interface DecisionRequest {
 
 /**
  * The decision-model port: cheap probabilistic answers, never a conversation.
- * The host pins the model (Snap) when it implements this; a test scripts it.
+ * The harness pins the model (Snap) when it implements this; a test scripts it.
  */
 export type Decide = (request: DecisionRequest) => Effect.Effect<readonly DecisionAnswer[], unknown>
 

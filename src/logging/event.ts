@@ -1,13 +1,13 @@
 /**
  * The single event vocabulary of the harness.
  *
- * Everything Vigil or the embedded host emits becomes one `VigilEvent`.
- * The JSONL log and the readable tail are two renderings of the same value,
- * so they can never disagree about what happened.
+ * Everything the harness emits becomes one `VigilEvent`. The JSONL log and
+ * the readable tail are two renderings of the same value, so they can never
+ * disagree about what happened.
  */
 
 /** Who the event came from. */
-export type EventSource = "vigil" | "opencode" | "host"
+export type EventSource = "vigil"
 
 /** An event before the log stamps it with a timestamp. */
 export interface VigilEventInput {

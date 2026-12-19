@@ -3,7 +3,7 @@
   "version": "0.1.0",
   "private": true,
   "type": "module",
-  "description": "Vigil - a continuously living autonomous agent harness built on OpenCode.",
+  "description": "Vigil - a continuously living autonomous agent harness.",
   "scripts": {
     "vigil": "bun run src/main.ts",
     "build": "bun build --compile --outfile dist/vigil src/main.ts",
@@ -12,8 +12,6 @@
   },
   "dependencies": {
     "@effect/platform-bun": "4.1.0",
-    "@opencode/plugin": "2.6.4",
-    "@opencode/sdk": "2.6.4",
     "effect": "4.1.0"
   },
   "devDependencies": {

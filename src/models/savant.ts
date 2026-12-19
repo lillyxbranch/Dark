@@ -1,0 +1,487 @@
+import { Deferred, Effect, Result } from "effect"
+import type {
+  Model,
+  ModelTurn,
+  ReasoningEffort,
+  TickError,
+  TickTools,
+  TokenUsage,
+  ToolSpec,
+  TurnReport,
+} from "../brain/ports"
+import { TickError as TickFailure } from "../brain/ports"
+import { asRecord, asText } from "../shared/read"
+import { parseRetryAfter, SubqError, usageFrom, withRetry, type RetryOptions } from "./http"
+import { SAVANT_MODEL, SUBQ_BASE_URL, subqApiKey } from "./model"
+
+/**
+ * Savant: the tick's mind, over SubQ's Chat Completions API.
+ *
+ * This client owns the one model loop of the brain: it sends working memory and
+ * the turn's tools, runs the tool calls the model asks for through the turn's
+ * own executor, sends their results back, and repeats until rest closes the
+ * turn (or the turn's budget does). Reasoning comes back encrypted and is
+ * replayed unchanged on the next request; only `content` is ever read as an
+ * answer.
+ */
+
+/** A function tool in the nested OpenAI shape Chat Completions wants. */
+export interface FunctionTool {
+  readonly type: "function"
+  readonly function: {
+    readonly name: string
+    readonly description: string
+    readonly parameters: Record<string, unknown>
+  }
+}
+
+/** One tool call as the assistant message carries it back. */
+export interface AssistantToolCall {
+  readonly id: string
+  readonly type: "function"
+  readonly function: {
+    readonly name: string
+    readonly arguments: string
+  }
+}
+
+/** One message of the conversation sent to the API. */
+export type ChatMessage =
+  | { readonly role: "system" | "user"; readonly content: string }
+  | {
+      readonly role: "assistant"
+      readonly content: string | null
+      /** The API's encrypted reasoning, replayed byte for byte. */
+      readonly reasoning?: string
+      readonly tool_calls?: readonly AssistantToolCall[]
+    }
+  | { readonly role: "tool"; readonly tool_call_id: string; readonly content: string }
+
+/** The turn's tools as the API's nested function shape. */
+export const functionTools = (specs: readonly ToolSpec[]): readonly FunctionTool[] =>
+  specs.map((spec) => ({
+    type: "function",
+    function: {
+      name: spec.name,
+      description: spec.description,
+      parameters: spec.parameters,
+    },
+  }))
+
+export interface SavantOptions extends RetryOptions {
+  /** Defaults to the environment's `SUBQ_API_KEY_ALT`. */
+  readonly apiKey?: string
+  readonly baseUrl?: string
+  readonly model?: string
+  /** The platform fetch; tests hand in a fake and never touch the network. */
+  readonly fetch?: typeof fetch
+  /**
+   * One key per Vigil, sent on every request: the shared prefix of its
+   * conversation is then served from cache.
+   */
+  readonly promptCacheKey?: string
+  /**
+   * The output cap. Omitted by default: reasoning and the answer share it, and
+   * the API recommends a large cap or none.
+   */
+  readonly maxTokens?: number
+}
+
+/** Savant as the harness uses it: the tick's Model, and one-shot generation for sleep. */
+export interface Savant extends Model {
+  /** One request with no tools: the sleep work's single-shot language, as its text. */
+  readonly generate: (
+    prompt: string,
+    options?: { readonly system?: string; readonly effort?: ReasoningEffort },
+  ) => Effect.Effect<string, SubqError>
+}
+
+/** How many requests one turn may make before it gives up (the tool budget binds first). */
+export const MAX_TURN_REQUESTS = 24
+
+/** How many times a model that only speaks is told to finish through rest. */
+export const MAX_RESTS_NUDGES = 2
+
+/** The nudge sent when the model answered without resting or acting. */
+export const REST_NUDGE = "This turn ends only through the rest tool. Continue what you were doing, then rest."
+
+/** One streamed or complete assistant message, accumulated. */
+interface Reply {
+  content: string | null
+  reasoning: string | null
+  toolCalls: { id: string; name: string; arguments: string }[]
+  usage?: TokenUsage
+}
+
+const emptyReply = (): Reply => ({ content: null, reasoning: null, toolCalls: [] })
+
+/** The first choice of a non-streaming answer, or null. */
+const firstChoice = (raw: unknown): Record<string, unknown> | null => {
+  const choices = asRecord(raw)?.choices
+  return Array.isArray(choices) ? asRecord(choices[0]) : null
+}
+
+/** A complete (non-streaming) assistant message as a Reply. */
+const replyFromMessage = (raw: unknown): Reply => {
+  const message = asRecord(firstChoice(raw)?.message) ?? {}
+  const calls = Array.isArray(message.tool_calls) ? message.tool_calls : []
+  const usage = usageFrom(asRecord(raw)?.usage)
+  return {
+    content: typeof message.content === "string" ? message.content : null,
+    reasoning: asText(message.reasoning) ?? null,
+    toolCalls: calls.flatMap((call) => {
+      const record = asRecord(call)
+      const fn = asRecord(record?.function)
+      const name = asText(fn?.name)
+      if (record === null || name === undefined) return []
+      return [
+        {
+          id: asText(record.id) ?? `call_${name}`,
+          name,
+          arguments: typeof fn?.arguments === "string" ? fn.arguments : "{}",
+        },
+      ]
+    }),
+    ...(usage === undefined ? {} : { usage }),
+  }
+}
+
+/**
+ * Fold one streamed chunk into the reply. Tool calls arrive in fragments keyed
+ * by index; reasoning arrives whole, as an encrypted string never to be
+ * parsed; content arrives in pieces.
+ */
+export const applyChunk = (reply: Reply, chunk: unknown): Reply => {
+  const record = asRecord(chunk)
+  const choices = record?.choices
+  const choice = Array.isArray(choices) ? asRecord(choices[0]) : null
+  const delta = asRecord(choice?.delta) ?? {}
+  const next: Reply = { ...reply, toolCalls: [...reply.toolCalls] }
+
+  if (typeof delta.content === "string" && delta.content.length > 0) {
+    next.content = (reply.content ?? "") + delta.content
+  }
+  if (typeof delta.reasoning === "string") next.reasoning = (reply.reasoning ?? "") + delta.reasoning
+
+  const fragments = Array.isArray(delta.tool_calls) ? delta.tool_calls : []
+  for (const fragment of fragments) {
+    const part = asRecord(fragment)
+    if (part === null) continue
+    const index = typeof part.index === "number" ? part.index : next.toolCalls.length
+    // Fragments may name a later index first: keep the list dense, never holed.
+    while (next.toolCalls.length < index) next.toolCalls.push({ id: "", name: "", arguments: "" })
+    const fn = asRecord(part.function)
+    const existing = next.toolCalls[index] ?? { id: "", name: "", arguments: "" }
+    next.toolCalls[index] = {
+      id: asText(part.id) ?? existing.id,
+      name: existing.name + (asText(fn?.name) ?? ""),
+      arguments: existing.arguments + (typeof fn?.arguments === "string" ? fn.arguments : ""),
+    }
+  }
+
+  const usage = usageFrom(record?.usage)
+  if (usage !== undefined) next.usage = usage
+  return next
+}
+
+const describe = (cause: unknown): string => (cause instanceof Error ? cause.message : String(cause))
+
+const streamTruncated = (): SubqError =>
+  new SubqError({
+    status: 0,
+    code: "stream_truncated",
+    message: "The stream ended before [DONE]: the answer is incomplete.",
+  })
+
+/**
+ * Read one SSE body to its `[DONE]`, folding every data event into the reply.
+ * A stream that ends early is a failure, never a short answer.
+ */
+const readStream = (response: Response, reply: Reply): Effect.Effect<Reply, SubqError> =>
+  Effect.tryPromise({
+    try: async (signal) => {
+      if (response.body === null) throw streamTruncated()
+      const reader = response.body.getReader()
+      const decoder = new TextDecoder()
+      let buffer = ""
+      let folded = reply
+      let done = false
+
+      const handle = (line: string): void => {
+        if (!line.startsWith("data:")) return
+        const data = line.slice(5).trim()
+        if (data === "[DONE]") {
+          done = true
+          return
+        }
+        if (data.length === 0) return
+        let chunk: unknown
+        try {
+          chunk = JSON.parse(data) as unknown
+        } catch {
+          return
+        }
+        folded = applyChunk(folded, chunk)
+      }
+
+      try {
+        while (!done && !signal.aborted) {
+          const { value, done: ended } = await reader.read()
+          if (ended) break
+          buffer += decoder.decode(value, { stream: true })
+          let newline = buffer.indexOf("\n")
+          while (newline >= 0 && !done) {
+            handle(buffer.slice(0, newline).replace(/\r$/, ""))
+            buffer = buffer.slice(newline + 1)
+            newline = buffer.indexOf("\n")
+          }
+        }
+        if (!done && buffer.trim().length > 0) handle(buffer.trim())
+      } finally {
+        await reader.cancel().catch(() => {})
+      }
+      if (!done) throw streamTruncated()
+      return folded
+    },
+    catch: (cause) =>
+      cause instanceof SubqError
+        ? cause
+        : new SubqError({ status: 0, code: "stream_failed", message: describe(cause) }),
+  })
+
+/** The JSON of a response body, defensively read. */
+const readJson = (response: Response): Effect.Effect<unknown, SubqError> =>
+  Effect.tryPromise({
+    try: () => response.text(),
+    catch: (cause) =>
+      new SubqError({ status: response.status, code: "unreadable_body", message: describe(cause) }),
+  }).pipe(
+    Effect.map((text) => {
+      try {
+        return JSON.parse(text) as unknown
+      } catch {
+        return text
+      }
+    }),
+  )
+
+const parseArguments = (raw: string): unknown => {
+  const text = raw.trim()
+  if (text.length === 0) return {}
+  try {
+    return JSON.parse(text) as unknown
+  } catch {
+    return raw
+  }
+}
+
+const runTool = (
+  tools: TickTools,
+  call: { id: string; name: string; arguments: string },
+): Effect.Effect<string, TickError> =>
+  Effect.gen(function* () {
+    const result = yield* tools
+      .execute({ id: call.id, name: call.name, input: parseArguments(call.arguments) })
+      .pipe(Effect.result)
+    if (Result.isSuccess(result)) {
+      const outcome = result.success
+      if (outcome.content !== undefined) return outcome.content
+      return outcome.output === undefined ? "Done." : JSON.stringify(outcome.output)
+    }
+    // A refusal the model can recover from is fed back as the tool's result;
+    // a budget stop has already aborted the turn.
+    if (yield* Deferred.isDone(tools.aborted)) return yield* Effect.fail(yield* Deferred.await(tools.aborted))
+    return result.failure.message
+  })
+
+const addUsage = (total: { input: number; output: number; reasoning: number }, usage: TokenUsage): void => {
+  total.input += usage.input
+  total.output += usage.output
+  total.reasoning += usage.reasoning ?? 0
+}
+
+/**
+ * The Savant client. Calls go to the SubQ API with the key from the
+ * environment; every failure is a `SubqError`, retried only when the API says
+ * it is temporary.
+ */
+export const makeSavant = (options: SavantOptions = {}): Savant => {
+  const fetchImpl = options.fetch ?? fetch
+  const baseUrl = options.baseUrl ?? SUBQ_BASE_URL
+  const model = options.model ?? SAVANT_MODEL
+
+  const post = (body: Record<string, unknown>): Effect.Effect<Response, SubqError> =>
+    withRetry(
+      Effect.gen(function* () {
+        const apiKey = subqApiKey(options.apiKey)
+        if (apiKey === undefined) {
+          return yield* new SubqError({
+            status: 0,
+            code: "missing_api_key",
+            message: "No SubQ API key: set SUBQ_API_KEY_ALT in the environment.",
+          })
+        }
+        const response = yield* Effect.tryPromise({
+          try: (signal) =>
+            fetchImpl(`${baseUrl}/chat/completions`, {
+              method: "POST",
+              headers: { authorization: `Bearer ${apiKey}`, "content-type": "application/json" },
+              body: JSON.stringify(body),
+              signal,
+            }),
+          catch: (cause) => new SubqError({ status: 0, code: "network_error", message: describe(cause) }),
+        })
+        if (response.ok) return response
+        const text = yield* Effect.tryPromise({
+          try: () => response.text(),
+          catch: (cause) =>
+            new SubqError({ status: response.status, code: "unreadable_body", message: describe(cause) }),
+        })
+        return yield* Effect.fail(chatError(response, text))
+      }),
+      options,
+    )
+
+  const ask = (
+    messages: readonly ChatMessage[],
+    shape: {
+      readonly tools?: readonly FunctionTool[]
+      readonly effort?: ReasoningEffort
+      readonly stream: boolean
+    },
+  ): Effect.Effect<Reply, SubqError> =>
+    Effect.gen(function* () {
+      const response = yield* post({
+        model,
+        messages,
+        ...(shape.stream ? { stream: true } : {}),
+        ...(shape.tools === undefined || shape.tools.length === 0
+          ? {}
+          : { tools: shape.tools, tool_choice: "auto" }),
+        ...(shape.effort === undefined ? {} : { reasoning_effort: shape.effort }),
+        ...(options.maxTokens === undefined ? {} : { max_tokens: options.maxTokens }),
+        ...(options.promptCacheKey === undefined ? {} : { prompt_cache_key: options.promptCacheKey }),
+      })
+      const streaming = (response.headers.get("content-type") ?? "").includes("text/event-stream")
+      if (streaming) return yield* readStream(response, emptyReply())
+      const raw = yield* readJson(response)
+      return replyFromMessage(raw)
+    })
+
+  const turn = (input: ModelTurn): Effect.Effect<TurnReport, TickError> =>
+    Effect.gen(function* () {
+      const tools = functionTools(input.tools.specs)
+      const messages: ChatMessage[] = [
+        { role: "system", content: input.context },
+        { role: "user", content: input.prompt },
+      ]
+      const total = { input: 0, output: 0, reasoning: 0 }
+      let measured = false
+      let nudges = 0
+
+      for (let request = 0; request < MAX_TURN_REQUESTS; request++) {
+        const reply = yield* ask(messages, {
+          tools,
+          stream: true,
+          ...(input.reasoningEffort === undefined ? {} : { effort: input.reasoningEffort }),
+        }).pipe(
+          Effect.mapError(
+            (error) => new TickFailure({ reason: "model", message: `${error.code}: ${error.message}` }),
+          ),
+        )
+
+        if (reply.usage !== undefined) {
+          measured = true
+          addUsage(total, reply.usage)
+        }
+
+        // Fragments are merged by index; a call that never named itself is not a call.
+        const calls = reply.toolCalls.filter((call) => call.name.length > 0)
+        messages.push({
+          role: "assistant",
+          content: reply.content,
+          ...(reply.reasoning === null ? {} : { reasoning: reply.reasoning }),
+          ...(calls.length === 0
+            ? {}
+            : {
+                tool_calls: calls.map((call) => ({
+                  id: call.id,
+                  type: "function" as const,
+                  function: { name: call.name, arguments: call.arguments },
+                })),
+              }),
+        })
+
+        if (calls.length === 0) {
+          // It spoke but did not act: the turn is not over, it simply has not rested.
+          if (nudges >= MAX_RESTS_NUDGES) break
+          nudges += 1
+          messages.push({ role: "user", content: REST_NUDGE })
+          continue
+        }
+
+        for (const call of calls) {
+          const result = yield* runTool(input.tools, call)
+          messages.push({ role: "tool", tool_call_id: call.id, content: result })
+        }
+
+        if (yield* Deferred.isDone(input.tools.rest)) break
+        if (yield* Deferred.isDone(input.tools.aborted)) {
+          return yield* Effect.fail(yield* Deferred.await(input.tools.aborted))
+        }
+      }
+
+      return measured
+        ? {
+            usage: {
+              input: total.input,
+              output: total.output,
+              ...(total.reasoning === 0 ? {} : { reasoning: total.reasoning }),
+            },
+          }
+        : {}
+    })
+
+  const generate: Savant["generate"] = (prompt, generateOptions) =>
+    Effect.gen(function* () {
+      const messages: ChatMessage[] = [
+        ...(generateOptions?.system === undefined
+          ? []
+          : [{ role: "system" as const, content: generateOptions.system }]),
+        { role: "user", content: prompt },
+      ]
+      // Streamed like the ticks: a long extraction may outlast a quiet connection.
+      const reply = yield* ask(messages, {
+        stream: true,
+        ...(generateOptions?.effort === undefined ? {} : { effort: generateOptions.effort }),
+      })
+      return reply.content ?? ""
+    })
+
+  return { turn, generate }
+}
+
+/** Parse a body as JSON, or null when it is not. */
+const safeJson = (text: string): unknown => {
+  try {
+    return JSON.parse(text) as unknown
+  } catch {
+    return null
+  }
+}
+
+/** The Chat Completions error out of its `error` object, keeping status and Retry-After. */
+function chatError(response: Response, text: string): SubqError {
+  const error = asRecord(asRecord(safeJson(text))?.error)
+  const code = asText(error?.code) ?? asText(error?.type) ?? `http_${response.status}`
+  const message = asText(error?.message) ?? (text.trim().length > 0 ? text.trim() : `HTTP ${response.status}`)
+  const retryAfter = parseRetryAfter(response.headers.get("retry-after"))
+  const param = asText(error?.param)
+  return new SubqError({
+    status: response.status,
+    code,
+    message,
+    ...(retryAfter === undefined ? {} : { retryAfterMs: retryAfter }),
+    ...(param === undefined ? {} : { param }),
+  })
+}

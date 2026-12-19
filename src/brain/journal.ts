@@ -20,6 +20,14 @@ export const journalTool: ToolSpec = {
   name: JOURNAL_TOOL_NAME,
   description:
     "Read my journal by date: the page written for that day and the episodes it holds. The date is YYYY-MM-DD.",
+  parameters: {
+    type: "object",
+    properties: {
+      date: { type: "string", description: "The day to read, YYYY-MM-DD." },
+    },
+    required: ["date"],
+    additionalProperties: false,
+  },
 }
 
 /** The mind operations reading the journal needs. */

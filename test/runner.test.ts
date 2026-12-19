@@ -121,7 +121,7 @@ describe("parseRoomArgs", () => {
 })
 
 describe("roomLayout", () => {
-  test("a room owns its order and inventory shelves, its mind and its OpenCode data", () => {
+  test("a room owns its order and inventory shelves and its mind", () => {
     const layout = roomLayout({ roomId: "room-03", worldDir: "/w", dataDir: "/d", capacity: 100 }, "/cwd")
     expect(layout).toEqual({
       id: "room-03",
@@ -131,7 +131,6 @@ describe("roomLayout", () => {
       inventory: join("/w", "inventory", "room-03"),
       data: "/d",
       database: join("/d", "vigil.db"),
-      opencodeData: join("/d", "opencode", "data"),
     })
   })
 
@@ -159,7 +158,6 @@ describe("prepareRoom", () => {
       expect(statSync(layout.orders).isDirectory()).toBe(true)
       expect(statSync(layout.inventory).isDirectory()).toBe(true)
       expect(statSync(layout.data).isDirectory()).toBe(true)
-      expect(statSync(layout.opencodeData).isDirectory()).toBe(true)
 
       // Idempotent: booting the same room again is a no-op, not an error.
       expect(

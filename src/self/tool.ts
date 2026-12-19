@@ -15,6 +15,15 @@ export const selfTool: ToolSpec = {
   name: SELF_TOOL_NAME,
   description:
     "Look at or rewrite who I am: read the current identity block, list every past version, or append a new one. Old versions are never erased.",
+  parameters: {
+    type: "object",
+    properties: {
+      action: { type: "string", enum: ["read", "history", "revise"], description: "What to do; defaults to read." },
+      version: { type: "number", description: "Which version to read." },
+      text: { type: "string", description: "The new identity block, when revising." },
+    },
+    additionalProperties: false,
+  },
 }
 
 const snippet = (text: string, max = 100): string => oneLine(text, max)
