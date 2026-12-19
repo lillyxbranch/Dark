@@ -1,6 +1,7 @@
 import { describe, expect, test } from "bun:test"
-import { makeLimits } from "../src/computer/limits"
+import { makeLimits, storedLimitCounters } from "../src/computer/limits"
 import type { WorldTime } from "../src/computer/app"
+import { makeMemory } from "../src/memory/memory"
 
 const at = (beat: number, day = "2026-12-19"): WorldTime => ({
   beat,
@@ -60,5 +61,24 @@ describe("limits: the room's physics for actions", () => {
     const limits = makeLimits({})
     expect(limits.check("notes.read", at(1)).allowed).toBe(true)
     expect(limits.view("notes.read", at(1)).remaining).toBeNull()
+  })
+
+  test("counters in the mind survive a restart and still reset with the local day", () => {
+    const memory = makeMemory()
+    const rules = { "amazon.request": { perDay: 1, cooldownBeats: 10, label: "orders" } }
+
+    const first = makeLimits(rules, storedLimitCounters(memory))
+    expect(first.check("amazon.request", at(1)).allowed).toBe(true)
+    first.consume("amazon.request", at(1))
+
+    // A new process over the same mind remembers today's order...
+    const restarted = makeLimits(rules, storedLimitCounters(memory))
+    expect(restarted.check("amazon.request", at(2)).allowed).toBe(false)
+    expect(restarted.view("amazon.request", at(2)).remaining).toBe(0)
+    expect(restarted.check("amazon.request", at(2)).allowed).toBe(false)
+
+    // ...but a new local day starts full again.
+    expect(restarted.check("amazon.request", at(2, "2026-12-20")).allowed).toBe(true)
+    expect(restarted.view("amazon.request", at(2, "2026-12-20")).remaining).toBe(1)
   })
 })

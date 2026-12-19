@@ -5,7 +5,7 @@ import { tmpdir } from "node:os"
 import { join } from "node:path"
 import type { ToolContext, ToolResult } from "../src/computer/app"
 import { fileAmazonWorld, makeAmazonApp } from "../src/computer/apps/amazon"
-import { inMemoryParts } from "../src/computer/parts"
+import { inMemoryParts, registryBody } from "../src/computer/parts"
 import { makeLimits } from "../src/computer/limits"
 
 const ROOM = "room-07"
@@ -51,7 +51,7 @@ describe("amazon: the one way I grow", () => {
     const amazon = makeAmazonApp({
       world: amazonWorld,
       room: ROOM,
-      parts: inMemoryParts(),
+      parts: registryBody(inMemoryParts()),
       limits: limits(),
       newOrderId: () => `ord_test${++next}`,
     })
@@ -79,7 +79,7 @@ describe("amazon: the one way I grow", () => {
 
   test("an inadmissible kind or an unnamed part is refused in plain words", async () => {
     const { world: amazonWorld } = world()
-    const amazon = makeAmazonApp({ world: amazonWorld, room: ROOM, parts: inMemoryParts(), limits: limits() })
+    const amazon = makeAmazonApp({ world: amazonWorld, room: ROOM, parts: registryBody(inMemoryParts()), limits: limits() })
 
     expect((await call(amazon, "amazon.request", { kind: "shell", name: "escape", purpose: "get out" })).isError).toBe(true)
     expect((await call(amazon, "amazon.request", { kind: "sense", purpose: "no name" })).isError).toBe(true)
@@ -88,7 +88,7 @@ describe("amazon: the one way I grow", () => {
 
   test("orders shows what I asked for and what the builder said", async () => {
     const { ordersDir, world: amazonWorld } = world()
-    const amazon = makeAmazonApp({ world: amazonWorld, room: ROOM, parts: inMemoryParts(), limits: limits(), newOrderId: () => "ord_a" })
+    const amazon = makeAmazonApp({ world: amazonWorld, room: ROOM, parts: registryBody(inMemoryParts()), limits: limits(), newOrderId: () => "ord_a" })
     await call(amazon, "amazon.request", { kind: "sense", name: "weather_eye", purpose: "to see the sky" })
     writeFileSync(
       join(ordersDir, "ord_a.status.json"),
@@ -104,7 +104,7 @@ describe("amazon: the one way I grow", () => {
 
   test("cancelling an order asks the builder to stop; a delivered one cannot be cancelled", async () => {
     const { ordersDir, world: amazonWorld } = world()
-    const amazon = makeAmazonApp({ world: amazonWorld, room: ROOM, parts: inMemoryParts(), limits: limits(), newOrderId: () => "ord_b" })
+    const amazon = makeAmazonApp({ world: amazonWorld, room: ROOM, parts: registryBody(inMemoryParts()), limits: limits(), newOrderId: () => "ord_b" })
     await call(amazon, "amazon.request", { kind: "sense", name: "ear", purpose: "to hear" })
 
     expect((await call(amazon, "amazon.cancel", { order_id: "ord_b" })).isError).toBeUndefined()
@@ -120,7 +120,7 @@ describe("amazon: the one way I grow", () => {
     mkdirSync(join(inventoryDir, "part_eye"), { recursive: true })
     writeFileSync(join(inventoryDir, "part_eye", "part.json"), JSON.stringify({ id: "part_eye", name: "weather_eye", kind: "sense" }))
     const parts = inMemoryParts()
-    const amazon = makeAmazonApp({ world: amazonWorld, room: ROOM, parts, limits: limits() })
+    const amazon = makeAmazonApp({ world: amazonWorld, room: ROOM, parts: registryBody(parts), limits: limits() })
 
     const before = await call(amazon, "amazon.inventory", {})
     expect(before.content).toContain("weather_eye")
@@ -141,7 +141,7 @@ describe("amazon: the one way I grow", () => {
       writeFileSync(join(inventoryDir, id, "part.json"), JSON.stringify({ id, name: id, kind: "sense" }))
     }
     const parts = inMemoryParts()
-    const amazon = makeAmazonApp({ world: amazonWorld, room: ROOM, parts, limits: limits(), maxActiveParts: 1 })
+    const amazon = makeAmazonApp({ world: amazonWorld, room: ROOM, parts: registryBody(parts), limits: limits(), maxActiveParts: 1 })
 
     expect((await call(amazon, "amazon.activate", { part_id: "part_ghost" })).isError).toBe(true)
     expect((await call(amazon, "amazon.activate", { part_id: "part_a" })).isError).toBeUndefined()
@@ -154,7 +154,7 @@ describe("amazon: the one way I grow", () => {
     const { ordersDir, inventoryDir, world: amazonWorld } = world()
     mkdirSync(join(inventoryDir, "part_x"), { recursive: true })
     writeFileSync(join(inventoryDir, "part_x", "part.json"), JSON.stringify({ id: "part_x", name: "nose", kind: "sense" }))
-    const amazon = makeAmazonApp({ world: amazonWorld, room: ROOM, parts: inMemoryParts(), limits: limits() })
+    const amazon = makeAmazonApp({ world: amazonWorld, room: ROOM, parts: registryBody(inMemoryParts()), limits: limits() })
 
     const result = await call(amazon, "amazon.feedback", { part_id: "part_x", works: false, note: "it smells nothing" })
     expect(result.isError).toBeUndefined()
@@ -167,7 +167,7 @@ describe("amazon: the one way I grow", () => {
     const amazon = makeAmazonApp({
       world: amazonWorld,
       room: ROOM,
-      parts: inMemoryParts(),
+      parts: registryBody(inMemoryParts()),
       limits: limits(),
       maxPending: 2,
     })
@@ -188,7 +188,7 @@ describe("amazon: the one way I grow", () => {
 
   test("help explains every amazon action", async () => {
     const { world: amazonWorld } = world()
-    const amazon = makeAmazonApp({ world: amazonWorld, room: ROOM, parts: inMemoryParts(), limits: limits() })
+    const amazon = makeAmazonApp({ world: amazonWorld, room: ROOM, parts: registryBody(inMemoryParts()), limits: limits() })
     const help = await call(amazon, "amazon.help", {})
     for (const action of ["request", "orders", "cancel", "inventory", "activate", "deactivate", "feedback"]) {
       expect(help.content).toContain(`amazon.${action}`)

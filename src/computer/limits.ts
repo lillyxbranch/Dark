@@ -6,6 +6,10 @@ import type { WorldTime } from "./app"
  * Counters live per action kind and reset with the room's local day;
  * cooldowns count local beats. A call over a limit is refused in one plain
  * line - the app shows no policy, only the wall.
+ *
+ * The counters are kept in a small store so they survive across ticks and
+ * restarts: the room hands in its database-backed store, a test an in-memory
+ * one. Nothing here knows what SQLite is.
  */
 
 export interface LimitRule {
@@ -30,6 +34,59 @@ export type LimitDecision =
   | { readonly allowed: true }
   | { readonly allowed: false; readonly reason: "quota" | "cooldown" | "burst"; readonly message: string }
 
+/** One action kind's standing for one local day. */
+export interface Counted {
+  readonly day: string
+  readonly used: number
+  /** The local beat of the last action, `null` when none happened today. */
+  readonly lastBeat: number | null
+}
+
+/** Where counters live between calls: the room's database in life, a Map in tests. */
+export interface LimitCounterStore {
+  readonly read: (key: string) => Counted | null
+  readonly write: (key: string, counted: Counted) => void
+}
+
+/** A store that lives only as long as this value - the default for a bare limits. */
+export const inMemoryLimitStore = (): LimitCounterStore => {
+  const counters = new Map<string, Counted>()
+  return {
+    read: (key) => counters.get(key) ?? null,
+    write: (key, counted) => {
+      counters.set(key, counted)
+    },
+  }
+}
+
+/**
+ * A store over durable key/value storage (the mind's counter table): counters
+ * are JSON, and an unreadable one is treated as never written.
+ */
+export interface CounterStorage {
+  readonly readCounter: (key: string) => string | null
+  readonly writeCounter: (key: string, value: string) => void
+}
+
+export const storedLimitCounters = (storage: CounterStorage): LimitCounterStore => ({
+  read: (key) => {
+    const raw = storage.readCounter(key)
+    if (raw === null) return null
+    try {
+      const parsed = JSON.parse(raw) as Partial<Counted>
+      if (typeof parsed.day !== "string" || typeof parsed.used !== "number") return null
+      return {
+        day: parsed.day,
+        used: Math.max(0, Math.floor(parsed.used)),
+        lastBeat: typeof parsed.lastBeat === "number" ? parsed.lastBeat : null,
+      }
+    } catch {
+      return null
+    }
+  },
+  write: (key, counted) => storage.writeCounter(key, JSON.stringify(counted)),
+})
+
 export interface Limits {
   readonly check: (key: string, at: WorldTime) => LimitDecision
   /** Record one completed action. */
@@ -48,23 +105,17 @@ export const defaultLimitRules: Readonly<Record<string, LimitRule>> = {
   "chat.send": { perDay: 10, label: "messages" },
 }
 
-interface Counted {
-  day: string
-  used: number
-  lastBeat: number | null
-}
-
-export const makeLimits = (rules: Readonly<Record<string, LimitRule>> = {}): Limits => {
-  const counters = new Map<string, Counted>()
+export const makeLimits = (
+  rules: Readonly<Record<string, LimitRule>> = {},
+  store: LimitCounterStore = inMemoryLimitStore(),
+): Limits => {
   const keys = Object.keys(rules)
 
-  /** The counter for this day, lazily rolled over when the day turns. */
+  /** The counter for this day: a stored one from another day has expired. */
   const counter = (key: string, day: string): Counted => {
-    const existing = counters.get(key)
-    if (existing !== undefined && existing.day === day) return existing
-    const fresh: Counted = { day, used: 0, lastBeat: null }
-    counters.set(key, fresh)
-    return fresh
+    const existing = store.read(key)
+    if (existing !== null && existing.day === day) return existing
+    return { day, used: 0, lastBeat: null }
   }
 
   return {
@@ -90,8 +141,7 @@ export const makeLimits = (rules: Readonly<Record<string, LimitRule>> = {}): Lim
 
     consume: (key, at) => {
       const counted = counter(key, at.day)
-      counted.used += 1
-      counted.lastBeat = at.beat
+      store.write(key, { day: counted.day, used: counted.used + 1, lastBeat: at.beat })
     },
 
     view: (key, at) => {

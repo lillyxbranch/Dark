@@ -13,7 +13,7 @@ import { makeChatApp } from "../src/computer/apps/chat"
 import { inMemoryNotes, makeNotesApp } from "../src/computer/apps/notes"
 import { makeComputer } from "../src/computer/computer"
 import { makeLimits } from "../src/computer/limits"
-import { inMemoryParts } from "../src/computer/parts"
+import { inMemoryParts, registryBody } from "../src/computer/parts"
 import { makeMemory } from "../src/memory/memory"
 import { makeLoopbackBus, type LoopbackBus } from "../src/world/chat"
 import { fixedClock, scriptedModel } from "./support/ports"
@@ -58,7 +58,7 @@ const room = (extraApps: readonly App[] = []): Room => {
       makeAmazonApp({
         world: fileAmazonWorld({ ordersDir, inventoryDir }),
         room: "room-07",
-        parts: inMemoryParts(),
+        parts: registryBody(inMemoryParts()),
         limits,
         newOrderId: () => "ord_tick",
       }),

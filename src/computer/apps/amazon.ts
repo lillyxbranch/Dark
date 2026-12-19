@@ -13,7 +13,7 @@ import {
   type WorldTime,
 } from "../app"
 import type { Limits } from "../limits"
-import type { PartsRegistry } from "../parts"
+import type { PartsBody } from "../parts"
 
 /**
  * Amazon: ordering parts from the world.
@@ -198,7 +198,8 @@ export const isPending = (entry: OrderEntry): boolean =>
 export interface AmazonOptions {
   readonly world: AmazonWorld
   readonly room: string
-  readonly parts: PartsRegistry
+  /** The body parts are attached to and detached from - the loader in life. */
+  readonly parts: PartsBody
   readonly limits: Limits
   /** Injectable for deterministic tests. */
   readonly newOrderId?: () => string
@@ -375,7 +376,7 @@ export const makeAmazonApp = (options: AmazonOptions): App => {
     description: "Attach a delivered part to myself.",
     fields: [{ name: "part_id", type: "string", description: "Which part.", required: true }],
     handler: (input, context) =>
-      Effect.sync(() => {
+      Effect.gen(function* () {
         const partId = textField(input, "part_id")
         if (partId === undefined) return refuse("I need a part id.")
         const manifest = options.world.listInventory().find((candidate) => candidate.id === partId)
@@ -385,8 +386,10 @@ export const makeAmazonApp = (options: AmazonOptions): App => {
         if (active >= maxActiveParts) {
           return refuse(`My body holds at most ${maxActiveParts} active parts; something must be retired first.`)
         }
-        options.parts.set(partId, true, context.at.wall)
-        return ok(`I attach ${manifest.name} (${partId}).`)
+        const outcome = yield* options.parts.activate(partId, context.at.wall)
+        return outcome.ok
+          ? ok(`I attach ${manifest.name} (${partId}).`)
+          : refuse(outcome.message)
       }),
   }
 
@@ -395,12 +398,12 @@ export const makeAmazonApp = (options: AmazonOptions): App => {
     description: "Detach one of my parts.",
     fields: [{ name: "part_id", type: "string", description: "Which part.", required: true }],
     handler: (input, context) =>
-      Effect.sync(() => {
+      Effect.gen(function* () {
         const partId = textField(input, "part_id")
         if (partId === undefined) return refuse("I need a part id.")
         if (options.parts.get(partId)?.active !== true) return refuse(`Part ${partId} is not active.`)
-        options.parts.set(partId, false, context.at.wall)
-        return ok(`I detach ${partId}.`)
+        const outcome = yield* options.parts.deactivate(partId, context.at.wall)
+        return outcome.ok ? ok(`I detach ${partId}.`) : refuse(outcome.message)
       }),
   }
 
