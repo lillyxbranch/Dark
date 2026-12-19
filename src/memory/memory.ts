@@ -1,0 +1,600 @@
+import { cosineSimilarity, decodeEmbedding, encodeEmbedding } from "./embedding"
+import {
+  ageInDays,
+  importanceFactor,
+  recency,
+  reciprocalRank,
+  rerankScore,
+  retention,
+  stabilityDays,
+} from "./ranking"
+import { openMemoryDatabase } from "./schema"
+
+/** A reference to one memory across the tables: `episode:12`, `note:3`, ... */
+export type MemoryId = string
+
+export interface EpisodeInput {
+  readonly summary: string
+  readonly detail?: string
+  readonly kind?: string
+  /** ISO timestamp; defaults to the service clock. */
+  readonly ts?: string
+  /** 1..10, how much this experience mattered. */
+  readonly importance?: number
+  /** -1..1, how it felt. */
+  readonly valence?: number
+  readonly embedding?: readonly number[]
+}
+
+export interface Episode {
+  readonly id: MemoryId
+  readonly type: "episode"
+  readonly ts: string
+  readonly day: string
+  readonly kind: string
+  readonly summary: string
+  readonly detail: string
+  readonly importance: number
+  readonly valence: number
+  readonly strength: number
+  readonly accessCount: number
+  readonly lastAccess: string
+}
+
+export interface RecallHit {
+  readonly id: MemoryId
+  readonly type: "episode" | "note"
+  readonly text: string
+  readonly score: number
+}
+
+export type NoteKind = "fact" | "concept" | "skill" | "reflection"
+
+export interface NoteInput {
+  readonly kind: NoteKind
+  /** What the note is about; a new note on the same subject versions the old one. */
+  readonly subject: string
+  readonly text: string
+  readonly sourceIds?: readonly MemoryId[]
+  readonly embedding?: readonly number[]
+  /** 0..1, how strongly held the belief is; defaults to a fresh 0.5. */
+  readonly strength?: number
+}
+
+export interface Note {
+  readonly id: MemoryId
+  readonly type: "note"
+  readonly kind: NoteKind
+  readonly subject: string
+  readonly text: string
+  readonly strength: number
+  readonly accessCount: number
+  readonly validFrom: string
+  /** `null` while this is the current belief; set when superseded. */
+  readonly validTo: string | null
+  readonly sourceIds: readonly MemoryId[]
+}
+
+export interface Link {
+  readonly from: MemoryId
+  readonly to: MemoryId
+  readonly rel: string
+}
+
+export type ThreadStatus = "open" | "done" | "abandoned"
+
+export interface ThreadInput {
+  readonly title: string
+  readonly summary?: string
+}
+
+export interface ThreadPatch {
+  readonly title?: string
+  readonly summary?: string
+  readonly status?: ThreadStatus
+}
+
+/** One open loop: a goal or intention that outlives a single tick. */
+export interface Thread {
+  readonly id: MemoryId
+  readonly type: "thread"
+  readonly title: string
+  readonly status: ThreadStatus
+  readonly summary: string
+  readonly createdAt: string
+  readonly lastTouched: string
+}
+
+/** What `touch` hands back: the strengthened memory itself. */
+export type TouchedMemory = Episode | Note | Thread
+
+export interface DayPageInput {
+  /** Calendar day, `YYYY-MM-DD`. */
+  readonly day: string
+  /** The night's summary of that day. */
+  readonly page: string
+}
+
+/** One day of Vigil's life: its page, how many episodes it held, when it was written. */
+export interface DayPage {
+  readonly day: string
+  /** The consolidated summary, `null` until the day has been written up. */
+  readonly page: string | null
+  readonly episodeCount: number
+  readonly consolidatedAt: string | null
+}
+
+export interface EntityMemory {
+  readonly entity: string
+  /** The current belief(s) about the entity. */
+  readonly current: readonly Note[]
+  /** Superseded versions, newest first - what was believed before. */
+  readonly history: readonly Note[]
+  readonly episodes: readonly Episode[]
+  readonly links: readonly Link[]
+}
+
+export interface MemoryOptions {
+  /** SQLite filename; defaults to an in-memory database. */
+  readonly filename?: string
+  /** Injected clock so tests are deterministic. */
+  readonly now?: () => Date
+  /** Text embedder used for vector recall; without one recall is keyword-only. */
+  readonly embed?: (text: string) => readonly number[]
+}
+
+export interface Memory {
+  readonly writeEpisode: (input: EpisodeInput) => Episode
+  readonly writeNote: (input: NoteInput) => Note
+  readonly openThread: (input: ThreadInput) => Thread
+  readonly updateThread: (id: MemoryId, patch: ThreadPatch) => Thread | null
+  readonly rememberAbout: (entity: string) => EntityMemory
+  readonly recall: (query: string, k: number) => readonly RecallHit[]
+  readonly openLoops: () => readonly Thread[]
+  readonly dayPage: (day: string) => DayPage | null
+  readonly writeDayPage: (input: DayPageInput) => DayPage
+  readonly link: (from: MemoryId, to: MemoryId, rel: string) => Link
+  readonly touch: (id: MemoryId) => TouchedMemory | null
+  readonly close: () => void
+}
+
+interface EpisodeRow {
+  readonly id: number
+  readonly ts: string
+  readonly day: string
+  readonly kind: string
+  readonly summary: string
+  readonly detail: string
+  readonly embedding: Uint8Array | null
+  readonly importance: number
+  readonly valence: number
+  readonly strength: number
+  readonly access_count: number
+  readonly last_access: string
+}
+
+interface NoteRow {
+  readonly id: number
+  readonly created: string
+  readonly updated: string
+  readonly kind: NoteKind
+  readonly subject: string
+  readonly text: string
+  readonly embedding: Uint8Array | null
+  readonly strength: number
+  readonly valid_from: string
+  readonly valid_to: string | null
+  readonly source_ids: string
+  readonly access_count: number
+  readonly last_access: string
+}
+
+interface ThreadRow {
+  readonly id: number
+  readonly title: string
+  readonly status: ThreadStatus
+  readonly summary: string
+  readonly created: string
+  readonly last_touched: string
+}
+
+interface DayRow {
+  readonly day: string
+  readonly page: string | null
+  readonly episode_count: number
+  readonly consolidated_at: string | null
+}
+
+const clamp = (value: number, min: number, max: number): number => Math.min(max, Math.max(min, value))
+
+/** How many rows each retrieval method contributes before reranking. */
+const CANDIDATE_LIMIT = 50
+
+interface Candidate {
+  readonly id: MemoryId
+  readonly type: "episode" | "note"
+  readonly text: string
+  /** When the memory was last lived or accessed, for recency and retention. */
+  readonly lastAccess: string
+  readonly importance01: number
+  readonly accessCount: number
+  readonly fused: number
+}
+
+const toEpisode = (row: EpisodeRow): Episode => ({
+  id: `episode:${row.id}`,
+  type: "episode",
+  ts: row.ts,
+  day: row.day,
+  kind: row.kind,
+  summary: row.summary,
+  detail: row.detail,
+  importance: row.importance,
+  valence: row.valence,
+  strength: row.strength,
+  accessCount: row.access_count,
+  lastAccess: row.last_access,
+})
+
+const toNote = (row: NoteRow): Note => ({
+  id: `note:${row.id}`,
+  type: "note",
+  kind: row.kind,
+  subject: row.subject,
+  text: row.text,
+  strength: row.strength,
+  accessCount: row.access_count,
+  validFrom: row.valid_from,
+  validTo: row.valid_to,
+  sourceIds: JSON.parse(row.source_ids) as MemoryId[],
+})
+
+const toThread = (row: ThreadRow): Thread => ({
+  id: `thread:${row.id}`,
+  type: "thread",
+  title: row.title,
+  status: row.status,
+  summary: row.summary,
+  createdAt: row.created,
+  lastTouched: row.last_touched,
+})
+
+const toDayPage = (row: DayRow): DayPage => ({
+  day: row.day,
+  page: row.page,
+  episodeCount: row.episode_count,
+  consolidatedAt: row.consolidated_at,
+})
+
+/** Turn free text into a safe FTS5 MATCH expression (any term may match). */
+export const toFtsQuery = (query: string): string | null => {
+  const terms = query.match(/[\p{L}\p{N}_]+/gu)
+  if (terms === null || terms.length === 0) return null
+  return terms.map((term) => `"${term}"`).join(" OR ")
+}
+
+interface ParsedMemoryId {
+  readonly type: "episode" | "note" | "thread"
+  readonly rowId: number
+}
+
+/** Split a public memory id like `episode:12` back into table and row. */
+export const parseMemoryId = (id: MemoryId): ParsedMemoryId | null => {
+  const match = /^(episode|note|thread):(\d+)$/.exec(id)
+  if (match === null) return null
+  return { type: match[1] as ParsedMemoryId["type"], rowId: Number(match[2]) }
+}
+
+export const makeMemory = (options: MemoryOptions = {}): Memory => {
+  const db = openMemoryDatabase(options.filename ?? ":memory:")
+  const now = options.now ?? (() => new Date())
+
+  const insertEpisode = db.prepare(`
+    INSERT INTO episodes (ts, day, kind, summary, detail, embedding, importance, valence, strength, last_access)
+    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+    RETURNING id
+  `)
+  const getEpisode = db.prepare(`SELECT * FROM episodes WHERE id = ?`)
+  const searchEpisodes = db.prepare(`
+    SELECT e.* FROM episodes_fts f JOIN episodes e ON e.id = f.rowid
+    WHERE episodes_fts MATCH ?
+    ORDER BY bm25(episodes_fts)
+    LIMIT ?
+  `)
+  const insertNote = db.prepare(`
+    INSERT INTO notes (created, updated, kind, subject, text, embedding, strength, valid_from, source_ids, last_access)
+    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+    RETURNING id
+  `)
+  const getNote = db.prepare(`SELECT * FROM notes WHERE id = ?`)
+  const findCurrentNote = db.prepare(`
+    SELECT * FROM notes WHERE kind = ? AND subject = ? AND valid_to IS NULL ORDER BY id DESC LIMIT 1
+  `)
+  const closeNote = db.prepare(`UPDATE notes SET valid_to = ?, updated = ? WHERE id = ?`)
+  const insertLink = db.prepare(`INSERT OR IGNORE INTO links (from_id, to_id, rel, created) VALUES (?, ?, ?, ?)`)
+  const searchNotes = db.prepare(`
+    SELECT n.* FROM notes_fts f JOIN notes n ON n.id = f.rowid
+    WHERE notes_fts MATCH ? AND n.valid_to IS NULL
+    ORDER BY bm25(notes_fts)
+    LIMIT ?
+  `)
+  const notesBySubject = db.prepare(`SELECT * FROM notes WHERE subject = ? ORDER BY id DESC`)
+  const linksAboutSubject = db.prepare(`
+    SELECT from_id, to_id, rel FROM links
+    WHERE from_id IN (SELECT 'note:' || id FROM notes WHERE subject = ?)
+       OR to_id IN (SELECT 'note:' || id FROM notes WHERE subject = ?)
+    ORDER BY from_id, to_id, rel
+  `)
+  // Strengthening with diminishing returns: each touch gains a smaller share
+  // of what is left to gain, and harder-won strength makes decay slower.
+  const touchEpisode = db.prepare(`
+    UPDATE episodes
+    SET access_count = access_count + 1, last_access = ?,
+        strength = strength + (1 - strength) / (2 + access_count)
+    WHERE id = ? RETURNING *
+  `)
+  const touchNote = db.prepare(`
+    UPDATE notes
+    SET access_count = access_count + 1, last_access = ?,
+        strength = strength + (1 - strength) / (2 + access_count)
+    WHERE id = ? RETURNING *
+  `)
+  const insertThread = db.prepare(`
+    INSERT INTO threads (title, status, summary, created, last_touched)
+    VALUES (?, 'open', ?, ?, ?)
+    RETURNING *
+  `)
+  const updateThreadStmt = db.prepare(`
+    UPDATE threads
+    SET title = COALESCE(?, title), summary = COALESCE(?, summary),
+        status = COALESCE(?, status), last_touched = ?
+    WHERE id = ? RETURNING *
+  `)
+  const touchThread = db.prepare(`UPDATE threads SET last_touched = ? WHERE id = ? RETURNING *`)
+  const openThreads = db.prepare(`SELECT * FROM threads WHERE status = 'open' ORDER BY last_touched DESC, id DESC`)
+  // Writing an episode counts it into its day, creating the day on first sight.
+  const bumpDay = db.prepare(`
+    INSERT INTO days (day, episode_count) VALUES (?, 1)
+    ON CONFLICT(day) DO UPDATE SET episode_count = episode_count + 1
+  `)
+  const writeDay = db.prepare(`
+    INSERT INTO days (day, page, episode_count, consolidated_at)
+    VALUES (?, ?, (SELECT COUNT(*) FROM episodes WHERE day = ?), ?)
+    ON CONFLICT(day) DO UPDATE SET page = excluded.page,
+      episode_count = excluded.episode_count, consolidated_at = excluded.consolidated_at
+  `)
+  const getDay = db.prepare(`SELECT * FROM days WHERE day = ?`)
+  const embeddableEpisodes = db.prepare(`SELECT * FROM episodes WHERE embedding IS NOT NULL`)
+  const embeddableNotes = db.prepare(`SELECT * FROM notes WHERE embedding IS NOT NULL AND valid_to IS NULL`)
+
+  /** Gather every candidate any retrieval method found, fused with RRF. */
+  const gatherCandidates = (query: string): Candidate[] => {
+    const candidates = new Map<MemoryId, Candidate>()
+    const add = (id: MemoryId, rank: number, make: () => Omit<Candidate, "id" | "fused">): void => {
+      const prior = candidates.get(id)
+      const fused = reciprocalRank(rank) + (prior?.fused ?? 0)
+      candidates.set(id, { ...(prior ?? make()), id, fused })
+    }
+
+    const match = toFtsQuery(query)
+    if (match !== null) {
+      const episodeHits = searchEpisodes.all(match, CANDIDATE_LIMIT) as EpisodeRow[]
+      episodeHits.forEach((row, index) =>
+        add(`episode:${row.id}`, index + 1, () => ({
+          type: "episode",
+          text: row.summary,
+          lastAccess: row.last_access,
+          importance01: importanceFactor(row.importance / 10),
+          accessCount: row.access_count,
+        })),
+      )
+
+      const noteHits = searchNotes.all(match, CANDIDATE_LIMIT) as NoteRow[]
+      noteHits.forEach((row, index) =>
+        add(`note:${row.id}`, index + 1, () => ({
+          type: "note",
+          text: row.text,
+          lastAccess: row.last_access,
+          importance01: importanceFactor(row.strength),
+          accessCount: row.access_count,
+        })),
+      )
+    }
+
+    // Vector easiness: no ANN index in v0.1, so rank every embedded memory.
+    const queryEmbedding = options.embed?.(query)
+    if (queryEmbedding !== undefined) {
+      const fuseVectors = <Row extends { readonly embedding: Uint8Array | null }>(
+        rows: readonly Row[],
+        describe: (row: Row) => { readonly id: MemoryId; readonly make: () => Omit<Candidate, "id" | "fused"> },
+      ): void => {
+        rows
+          .map((row) => ({
+            ...describe(row),
+            similarity: cosineSimilarity(queryEmbedding, decodeEmbedding(row.embedding as Uint8Array)),
+          }))
+          .filter((entry) => entry.similarity > 0)
+          .sort((a, b) => b.similarity - a.similarity || a.id.localeCompare(b.id))
+          .slice(0, CANDIDATE_LIMIT)
+          .forEach((entry, index) => add(entry.id, index + 1, entry.make))
+      }
+
+      fuseVectors(embeddableEpisodes.all() as EpisodeRow[], (row) => ({
+        id: `episode:${row.id}`,
+        make: () => ({
+          type: "episode",
+          text: row.summary,
+          lastAccess: row.last_access,
+          importance01: importanceFactor(row.importance / 10),
+          accessCount: row.access_count,
+        }),
+      }))
+      fuseVectors(embeddableNotes.all() as NoteRow[], (row) => ({
+        id: `note:${row.id}`,
+        make: () => ({
+          type: "note",
+          text: row.text,
+          lastAccess: row.last_access,
+          importance01: importanceFactor(row.strength),
+          accessCount: row.access_count,
+        }),
+      }))
+    }
+
+    return [...candidates.values()]
+  }
+
+  return {
+    writeEpisode: (input) => {
+      const ts = input.ts ?? now().toISOString()
+      const day = ts.slice(0, 10)
+      const importance = clamp(input.importance ?? 5, 1, 10)
+      const valence = clamp(input.valence ?? 0, -1, 1)
+      const embedding =
+        input.embedding ??
+        options.embed?.([input.summary, input.detail ?? ""].join("\n").trim())
+      const inserted = db.transaction(() => {
+        const row = insertEpisode.get(
+          ts,
+          day,
+          input.kind ?? "journal",
+          input.summary,
+          input.detail ?? "",
+          embedding === undefined ? null : encodeEmbedding(embedding),
+          importance,
+          valence,
+          importance / 10,
+          ts,
+        ) as { id: number }
+        bumpDay.run(day)
+        return row
+      })()
+      return toEpisode(getEpisode.get(inserted.id) as EpisodeRow)
+    },
+
+    writeNote: (input) => {
+      const at = now().toISOString()
+      const current = findCurrentNote.get(input.kind, input.subject) as NoteRow | null
+      if (current !== null && current.text === input.text) return toNote(current)
+
+      const strength = clamp(input.strength ?? 0.5, 0, 1)
+      const embedding = input.embedding ?? options.embed?.(input.text)
+      const id = db.transaction(() => {
+        if (current !== null) closeNote.run(at, at, current.id)
+        const inserted = insertNote.get(
+          at,
+          at,
+          input.kind,
+          input.subject,
+          input.text,
+          embedding === undefined ? null : encodeEmbedding(embedding),
+          strength,
+          at,
+          JSON.stringify(input.sourceIds ?? []),
+          at,
+        ) as { id: number }
+        if (current !== null) insertLink.run(`note:${current.id}`, `note:${inserted.id}`, "supersedes", at)
+        return inserted.id
+      })()
+      return toNote(getNote.get(id) as NoteRow)
+    },
+
+    rememberAbout: (entity) => {
+      const notes = (notesBySubject.all(entity) as NoteRow[]).map(toNote)
+      const match = toFtsQuery(entity)
+      const episodes = match === null ? [] : (searchEpisodes.all(match, 10) as EpisodeRow[]).map(toEpisode)
+      const links = (linksAboutSubject.all(entity, entity) as { from_id: string; to_id: string; rel: string }[]).map(
+        (row) => ({ from: row.from_id, to: row.to_id, rel: row.rel }),
+      )
+      return {
+        entity,
+        current: notes.filter((note) => note.validTo === null),
+        history: notes.filter((note) => note.validTo !== null),
+        episodes,
+        links,
+      }
+    },
+
+    recall: (query, k) => {
+      if (k <= 0) return []
+      const candidates = gatherCandidates(query)
+      const maxFused = Math.max(...candidates.map((candidate) => candidate.fused), 0)
+      const at = now()
+      return candidates
+        .map((candidate) => {
+          const age = ageInDays(candidate.lastAccess, at)
+          return {
+            candidate,
+            score: rerankScore({
+              recency: recency(age),
+              importance: candidate.importance01,
+              relevance: maxFused === 0 ? 0 : candidate.fused / maxFused,
+              retention: retention(age, stabilityDays(candidate.importance01, candidate.accessCount)),
+            }),
+          }
+        })
+        .sort((a, b) => b.score - a.score || b.candidate.id.localeCompare(a.candidate.id))
+        .slice(0, k)
+        .map(({ candidate, score }) => ({
+          id: candidate.id,
+          type: candidate.type,
+          text: candidate.text,
+          score,
+        }))
+    },
+
+    touch: (id) => {
+      const parsed = parseMemoryId(id)
+      if (parsed === null) return null
+      const at = now().toISOString()
+      if (parsed.type === "episode") {
+        const row = touchEpisode.get(at, parsed.rowId) as EpisodeRow | null
+        return row === null ? null : toEpisode(row)
+      }
+      if (parsed.type === "thread") {
+        const row = touchThread.get(at, parsed.rowId) as ThreadRow | null
+        return row === null ? null : toThread(row)
+      }
+      const row = touchNote.get(at, parsed.rowId) as NoteRow | null
+      return row === null ? null : toNote(row)
+    },
+
+    openThread: (input) => {
+      const at = now().toISOString()
+      return toThread(insertThread.get(input.title, input.summary ?? "", at, at) as ThreadRow)
+    },
+
+    updateThread: (id, patch) => {
+      const parsed = parseMemoryId(id)
+      if (parsed === null || parsed.type !== "thread") return null
+      const row = updateThreadStmt.get(
+        patch.title ?? null,
+        patch.summary ?? null,
+        patch.status ?? null,
+        now().toISOString(),
+        parsed.rowId,
+      ) as ThreadRow | null
+      return row === null ? null : toThread(row)
+    },
+
+    openLoops: () => (openThreads.all() as ThreadRow[]).map(toThread),
+
+    dayPage: (day) => {
+      const row = getDay.get(day) as DayRow | null
+      return row === null ? null : toDayPage(row)
+    },
+
+    writeDayPage: (input) => {
+      const at = now().toISOString()
+      writeDay.run(input.day, input.page, input.day, at)
+      return toDayPage(getDay.get(input.day) as DayRow)
+    },
+
+    link: (from, to, rel) => {
+      insertLink.run(from, to, rel, now().toISOString())
+      return { from, to, rel }
+    },
+
+    close: () => db.close(),
+  }
+}
