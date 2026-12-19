@@ -1,5 +1,27 @@
 {
   "$schema": "https://opencode.ai/config.json",
+  "model": "subq/subq-savant-1.4",
+  "providers": {
+    "subq": {
+      "name": "SubQ",
+      "env": ["SUBQ_API_KEY"],
+      "package": "@opencode/ai/providers/openai-compatible",
+      "settings": {
+        "baseURL": "https://api.subq.ai/v1"
+      },
+      "models": {
+        "subq-savant-1.4": {
+          "name": "SubQ Savant 1.4",
+          "limit": { "context": 4000000, "output": 32000 },
+          "capabilities": { "tools": true }
+        },
+        "subq-snap-1.3": {
+          "name": "SubQ Snap 1.3",
+          "type": "decision"
+        }
+      }
+    }
+  },
   "mcp": {
     "servers": {
       "bun-docs": {
