@@ -1,4 +1,5 @@
 import { Data, type Deferred, type Effect } from "effect"
+import type { Computer } from "../computer/computer"
 import type { Memory } from "../memory/memory"
 import type { SelfModel } from "../self/self-model"
 import type { Moment } from "./moment"
@@ -29,6 +30,8 @@ export interface ToolCall {
   readonly id: string
   readonly name: string
   readonly input: unknown
+  /** Completes when the call is cancelled; a long call is interrupted with it. */
+  readonly cancel?: Effect.Effect<void>
 }
 
 /** What a tool hands back to the model. */
@@ -39,7 +42,7 @@ export interface ToolOutcome {
   readonly isError?: boolean
 }
 
-export type TickFailureReason = "no-rest" | "budget" | "timeout" | "model" | "unknown-tool"
+export type TickFailureReason = "no-rest" | "budget" | "timeout" | "model" | "unknown-tool" | "cancelled"
 
 /** One tick's failure: the loop survives it, the tick does not. */
 export class TickError extends Data.TaggedError("TickError")<{
@@ -91,6 +94,8 @@ export interface Model {
 /** The world around the room: what time it is, and what tools this body has. */
 export interface World {
   readonly moment: () => Effect.Effect<Moment>
+  /** The room's computer, when the world has one: its apps are the tools beyond rest. */
+  readonly computer?: Computer
 }
 
 export interface Clock {

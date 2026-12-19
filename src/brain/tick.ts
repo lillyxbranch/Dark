@@ -96,8 +96,19 @@ export const runTick = (
       selfModel: self?.current() ?? null,
       inbox: input.inbox ?? [],
       cues: input.cues ?? [],
+      computer: ports.world.computer,
     })
-    const tools = yield* makeTickTools(limits.maxToolCalls, self === undefined ? [] : [makeSelfTool(self)])
+    const tools = yield* makeTickTools(
+      limits.maxToolCalls,
+      self === undefined ? [] : [makeSelfTool(self)],
+      ports.world.computer,
+      {
+        beat: moment.localBeat,
+        worldBeat: moment.worldBeat,
+        day: moment.day,
+        wall: moment.wall,
+      },
+    )
 
     yield* ports.model.turn({ context: renderWorkingMemory(working), prompt: wakePrompt(), tools }).pipe(
       Effect.timeout(limits.timeout),
