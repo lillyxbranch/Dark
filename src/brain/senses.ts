@@ -3,6 +3,7 @@ import type { Computer } from "../world/computer"
 import type { ChatMessage } from "../world/chat"
 import type { OrderStatusChange } from "../world/orders"
 import type { Inbox } from "./inbox"
+import type { InputJudgment, Subconscious } from "./subconscious"
 
 /**
  * The sense side of the room's computer: what reaches me from outside.
@@ -73,20 +74,39 @@ export const orderStatusSense = (
   ),
 })
 
+/** The part of the subconscious that decides whether an input may interrupt. */
+export type InputJudge = Pick<Subconscious, "judgeInput">
+
+/** What a broken judge falls back to: keep the input, wake on it. */
+const WAKE_ANYWAY: InputJudgment = { interrupt: true, novelty: 0, importance: 5 }
+
 /**
  * Attach senses to the inbox for the life of the scope: everything a sense
  * perceives is offered, in order, and backpressure (not dropping) handles a
  * full inbox.
+ *
+ * With a judge, every input is judged before it is offered: a salient input
+ * wakes the heartbeat, a boring one is still queued and waits for the next
+ * beat. Judgment never loses an input - a judge that breaks wakes anyway.
  */
 export const startSenses = (
   senses: Iterable<Sense>,
   inbox: Inbox<PerceivedInput>,
+  judge?: InputJudge,
 ): Effect.Effect<void, never, Scope.Scope> =>
   Effect.forEach(
     senses,
     (sense) =>
       sense.inputs.pipe(
-        Stream.runForEach((input) => inbox.offer(input)),
+        Stream.runForEach((input) =>
+          Effect.gen(function* () {
+            if (judge === undefined) return yield* inbox.offer(input)
+            const judgment = yield* judge
+              .judgeInput(input.text)
+              .pipe(Effect.catchCause(() => Effect.succeed(WAKE_ANYWAY)))
+            yield* inbox.offer(input, { wake: judgment.interrupt })
+          }),
+        ),
         Effect.forkScoped,
         Effect.asVoid,
       ),
