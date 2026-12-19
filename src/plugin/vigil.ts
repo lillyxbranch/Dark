@@ -12,6 +12,7 @@ import {
   energyOf,
   restoreBreath,
 } from "../brain/breathing"
+import { GOALS_TOOL_NAME, goalsTool } from "../brain/goals"
 import { dayOf, heartbeat } from "../brain/heartbeat"
 import { makeInbox } from "../brain/inbox"
 import { momentAt } from "../brain/moment"
@@ -36,7 +37,7 @@ import { makeComputer } from "../computer/computer"
 import { defaultLimitRules, makeLimits } from "../computer/limits"
 import { inMemoryParts } from "../computer/parts"
 import type { EventLog } from "../logging/event-log"
-import { makeMemory, type Memory } from "../memory/memory"
+import { makeMemory, type Memory, type Thread } from "../memory/memory"
 import { pinVigilModel, SAVANT, SNAP } from "../models/model"
 import { sleepModelFrom } from "../sleep/model"
 import { bunCron, scheduleSleep, sleepJobs, type Cron } from "../sleep/schedule"
@@ -96,6 +97,13 @@ const SelfInputSchema = Schema.Struct({
   action: Schema.optional(Schema.Literals(["read", "history", "revise"])),
   version: Schema.optional(Schema.Number),
   text: Schema.optional(Schema.String),
+})
+
+/** The arguments the goals tool accepts. */
+const GoalsInputSchema = Schema.Struct({
+  action: Schema.optional(Schema.Literals(["list", "add", "complete", "abandon"])),
+  title: Schema.optional(Schema.String),
+  summary: Schema.optional(Schema.String),
 })
 
 /**
@@ -226,6 +234,10 @@ export const makeVigilPlugin = (log: EventLog, options: VigilPluginOptions = {})
         )
         // The mind is the one source of truth for my age; wake has just saved it.
         const currentLife = () => memory.life() ?? reconciled.life
+
+        // What I was in the middle of: attention carries the focus from tick to
+        // tick, and a restart resumes the freshest open loop instead of amnesia.
+        const focus = yield* Ref.make<Thread | null>(memory.openLoops()[0] ?? null)
 
         // The rhythm of this life: restored from the mind so a restart resumes
         // breathing where it stopped, and saved again after every change. A
@@ -370,6 +382,12 @@ export const makeVigilPlugin = (log: EventLog, options: VigilPluginOptions = {})
             execute: throughTurn(REST_TOOL_NAME, "You rest."),
           })
           editor.add({
+            name: GOALS_TOOL_NAME,
+            description: goalsTool.description,
+            input: GoalsInputSchema,
+            execute: throughTurn(GOALS_TOOL_NAME, "Done."),
+          })
+          editor.add({
             name: SELF_TOOL_NAME,
             description: selfTool.description,
             input: SelfInputSchema,
@@ -499,11 +517,14 @@ export const makeVigilPlugin = (log: EventLog, options: VigilPluginOptions = {})
               clock,
               life: currentLife(),
               tick: (input) =>
-                runTick(
-                  input,
-                  { model, memory, world, clock, self, subconscious: judged },
-                  options.limits ?? defaultTickLimits,
-                ).pipe(
+                Ref.get(focus).pipe(
+                  Effect.flatMap((current) =>
+                    runTick(
+                      { ...input, focus: current },
+                      { model, memory, world, clock, self, subconscious: judged },
+                      options.limits ?? defaultTickLimits,
+                    ),
+                  ),
                   // Input in front of me keeps me quick: the rhythm drops to its floor.
                   Effect.tap(() =>
                     (input.inbox?.length ?? 0) > 0
@@ -512,6 +533,7 @@ export const makeVigilPlugin = (log: EventLog, options: VigilPluginOptions = {})
                   ),
                 ),
             })
+            yield* Ref.set(focus, lived.outcome.focus)
             const energy = energyNeedOf(yield* Ref.get(breath), breathConfig)
             yield* Effect.sync(() =>
               log.emit({
@@ -524,6 +546,7 @@ export const makeVigilPlugin = (log: EventLog, options: VigilPluginOptions = {})
                   episode: lived.outcome.episode?.id ?? null,
                   note: lived.outcome.note?.id ?? null,
                   thread: lived.outcome.thread?.id ?? null,
+                  focus: lived.outcome.focus?.id ?? null,
                 },
               }),
             )

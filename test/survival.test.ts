@@ -239,7 +239,12 @@ describe("survival: a kill and a restart", () => {
         runTick(
           { inbox: ["a note left while I was out"], workKey: tickWork(waking1.life) },
           {
-            model: scriptedModel({ calls: [rest({ journal: "I read the note." })] }),
+            model: scriptedModel({
+              calls: [
+                { id: "call-0", name: "goals", input: { action: "add", title: "read the note" } },
+                rest({ journal: "I read the note." }),
+              ],
+            }),
             memory: first,
             world: fixedWorld(moment(T0)),
             clock: fixedClock(T0),

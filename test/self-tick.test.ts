@@ -29,7 +29,7 @@ describe("the self in a tick", () => {
 
     await Effect.runPromise(runTick({}, ports(model)))
 
-    expect(model.turns[0]?.tools.specs.map((spec) => spec.name)).toEqual(["rest", "self"])
+    expect(model.turns[0]?.tools.specs.map((spec) => spec.name)).toEqual(["rest", "goals", "self"])
   })
 
   test("a revision made in one tick is who I am in the next", async () => {

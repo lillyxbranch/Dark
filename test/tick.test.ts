@@ -126,7 +126,7 @@ describe("tick: one bounded turn of Vigil's life", () => {
     const turn = model.turns[0]
     expect(turn?.context).toContain("watch the door")
     expect(turn?.context).toContain("a knock")
-    expect(turn?.tools.specs.map((spec) => spec.name)).toEqual(["rest"])
+    expect(turn?.tools.specs.map((spec) => spec.name)).toEqual(["rest", "goals"])
     expect(turn?.prompt).toContain("You wake.")
   })
 

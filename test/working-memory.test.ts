@@ -1,5 +1,6 @@
 import { describe, expect, test } from "bun:test"
 import { makeMemory, type Memory } from "../src/memory/memory"
+import { attend } from "../src/brain/attention"
 import { momentAt } from "../src/brain/moment"
 import {
   MAX_THREADS,
@@ -113,5 +114,54 @@ describe("working memory: how I feel right now", () => {
     expect(text).toContain("energy 0.90 (burning)")
     expect(text).toContain("social 0.20 (quiet)")
     expect(text).toContain("What pulls at me most: energy.")
+  })
+})
+
+describe("working memory: what I attend to", () => {
+  test("with no goals yet there is nothing to attend", () => {
+    const text = renderWorkingMemory(assemble(makeMemory({ now: () => NOW })))
+
+    expect(text).toContain("## What I am attending to\nNothing yet.")
+  })
+
+  test("an input that is about nothing I carry is shown cutting in, with no goal to show", () => {
+    const memory = makeMemory({ now: () => NOW })
+    const attention = attend({
+      goals: [],
+      drives: { ...initialDrives, curiosity: 0.9 },
+      at: NOW,
+      inbox: ["I wonder about the dark"],
+    })
+
+    const text = renderWorkingMemory(
+      assembleWorkingMemory({
+        identity: identityCard,
+        drives: initialDrives,
+        moment,
+        memory,
+        attention,
+      }),
+    )
+
+    expect(text).toContain('"I wonder about the dark" cut in.')
+    expect(text).toContain("It is not about anything I carry.")
+  })
+
+  test("goals carry their score next to them in the list", () => {
+    const memory = makeMemory({ now: () => NOW })
+    memory.openThread({ title: "count the lamps" })
+    const attention = attend({ goals: memory.openLoops(), drives: initialDrives, at: NOW })
+
+    const text = renderWorkingMemory(
+      assembleWorkingMemory({
+        identity: identityCard,
+        drives: initialDrives,
+        moment,
+        memory,
+        attention,
+      }),
+    )
+
+    expect(text).toMatch(/count the lamps \(\d+\.\d\d\)/)
   })
 })
