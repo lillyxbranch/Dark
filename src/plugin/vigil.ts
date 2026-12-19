@@ -34,14 +34,12 @@ export interface VigilPluginOptions {
   /** The mind to live in; defaults to `vigil.db` in the room directory. */
   readonly memory?: Memory
   readonly databaseFile?: string
-  /** This room's id, when running as one room of the world. */
-  readonly roomId?: string
   /** Fixed heartbeat interval in v0.1; the adaptive one arrives later. */
   readonly interval?: Duration.Input
   readonly limits?: TickLimits
   /** Where sleep jobs are placed; defaults to the in-process Bun.cron. */
   readonly cron?: Cron
-  /** This room's name in the world; defaults to the directory's name. */
+  /** This room's id and name in the world; defaults to the directory's name. */
   readonly roomId?: string
   /** Where the world volume lives; defaults to `world/` in the room directory. */
   readonly worldDir?: string

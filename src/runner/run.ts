@@ -45,7 +45,7 @@ export const roomMain = (room: RoomLayout) =>
       yield* boot({
         log,
         directory: process.cwd(),
-        pluginOptions: { databaseFile: room.database, roomId: room.id },
+        pluginOptions: { databaseFile: room.database, roomId: room.id, worldDir: room.world },
       })
       yield* Effect.never
     }),
