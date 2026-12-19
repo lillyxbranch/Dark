@@ -6,3 +6,6 @@ node_modules/
 *.sqlite-*
 *.db
 vigil.db*
+/dist/
+/world/
+/data/

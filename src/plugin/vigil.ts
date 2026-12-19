@@ -21,6 +21,8 @@ export interface VigilPluginOptions {
   /** The mind to live in; defaults to `vigil.db` in the room directory. */
   readonly memory?: Memory
   readonly databaseFile?: string
+  /** This room's id, when running as one room of the world. */
+  readonly roomId?: string
   /** Fixed heartbeat interval in v0.1; the adaptive one arrives later. */
   readonly interval?: Duration.Input
   readonly limits?: TickLimits
@@ -65,7 +67,11 @@ export const makeVigilPlugin = (log: EventLog, options: VigilPluginOptions = {})
           log.emit({
             type: "vigil.boot",
             source: "vigil",
-            data: { location: ctx.location.directory, project: ctx.location.project.canonical },
+            data: {
+              location: ctx.location.directory,
+              project: ctx.location.project.canonical,
+              ...(options.roomId === undefined ? {} : { room: options.roomId }),
+            },
           }),
         )
         yield* Effect.sync(() =>

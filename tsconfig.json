@@ -3,6 +3,10 @@
     "target": "ESNext",
     "module": "Preserve",
     "moduleResolution": "bundler",
+    "paths": {
+      "@anthropic-ai/claude-agent-sdk": ["./src/compat/claude-agent-sdk.stub.ts"],
+      "@opencode/pty": ["./src/compat/pty.stub.ts"]
+    },
     "lib": ["ESNext"],
     "types": ["bun"],
     "strict": true,
