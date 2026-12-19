@@ -238,6 +238,7 @@ export const makeVigilPlugin = (log: EventLog, options: VigilPluginOptions = {})
                 source: "vigil",
                 data: {
                   toolCalls: outcome.toolCalls,
+                  drives: outcome.drives,
                   episode: outcome.episode?.id ?? null,
                   note: outcome.note?.id ?? null,
                   thread: outcome.thread?.id ?? null,
