@@ -11,8 +11,8 @@ that behaves like a mind. See `DESIGN.md` for the living design.
   installed OpenCode SDK; do not upgrade Effect independently of `@opencode/sdk`
 - OpenCode embedded in-process via `@opencode/sdk/effect`, with Vigil implemented as an
   `@opencode/plugin/effect` plugin
-- SubQ models (`subq-savant-1.4`, `subq-snap-1.3`) through the `subq-alt` provider declared in
-  `opencode.jsonc`; the key comes from the `SUBQ_API_KEY_ALT` environment variable (never committed)
+- SubQ models (`subq-savant-1.4`, `subq-snap-1.3`) through the globally registered `subq-alt`
+  provider; the key comes from the `SUBQ_API_KEY_ALT` environment variable (never committed)
 
 ## Layout
 
