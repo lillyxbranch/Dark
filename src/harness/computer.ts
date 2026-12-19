@@ -1,0 +1,80 @@
+import { Effect, type Scope } from "effect"
+import { join } from "node:path"
+import { fileAmazonWorld, makeAmazonApp, type AmazonWorld } from "../computer/apps/amazon"
+import { makeCalculatorApp } from "../computer/apps/calculator"
+import { makeChatApp } from "../computer/apps/chat"
+import { inMemoryNotes, makeNotesApp, type NotesStore } from "../computer/apps/notes"
+import { makeComputer, type Computer } from "../computer/computer"
+import { defaultLimitRules, makeLimits, storedLimitCounters, type Limits } from "../computer/limits"
+import type { PartsBody } from "../computer/parts"
+import type { EventLog } from "../logging/event-log"
+import type { Memory } from "../memory/memory"
+import { makeLoopbackBus, type LoopbackBus } from "../world/chat"
+import { makeOrderStatusFeed, watchOrderStatus, type OrderStatusFeed } from "../world/orders"
+
+/**
+ * The room's external world, assembled: one computer with its four apps, the
+ * chat bus both halves of the chat share, the order-status feed the builder's
+ * files are watched through, and the limits that are the room's physics.
+ *
+ * Nothing here knows about the tick loop: the harness hands in the mind and the
+ * body, and gets back the machine it acts through.
+ */
+
+export interface RoomComputer {
+  readonly computer: Computer
+  readonly bus: LoopbackBus
+  readonly notes: NotesStore
+  readonly amazonWorld: AmazonWorld
+  readonly orderFeed: OrderStatusFeed
+  readonly limits: Limits
+}
+
+export interface AssembleComputerOptions {
+  readonly log: EventLog
+  readonly memory: Memory
+  readonly roomId: string
+  readonly worldDir: string
+  /** The body parts are attached to; the Amazon app reads and wears them. */
+  readonly parts: PartsBody
+}
+
+export const assembleComputer = (
+  options: AssembleComputerOptions,
+): Effect.Effect<RoomComputer, never, Scope.Scope> =>
+  Effect.gen(function* () {
+    // Counters are the room's physics and live in its database: a restart
+    // must not refund today's orders or cooldowns.
+    const limits = makeLimits(defaultLimitRules, storedLimitCounters(options.memory))
+    // The bus is both halves of the chat: the app speaks on it, the chat
+    // sense hears it. v0.1 loops back inside this room; another transport
+    // (a shared chat server) swaps in here without touching either half.
+    const bus = yield* makeLoopbackBus()
+    const notes = inMemoryNotes()
+    const amazonWorld = fileAmazonWorld({
+      ordersDir: join(options.worldDir, "orders", options.roomId),
+      inventoryDir: join(options.worldDir, "inventory", options.roomId),
+    })
+
+    // The order-status feed: the builder writes status files, the watcher
+    // publishes their changes, and the order-status sense decides whether
+    // I want to hear them (notifications are off by default).
+    const orderFeed = yield* makeOrderStatusFeed()
+    yield* watchOrderStatus({
+      source: { listOrders: () => amazonWorld.listOrders() },
+      feed: orderFeed,
+    }).pipe(Effect.forkScoped)
+
+    const computer = makeComputer({
+      apps: [
+        makeCalculatorApp(),
+        makeNotesApp({ store: notes }),
+        makeChatApp({ bus, from: "Vigil", limits }),
+        makeAmazonApp({ world: amazonWorld, room: options.roomId, parts: options.parts, limits }),
+      ],
+      onCall: (record) =>
+        options.log.emit({ type: "computer.call", source: "vigil", data: { ...record } }),
+    })
+
+    return { computer, bus, notes, amazonWorld, orderFeed, limits }
+  })

@@ -2,9 +2,8 @@
  * How one room process is configured: its id and the two volumes it lives
  * between - the shared world and its own data directory.
  *
- * Pure argument/environment parsing on purpose: it runs before anything from
- * OpenCode is imported, because the room's OpenCode data root has to be in the
- * environment before those modules read it.
+ * Pure argument/environment parsing on purpose: configuration is a function of
+ * what was typed and the environment, testable without starting a room.
  */
 
 export interface RoomOptions {

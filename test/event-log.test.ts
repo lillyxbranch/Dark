@@ -12,7 +12,7 @@ describe("event log", () => {
     const log = makeEventLog({ jsonl, tail: memorySink(), now: fixedClock })
 
     log.emit({ type: "vigil.boot", source: "vigil", data: { location: "/workspace" } })
-    log.emit({ type: "plugin.updated", source: "opencode" })
+    log.emit({ type: "vigil.breath", source: "vigil" })
 
     const lines = jsonl.lines()
     expect(lines).toHaveLength(2)
@@ -32,13 +32,13 @@ describe("event log", () => {
     const log = makeEventLog({ jsonl, tail, now: fixedClock })
 
     log.emit({ type: "vigil.ready", source: "vigil" })
-    log.emit({ type: "host.log", source: "host", data: { level: "warn", message: "slow" } })
+    log.emit({ type: "vigil.part", source: "vigil", data: { level: "warn", message: "slow" } })
 
     const tailLines = tail.lines()
     expect(tailLines).toHaveLength(jsonl.lines().length)
     expect(tailLines[0]).toContain("12:34:56.789")
     expect(tailLines[0]).toContain("vigil.ready")
-    expect(tailLines[1]).toContain("host.log")
+    expect(tailLines[1]).toContain("vigil.part")
     expect(tailLines[1]).toContain("message=slow")
   })
 
@@ -66,8 +66,8 @@ describe("event log", () => {
   test("tail rendering never exceeds one line per event", () => {
     const line = renderTail({
       ts: "2026-12-19T12:34:56.789Z",
-      type: "host.log",
-      source: "host",
+      type: "vigil.tick",
+      source: "vigil",
       data: { message: "multi\nline\nmessage" },
     })
     expect(line.endsWith("\n")).toBe(true)

@@ -1,8 +1,10 @@
 import { BunRuntime } from "@effect/platform-bun"
 import { Cause, Effect, Exit, Runtime } from "effect"
-import { boot } from "../boot"
+import { startLife } from "../harness/life"
 import { makeEventLog } from "../logging/event-log"
 import { stderrSink, stdoutSink } from "../logging/sinks"
+import { localEmbedding } from "../memory/embedding"
+import { makeMemory } from "../memory/memory"
 import type { RoomLayout } from "./room"
 
 /**
@@ -15,13 +17,12 @@ const cleanInterruptTeardown: Runtime.Teardown = (exit, onExit) => {
 }
 
 /**
- * One room's life: announce the room and its volumes, boot the embedded host
- * with exactly this room's mind, then live until interrupted.
+ * One room's life: announce the room and its volumes, open its mind, and run
+ * the harness until interrupted.
  *
- * The mind is `room.database` (already inside the room's data volume) and the
- * OpenCode location stays the directory the room was started from, so the
- * project's configuration is what the room reads - while OpenCode's global data
- * root was scoped to the room by the launcher before this module loaded.
+ * The mind is `room.database` (already inside the room's data volume); the
+ * harness owns the body, the heartbeat and the SubQ clients, and closing the
+ * scope closes them all - the mind included.
  */
 export const roomMain = (room: RoomLayout, operatorNotes: readonly string[] = []) =>
   Effect.scoped(
@@ -43,15 +44,26 @@ export const roomMain = (room: RoomLayout, operatorNotes: readonly string[] = []
           },
         }),
       )
-      yield* boot({
+
+      // The mind outlives ticks but not the room: opened here, closed on the way out.
+      const memory = yield* Effect.acquireRelease(
+        Effect.sync(() =>
+          makeMemory({
+            filename: room.database,
+            // Vector recall always runs in the room: the local embedder is
+            // deterministic and offline.
+            embed: localEmbedding,
+          }),
+        ),
+        (mind) => Effect.sync(() => mind.close()),
+      )
+
+      yield* startLife({
         log,
-        directory: process.cwd(),
-        pluginOptions: {
-          databaseFile: room.database,
-          roomId: room.id,
-          worldDir: room.world,
-          ...(operatorNotes.length === 0 ? {} : { notes: operatorNotes }),
-        },
+        memory,
+        roomId: room.id,
+        worldDir: room.world,
+        ...(operatorNotes.length === 0 ? {} : { notes: operatorNotes }),
       })
       yield* Effect.never
     }),
