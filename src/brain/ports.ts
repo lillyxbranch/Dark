@@ -1,6 +1,7 @@
 import { Data, type Deferred, type Effect } from "effect"
 import type { Computer } from "../computer/computer"
 import type { Memory } from "../memory/memory"
+import type { SelfModel } from "../self/self-model"
 import type { Moment } from "./moment"
 
 /**
@@ -19,6 +20,8 @@ export type MemoryPort = Pick<
   | "writeNote"
   | "openThread"
   | "updateThread"
+  | "drives"
+  | "writeDrives"
 >
 
 /** One call the model asked the harness to make. */
@@ -104,4 +107,6 @@ export interface TickPorts {
   readonly memory: MemoryPort
   readonly world: World
   readonly clock: Clock
+  /** The identity block I may read and revise; absent in a bare tick. */
+  readonly self?: SelfModel
 }

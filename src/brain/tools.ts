@@ -20,6 +20,12 @@ export const restTool: ToolSpec = {
     "End this turn of your life. Record what happened in your journal, leave a note to your future self and say what you will focus on next.",
 }
 
+/** Any tool a turn may also use beyond rest: its description and behaviour. */
+export interface TickTool {
+  readonly spec: ToolSpec
+  readonly execute: ToolExecute
+}
+
 /** Where rest's note to the future self lands in semantic memory. */
 export const SELF_NOTE_SUBJECT = "note to my future self"
 
@@ -56,11 +62,13 @@ export const parseRestInput = (input: unknown): RestInput => {
  * is crossed the turn is aborted with a `TickError` instead of being allowed to
  * speculate forever.
  *
- * Beyond rest, the tools are exactly the computer's registered tools: what has
- * been discovered by this beat, no more.
+ * Beyond rest, the tools are the turn's extras (parts that act, like the
+ * self-model) and exactly the computer's registered tools: what has been
+ * discovered by this beat, no more.
  */
 export const makeTickTools = (
   maxToolCalls: number,
+  extras: readonly TickTool[] = [],
   computer?: Computer,
   at: WorldTime = { beat: 0, day: "1970-01-01", wall: new Date(0).toISOString() },
 ): Effect.Effect<TickTools> =>
@@ -71,6 +79,7 @@ export const makeTickTools = (
 
     const specs: ToolSpec[] = [
       restTool,
+      ...extras.map((tool) => tool.spec),
       ...(computer?.tools() ?? []).map((tool) => ({ name: tool.name, description: tool.description })),
     ]
 
@@ -85,6 +94,8 @@ export const makeTickTools = (
           yield* Deferred.succeed(aborted, error)
           return yield* error
         }
+        const extra = extras.find((tool) => tool.spec.name === call.name)
+        if (extra !== undefined) return yield* extra.execute(call)
         if (call.name !== REST_TOOL_NAME) {
           if (computer === undefined || !computer.tools().some((tool) => tool.name === call.name)) {
             return yield* new TickError({
