@@ -13,6 +13,9 @@ const startRoom = (root: string, args: readonly string[], env: Record<string, st
     cwd: root,
     env: {
       ...process.env,
+      // The room's first beat runs at once: with no key it fails fast and
+      // offline instead of calling the real API from a test.
+      SUBQ_API_KEY_ALT: "",
       XDG_CONFIG_HOME: join(root, "config"),
       XDG_DATA_HOME: join(root, "data"),
       ...env,

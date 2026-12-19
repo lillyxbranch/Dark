@@ -16,6 +16,12 @@ export const SAVANT_MODEL = "subq-savant-1.4"
 /** The subconscious decision model, for cheap per-input judgments. */
 export const SNAP_MODEL = "subq-snap-1.3"
 
+/** How much Savant can read and write in one request: input and output share it. */
+export const SAVANT_CONTEXT_WINDOW = 4_000_000
+
+/** The output cap the harness asks for on a tick: room for reasoning and the answer. */
+export const SAVANT_TICK_MAX_TOKENS = 32_000
+
 /** The environment variable holding the API key (never committed). */
 export const SUBQ_API_KEY_ENV = "SUBQ_API_KEY_ALT"
 

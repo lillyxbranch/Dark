@@ -46,7 +46,14 @@ export interface ToolOutcome {
   readonly isError?: boolean
 }
 
-export type TickFailureReason = "no-rest" | "budget" | "timeout" | "model" | "unknown-tool" | "cancelled"
+export type TickFailureReason =
+  | "no-rest"
+  | "budget"
+  | "timeout"
+  | "model"
+  | "context"
+  | "unknown-tool"
+  | "cancelled"
 
 /** One tick's failure: the loop survives it, the tick does not. */
 export class TickError extends Data.TaggedError("TickError")<{
@@ -104,6 +111,8 @@ export type ReasoningEffort = "low" | "high" | "max"
 export interface ModelTurn {
   /** Working memory, assembled fresh for this tick. */
   readonly context: string
+  /** The same working memory without the cued recalls: what a context overflow sheds first. */
+  readonly trimmedContext?: string
   readonly prompt: string
   readonly tools: TickTools
   /** Chosen by the harness from what holds me: routine, ordinary, or stuck. */
@@ -124,6 +133,11 @@ export interface TokenUsage {
 /** What one bounded turn reports back to the harness. */
 export interface TurnReport {
   readonly usage?: TokenUsage
+  /**
+   * The answer was cut off at the output cap even after a retry with more
+   * room: the tick cannot trust a rest from it and closes honestly instead.
+   */
+  readonly truncated?: boolean
 }
 
 export interface Model {

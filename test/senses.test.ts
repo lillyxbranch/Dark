@@ -154,7 +154,12 @@ describe("senses: salience before interruption", () => {
       Effect.sync(() => {
         judged.push(text)
         const salient = text.includes("!")
-        return { interrupt: salient, novelty: salient ? 1 : 0.1, importance: salient ? 9 : 2 }
+        return {
+          interrupt: salient,
+          novelty: salient ? 1 : 0.1,
+          importance: salient ? 9 : 2,
+          source: "snap" as const,
+        }
       }),
   })
 

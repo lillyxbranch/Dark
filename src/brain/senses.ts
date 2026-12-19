@@ -79,7 +79,7 @@ export const orderStatusSense = (
 export type InputJudge = Pick<Subconscious, "judgeInput">
 
 /** What a broken judge falls back to: keep the input, wake on it. */
-const WAKE_ANYWAY: InputJudgment = { interrupt: true, novelty: 0, importance: 5 }
+const WAKE_ANYWAY: InputJudgment = { interrupt: true, novelty: 0, importance: 5, source: "heuristic" }
 
 /**
  * Attach senses to the inbox for the life of the scope: everything a sense
