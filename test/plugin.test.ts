@@ -1,7 +1,8 @@
 import { expect, test } from "bun:test"
 import type { VigilEvent } from "../src/logging/event"
 import { makeEventLog } from "../src/logging/event-log"
-import { openCodeEventRecorder } from "../src/plugin/vigil"
+import { makeMemory } from "../src/memory/memory"
+import { enqueueOperatorNotes, openCodeEventRecorder, toolIdOf } from "../src/plugin/vigil"
 import { memorySink } from "./support/sinks"
 
 test("forwards an OpenCode event into the shared log under its own type", () => {
@@ -23,4 +24,23 @@ test("forwards an OpenCode event into the shared log under its own type", () => 
   expect(event?.source).toBe("opencode")
   expect(event?.data.id).toBe("evt_1")
   expect((event?.data.data as { sessionID?: string } | undefined)?.sessionID).toBe("ses_1")
+})
+
+test("a tool's host id folds punctuation into underscores", () => {
+  expect(toolIdOf("computer.power")).toBe("computer_power")
+  expect(toolIdOf("amazon.request")).toBe("amazon_request")
+  expect(toolIdOf("rest")).toBe("rest")
+})
+
+test("operator notes become durable inbox inputs, not a conversation", () => {
+  const memory = makeMemory()
+
+  expect(enqueueOperatorNotes(memory, ["the lamp arrived", "water the plant"])).toBe(2)
+  expect(memory.pendingInbox().map((entry) => ({ item: entry.item, source: entry.source }))).toEqual([
+    { item: "the lamp arrived", source: "operator" },
+    { item: "water the plant", source: "operator" },
+  ])
+  // No notes, nothing queued.
+  expect(enqueueOperatorNotes(memory, [])).toBe(0)
+  expect(memory.pendingInbox()).toHaveLength(2)
 })

@@ -13,7 +13,11 @@ import type { InputJudgment, Subconscious } from "./subconscious"
  * never queued behind anything else.
  */
 
-export type SenseName = "chat" | "order-status"
+/**
+ * What a sense is called: the two the room ships with, or the name of the part
+ * that brought a new one.
+ */
+export type SenseName = "chat" | "order-status" | (string & {})
 
 /** What a sense may ask the computer: can I hear this app right now? */
 export interface ComputerAvailability {
