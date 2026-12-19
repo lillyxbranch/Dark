@@ -17,6 +17,8 @@ export interface EventLog {
 export interface EventLogOptions {
   readonly jsonl: LogSink
   readonly tail: LogSink
+  /** Force color on or off for the readable tail; detected from the terminal by default. */
+  readonly color?: boolean
   /** Injected clock so tests get deterministic timestamps. */
   readonly now?: () => Date
 }
@@ -32,7 +34,7 @@ export const makeEventLog = (options: EventLogOptions): EventLog => {
         data: input.data ?? {},
       }
       options.jsonl.write(renderJsonl(event))
-      options.tail.write(renderTail(event))
+      options.tail.write(renderTail(event, { color: options.color }))
     },
   }
 }
