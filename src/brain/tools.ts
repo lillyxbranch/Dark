@@ -18,6 +18,12 @@ export const restTool: ToolSpec = {
     "End this turn of your life. Record what happened in your journal, leave a note to your future self and say what you will focus on next.",
 }
 
+/** Any tool a turn may also use beyond rest: its description and behaviour. */
+export interface TickTool {
+  readonly spec: ToolSpec
+  readonly execute: ToolExecute
+}
+
 /** Where rest's note to the future self lands in semantic memory. */
 export const SELF_NOTE_SUBJECT = "note to my future self"
 
@@ -54,7 +60,7 @@ export const parseRestInput = (input: unknown): RestInput => {
  * is crossed the turn is aborted with a `TickError` instead of being allowed to
  * speculate forever.
  */
-export const makeTickTools = (maxToolCalls: number): Effect.Effect<TickTools> =>
+export const makeTickTools = (maxToolCalls: number, extras: readonly TickTool[] = []): Effect.Effect<TickTools> =>
   Effect.gen(function* () {
     const rest = yield* Deferred.make<RestInput>()
     const aborted = yield* Deferred.make<TickError>()
@@ -71,6 +77,8 @@ export const makeTickTools = (maxToolCalls: number): Effect.Effect<TickTools> =>
           yield* Deferred.succeed(aborted, error)
           return yield* error
         }
+        const extra = extras.find((tool) => tool.spec.name === call.name)
+        if (extra !== undefined) return yield* extra.execute(call)
         if (call.name !== REST_TOOL_NAME) {
           return yield* new TickError({
             reason: "unknown-tool",
@@ -84,5 +92,5 @@ export const makeTickTools = (maxToolCalls: number): Effect.Effect<TickTools> =>
         return { content: "You rest." } satisfies ToolOutcome
       })
 
-    return { specs: [restTool], execute, rest, aborted, calls: Ref.get(calls) }
+    return { specs: [restTool, ...extras.map((tool) => tool.spec)], execute, rest, aborted, calls: Ref.get(calls) }
   })

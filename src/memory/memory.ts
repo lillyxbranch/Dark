@@ -175,6 +175,15 @@ export interface EntityMemory {
   readonly links: readonly Link[]
 }
 
+/**
+ * How I felt last time I woke: the drive levels I left behind and when.
+ * Drift is measured from `updatedAt`, so a restart resumes where feeling stopped.
+ */
+export interface DriveState {
+  readonly levels: Readonly<Record<string, number>>
+  readonly updatedAt: string
+}
+
 export interface MemoryOptions {
   /** SQLite filename; defaults to an in-memory database. */
   readonly filename?: string
@@ -210,6 +219,10 @@ export interface Memory {
    * advances together, so a crash can never separate them.
    */
   readonly advanceLife: (step: LifeStep) => LifeRecord
+  /** The drives I last left behind, or null if I have never felt anything. */
+  readonly drives: () => DriveState | null
+  /** Persist how I feel now; replaces the previous state. */
+  readonly writeDrives: (levels: Readonly<Record<string, number>>) => DriveState
   readonly close: () => void
 }
 
@@ -274,6 +287,12 @@ interface InboxRow {
   readonly source: string
   readonly received_at: string
   readonly consumed_at: string | null
+}
+
+interface DriveRow {
+  readonly name: string
+  readonly level: number
+  readonly updated_at: string
 }
 
 const clamp = (value: number, min: number, max: number): number => Math.min(max, Math.max(min, value))
@@ -481,6 +500,10 @@ export const makeMemory = (options: MemoryOptions = {}): Memory => {
       ...ids,
     )
   }
+
+  const readDriveRows = db.prepare(`SELECT name, level, updated_at FROM drives ORDER BY name`)
+  const clearDrives = db.prepare(`DELETE FROM drives`)
+  const saveDrive = db.prepare(`INSERT INTO drives (name, level, updated_at) VALUES (?, ?, ?)`)
 
   /** Gather every candidate any retrieval method found, fused with RRF. */
   const gatherCandidates = (query: string): Candidate[] => {
@@ -740,6 +763,24 @@ export const makeMemory = (options: MemoryOptions = {}): Memory => {
         saveLife(step.life)
       })()
       return step.life
+    },
+
+    drives: () => {
+      const rows = readDriveRows.all() as DriveRow[]
+      if (rows.length === 0) return null
+      return {
+        levels: Object.fromEntries(rows.map((row) => [row.name, row.level])),
+        updatedAt: rows[0]!.updated_at,
+      }
+    },
+
+    writeDrives: (levels) => {
+      const at = now().toISOString()
+      db.transaction(() => {
+        clearDrives.run()
+        for (const [name, level] of Object.entries(levels)) saveDrive.run(name, level, at)
+      })()
+      return { levels: { ...levels }, updatedAt: at }
     },
 
     close: () => db.close(),

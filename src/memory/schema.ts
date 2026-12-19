@@ -104,7 +104,15 @@ const migrations: readonly (readonly string[])[] = [
        consolidated_at TEXT
      )`,
   ],
-  // v5: the life record - age as existed beats vs lived ticks, across restarts.
+  // v5: drives - the felt needs, persisted between ticks and lives.
+  [
+    `CREATE TABLE drives (
+       name TEXT PRIMARY KEY,
+       level REAL NOT NULL,
+       updated_at TEXT NOT NULL
+     )`,
+  ],
+  // v6: the life record - age as existed beats vs lived ticks, across restarts.
   [
     `CREATE TABLE life (
        id INTEGER PRIMARY KEY CHECK (id = 1),
@@ -115,7 +123,7 @@ const migrations: readonly (readonly string[])[] = [
        last_seen_at TEXT NOT NULL
      )`,
   ],
-  // v6: the durable inbox - inputs that survive a restart until they are consumed.
+  // v7: the durable inbox - inputs that survive a restart until they are consumed.
   [
     `CREATE TABLE inbox (
        id INTEGER PRIMARY KEY,
@@ -126,7 +134,7 @@ const migrations: readonly (readonly string[])[] = [
      )`,
     `CREATE INDEX inbox_pending ON inbox(consumed_at)`,
   ],
-  // v7: work identity on episodes - a retried tick can never write its episode twice.
+  // v8: work identity on episodes - a retried tick can never write its episode twice.
   [
     `ALTER TABLE episodes ADD COLUMN work_key TEXT`,
     `CREATE UNIQUE INDEX episodes_work ON episodes(work_key) WHERE work_key IS NOT NULL`,

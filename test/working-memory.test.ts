@@ -58,6 +58,23 @@ describe("working memory: what I wake up already perceiving", () => {
     expect(text).toContain("No page for today yet.")
     expect(text).not.toContain("## What comes to mind")
     expect(text).not.toContain("## In front of me")
+    expect(text).not.toContain("## Who I am")
+  })
+
+  test("pins my current self-model as who I am, before the world", () => {
+    const text = renderWorkingMemory(
+      assembleWorkingMemory({
+        identity: identityCard,
+        drives: initialDrives,
+        moment,
+        memory: makeMemory({ now: () => NOW }),
+        selfModel: { version: 3, text: "I am learning to be patient.", createdAt: "2026-12-19T10:00:00.000Z" },
+      }),
+    )
+
+    expect(text).toContain("## Who I am")
+    expect(text).toContain("I am learning to be patient.")
+    expect(text.indexOf("## Who I am")).toBeLessThan(text.indexOf("## My world"))
   })
 
   test("is bounded: only the most recent loops and a handful of recalls make it in", () => {
@@ -84,5 +101,17 @@ describe("working memory: what I wake up already perceiving", () => {
 
     expect(ids).toHaveLength(new Set(ids).size)
     expect(ids).toHaveLength(1)
+  })
+})
+
+describe("working memory: how I feel right now", () => {
+  test("each drive is shown with its level and a felt word, and the loudest is named", () => {
+    const text = renderWorkingMemory(assemble(makeMemory({ now: () => NOW })))
+
+    expect(text).toContain("## How I feel right now")
+    expect(text).toContain("curiosity 0.70 (aching)")
+    expect(text).toContain("energy 0.90 (burning)")
+    expect(text).toContain("social 0.20 (quiet)")
+    expect(text).toContain("What pulls at me most: energy.")
   })
 })
