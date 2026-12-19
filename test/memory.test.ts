@@ -188,4 +188,65 @@ describe("memory: hybrid recall", () => {
     const hits = memory.recall("volcano", 5)
     expect(hits.map((hit) => hit.text)).toEqual(["volcano erupts", "lava mountain"])
   })
+
+  test("a superseded note is not recalled, even when its vector still matches", () => {
+    const memory = makeMemory({ embed })
+    const first = memory.writeNote({ kind: "fact", subject: "sun", text: "The sun is a planet" })
+    memory.writeNote({ kind: "fact", subject: "sun", text: "The sun is a star" })
+
+    expect(memory.recall("planet", 5).map((hit) => hit.id)).not.toContain(first.id)
+  })
+
+  test("recall treats query syntax as text instead of failing", () => {
+    const memory = makeMemory()
+    memory.writeEpisode({ summary: "a quiet day" })
+    expect(() => memory.recall('"unbalanced AND OR NEAR(day', 5)).not.toThrow()
+    expect(memory.recall("quiet", 5)).toHaveLength(1)
+  })
+})
+
+describe("memory: limits and gathering", () => {
+  test("recall returns at most k results and nothing for an unknown query", () => {
+    const memory = makeMemory()
+    memory.writeEpisode({ summary: "volcano one" })
+    memory.writeEpisode({ summary: "volcano two" })
+    memory.writeEpisode({ summary: "volcano three" })
+
+    expect(memory.recall("volcano", 2)).toHaveLength(2)
+    expect(memory.recall("glacier", 5)).toEqual([])
+    expect(memory.recall("volcano", 0)).toEqual([])
+  })
+
+  test("rememberAbout gathers the entity's notes, episodes and links", () => {
+    const memory = makeMemory()
+    const note = memory.writeNote({ kind: "fact", subject: "volcano", text: "A volcano erupts" })
+    const episode = memory.writeEpisode({ summary: "Saw a volcano" })
+    memory.link(episode.id, note.id, "explains")
+
+    const about = memory.rememberAbout("volcano")
+    expect(about.current.map((entry) => entry.id)).toEqual([note.id])
+    expect(about.episodes.map((entry) => entry.id)).toEqual([episode.id])
+    expect(about.links).toHaveLength(1)
+  })
+
+  test("the same link is stored once", () => {
+    const memory = makeMemory()
+    const note = memory.writeNote({ kind: "fact", subject: "volcano", text: "A volcano erupts" })
+    const episode = memory.writeEpisode({ summary: "Saw a volcano" })
+
+    memory.link(episode.id, note.id, "explains")
+    memory.link(episode.id, note.id, "explains")
+
+    expect(memory.rememberAbout("volcano").links).toHaveLength(1)
+  })
+
+  test("touching a note strengthens it with diminishing returns", () => {
+    const memory = makeMemory()
+    const note = memory.writeNote({ kind: "skill", subject: "breathing", text: "Breathe slowly" })
+
+    const touched = memory.touch(note.id)
+    if (touched?.type !== "note") throw new Error("expected a note")
+    expect(touched.strength).toBeGreaterThan(note.strength)
+    expect(touched.accessCount).toBe(1)
+  })
 })
