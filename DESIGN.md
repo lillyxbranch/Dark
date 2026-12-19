@@ -276,9 +276,10 @@ senses ─► inbox ─► ┌───────────── tick loop 
   it will live by.
 - `BunRuntime.runMain` maps SIGINT to interruption and runs finalizers - graceful
   shutdown for free.
-- A daily budget is felt through the energy drive: each beat is charged a
-  nominal cost (real token usage is not yet measured), and the breath stretches
-  as the budget is spent, so Vigil throttles itself instead of crashing.
+- A daily budget is felt through the energy drive: each beat is charged what its
+  turn really spent in tokens (input + output, reasoning included), falling back
+  to a nominal cost when the API reports no usage, and the breath stretches as
+  the budget is spent, so Vigil throttles itself instead of crashing.
 
 ### Drives and valence (limbic)
 
