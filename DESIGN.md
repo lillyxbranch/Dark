@@ -37,22 +37,18 @@ truth.
 
 - **Runtime:** Bun 1.4.x, TypeScript. In v0.1 Vigil runs as a plain Bun process
   (`bun run vigil`); containerization is a later hardening step.
-- **Concurrency:** Effect v4 (`effect@4.1.0` - the version `@opencode/sdk` itself
-  depends on; never upgraded independently of the SDK), `@effect/platform-bun`
-  (`BunServices.layer`, `BunRuntime.runMain`). `@effect/sql-sqlite-bun` may sit
-  behind our own `Memory` service interface (marked *unstable* in v4; raw
-  `bun:sqlite` is the fallback).
-- **Agent engine:** OpenCode embedded in-process - `@opencode/sdk` (Promise) via
-  `@opencode/sdk/effect` (Effect-native flavor), with Vigil implemented as an
-  `@opencode/plugin` (Effect flavor: `@opencode/plugin/effect`).
-- **Models:** Every model call goes through the `subq-alt` OpenCode provider
-  (API key from `SUBQ_API_KEY_ALT` in the environment) at
-  `https://api.subq.ai/v1` - no other provider or model is ever used. Savant
-  `subq-alt/subq-savant-1.4` for ticks, Snap `subq-alt/subq-snap-1.3` for
-  decisions. Model IDs are pinned in harness code and passed explicitly, never
-  taken from configuration or catalog defaults.
-- **No TUI** (decided 2026-12-19): the embedded host opens no HTTP listener, so
-  no TUI/desktop/web client can attach. Observation is CLI logs only.
+- **Concurrency:** Effect v4 (`effect@4.1.0` - pinned, never upgraded casually),
+  `@effect/platform-bun` (`BunServices.layer`, `BunRuntime.runMain`).
+  `@effect/sql-sqlite-bun` may sit behind our own `Memory` service interface
+  (marked *unstable* in v4; raw `bun:sqlite` is the fallback).
+- **Model interface:** the SubQ HTTP API called directly from Effect with
+  `fetch` - no agent framework in between. Chat Completions for ticks,
+  Decisions for the subconscious (see *The model interface*).
+- **Models:** SubQ Savant (`subq-savant-1.4`) for ticks and SubQ Snap
+  (`subq-snap-1.3`) for decisions, at `https://api.subq.ai/v1`, with the API key
+  from `SUBQ_API_KEY_ALT` in the environment. Model IDs are code constants,
+  never taken from configuration.
+- **No TUI** (decided 2026-12-19): observation is CLI logs only.
 
 ### Bun primitives we rely on
 
@@ -153,30 +149,25 @@ Vigil is born knowing almost nothing, and the world reveals itself through use.
 
 ---
 
-## How Vigil sits on OpenCode
+## The model interface
 
-`src/main.ts` boots the embedded host and registers one plugin:
+Vigil talks to the SubQ API directly - there is no agent framework between the
+brain and the model:
 
-```ts
-await using opencode = await OpenCode.create({ plugins: [vigil] })
-```
-
-The **Vigil plugin** (`@opencode/plugin`, server part, id `vigil`) is the harness:
-
-- **Senses** subscribe through `ctx.event.subscribe({ types })` and the
-  computer's watchers (chat, order status, clock).
-- **Actuators** are the computer's apps registered as tools via
-  `ctx.tool.transform((editor) => editor.add({ name, description, input, execute }))`
-  - namespaced (`calculator`, `notes`, `chat`, `amazon`, `computer`), with JSON
-  Schema inputs, progress updates and `context.signal` cancellation. Tools are
-  added and `ctx.tool.reload()`ed as they are discovered.
-- **Working memory** is injected into each model call through the
-  `session.hook("context", ...)` hook (push the moment/drives/threads/recall block
-  into the system prompt) instead of concatenating one giant prompt string.
-- **The tick** is `ctx.session.prompt({ sessionID, text })` on the one persistent
-  session per Vigil; it ends when Vigil calls the `rest` tool.
-- **Plugin storage** (`ctx.storage`) holds lightweight harness state; the mind
-  lives in SQLite.
+- `POST https://api.subq.ai/v1/chat/completions` for ticks (SubQ Savant):
+  messages, function tools, `reasoning_effort` (`low|high|max`), streaming for
+  requests that may run long.
+- `POST https://api.subq.ai/v1/systemone` for the subconscious (SubQ Snap): a
+  state, up to 256 `noul`/`choice`/`score` questions, typed probabilistic
+  answers.
+- One model loop: the tick's own tool-calling loop (bounded at ~10 calls) is the
+  only LLM loop. The harness never runs a second one.
+- Reasoning is opaque: the encrypted `reasoning` string is replayed unchanged on
+  assistant messages and never parsed; only `content` is read as the answer.
+- Retries: `429` honours `Retry-After`; `5xx` backs off with jitter; a stream
+  that ends before `data: [DONE]` counts as failed.
+- Every request carries a `prompt_cache_key` per Vigil so the shared prefix can
+  be served from cache.
 
 ---
 
@@ -319,22 +310,16 @@ different things. *Focus* is the thread being attended right now.
 
 - **SubQ Savant** (`subq-savant-1.4`) does the tick reasoning: tools, journal,
   goal updates. 4M context, text/image/PDF input, function calling, structured
-  outputs, reasoning always on (`low|high|max`), temperature fixed at 1.
-  - `high` by default, `low` for routine ticks, `max` only when stuck is the
-    intended shape - but v0.1 does not select effort: the embedded SDK exposes
-    no per-request reasoning effort to a plugin (a session prompt carries text
-    and the pinned model; the generation options carry sampling knobs only, and
-    the `model.request` hook carries transport, not body options). Effort is
-    therefore whatever the provider/model config says, and choosing it from the
-    tick's focus waits for an SDK that exposes it.
+  outputs, reasoning always on (`reasoning_effort`: `low|high|max`), temperature
+  fixed at 1.
+  - `high` by default, `low` for routine ticks, `max` only when stuck - chosen
+    by the harness from the tick's focus.
+  - Reasoning comes back encrypted and is replayed unchanged on assistant
+    messages; only `content` is ever parsed as the answer.
 - **SubQ Snap** (`subq-snap-1.3`) is the subconscious: cheap per-input judgments
   ("worth an interrupt?", "how novel?", "how important is this episode?").
-  It is a decision model (`noul`/`choice`/`score` with probabilities), consumed
-  through OpenCode's decision-model support (the `classify` tool /
-  `experimental.generate.decisions`) with the model `subq-alt/subq-snap-1.3`
-  always passed explicitly - never a catalog default. The direct Decisions API
-  (same `SUBQ_API_KEY_ALT` key) remains the fallback for what that path does
-  not expose (e.g. image input) or if the experimental API changes.
+  It is a decision model (`noul`/`choice`/`score` with probabilities) called
+  directly on the Decisions API (`POST /v1/systemone`).
 - No second LLM loop: the only model loop in the brain is the tick itself; the
   subconscious work is deterministic harness code plus Snap calls.
 
@@ -428,7 +413,7 @@ run picks up what was missed.
 - Everything is logged to the CLI: every tick, input, action and memory write.
 - Structured JSONL on stdout (parsed natively by `Bun.JSONL`), plus a readable
   tail view.
-- No TUI, no dashboard: the embedded host exposes no HTTP listener.
+- No TUI, no dashboard: CLI logs only.
 
 ---
 
@@ -461,5 +446,6 @@ run picks up what was missed.
   `PromptSection.key/order/render(state)`), plus a `discovered` notion for
   progressive disclosure.
 - Part manifest schema and the order/status JSON validation.
-- Project layout (proposed: `src/main.ts`, `src/plugin/vigil.ts`, `src/memory/*`,
-  `src/world/*`, `src/brain/*`, `src/models/*`, `src/self/*`, `test/`).
+- Project layout (proposed: `src/main.ts`, `src/harness/*`, `src/memory/*`,
+  `src/world/*` (now the computer), `src/brain/*`, `src/models/*`, `src/self/*`,
+  `test/`).
