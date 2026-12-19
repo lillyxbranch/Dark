@@ -37,6 +37,8 @@ test(
         cwd: scratch,
         env: {
           ...process.env,
+          // No real model calls from a test: the first beat fails fast offline.
+          SUBQ_API_KEY_ALT: "",
           XDG_CONFIG_HOME: join(runDir, "config"),
           HOME: runDir,
         },

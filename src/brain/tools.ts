@@ -24,18 +24,18 @@ export const restTool: ToolSpec = {
   name: REST_TOOL_NAME,
   description:
     "End this turn of your life. It always carries three things: what happened in your journal, a note to your future self, and what you will focus on next.",
-  parameters: {
-    type: "object",
-    properties: {
-      journal: { type: "string", description: "What happened, as I would tell it to myself later." },
-      note: { type: "string", description: "A note to my future self: what to remember." },
-      focus: { type: "string", description: "What I will attend to next." },
-      importance: { type: "number", description: "1..10, how much this episode mattered." },
-      valence: { type: "number", description: "-1..1, how this felt." },
+  parameters: toolJsonSchema([
+    {
+      name: "journal",
+      type: "string",
+      description: "What happened, as I would tell it to myself later.",
+      required: true,
     },
-    required: [...REQUIRED_REST_FIELDS],
-    additionalProperties: false,
-  },
+    { name: "note", type: "string", description: "A note to my future self: what to remember.", required: true },
+    { name: "focus", type: "string", description: "What I will attend to next.", required: true },
+    { name: "importance", type: "number", description: "1..10, how much this episode mattered." },
+    { name: "valence", type: "number", description: "-1..1, how this felt." },
+  ]),
 }
 
 /** Everything one bounded turn is made of. */

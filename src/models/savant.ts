@@ -11,8 +11,16 @@ import type {
 } from "../brain/ports"
 import { TickError as TickFailure } from "../brain/ports"
 import { asRecord, asText } from "../shared/read"
-import { parseRetryAfter, SubqError, usageFrom, withRetry, type RetryOptions } from "./http"
-import { SAVANT_MODEL, SUBQ_BASE_URL, subqApiKey } from "./model"
+import {
+  metadataOf,
+  parseRetryAfter,
+  SubqError,
+  usageFrom,
+  withRetry,
+  type RequestMetadata,
+  type RetryOptions,
+} from "./http"
+import { SAVANT_CONTEXT_WINDOW, SAVANT_MODEL, SUBQ_BASE_URL, subqApiKey } from "./model"
 
 /**
  * Savant: the tick's mind, over SubQ's Chat Completions API.
@@ -32,6 +40,8 @@ export interface FunctionTool {
     readonly name: string
     readonly description: string
     readonly parameters: Record<string, unknown>
+    /** The API validates the arguments against the schema exactly. */
+    readonly strict: true
   }
 }
 
@@ -57,7 +67,10 @@ export type ChatMessage =
     }
   | { readonly role: "tool"; readonly tool_call_id: string; readonly content: string }
 
-/** The turn's tools as the API's nested function shape. */
+/**
+ * The turn's tools as the API's nested function shape. Every tool is strict:
+ * the API then holds the model to the schema it was given.
+ */
 export const functionTools = (specs: readonly ToolSpec[]): readonly FunctionTool[] =>
   specs.map((spec) => ({
     type: "function",
@@ -65,8 +78,16 @@ export const functionTools = (specs: readonly ToolSpec[]): readonly FunctionTool
       name: spec.name,
       description: spec.description,
       parameters: spec.parameters,
+      strict: true,
     },
   }))
+
+/** A JSON Schema the answer must match, for the API's structured outputs. */
+export interface ResponseFormat {
+  /** What the schema describes; the API names the response format with it. */
+  readonly name: string
+  readonly schema: Record<string, unknown>
+}
 
 export interface SavantOptions extends RetryOptions {
   /** Defaults to the environment's `SUBQ_API_KEY_ALT`. */
@@ -81,10 +102,12 @@ export interface SavantOptions extends RetryOptions {
    */
   readonly promptCacheKey?: string
   /**
-   * The output cap. Omitted by default: reasoning and the answer share it, and
-   * the API recommends a large cap or none.
+   * The default output cap. Omitted by default: reasoning and the answer share
+   * it, and the API recommends a large cap or none.
    */
   readonly maxTokens?: number
+  /** A few tracing facts (room, tick, boot) attached to every request. */
+  readonly metadata?: RequestMetadata
 }
 
 /** Savant as the harness uses it: the tick's Model, and one-shot generation for sleep. */
@@ -92,7 +115,12 @@ export interface Savant extends Model {
   /** One request with no tools: the sleep work's single-shot language, as its text. */
   readonly generate: (
     prompt: string,
-    options?: { readonly system?: string; readonly effort?: ReasoningEffort },
+    options?: {
+      readonly system?: string
+      readonly effort?: ReasoningEffort
+      /** Constrain the answer to this schema (structured outputs). */
+      readonly responseFormat?: ResponseFormat
+    },
   ) => Effect.Effect<string, SubqError>
 }
 
@@ -105,15 +133,64 @@ export const MAX_RESTS_NUDGES = 2
 /** The nudge sent when the model answered without resting or acting. */
 export const REST_NUDGE = "This turn ends only through the rest tool. Continue what you were doing, then rest."
 
+/** Room left under the context window when a cap grows: never ask for the whole window. */
+export const CONTEXT_MARGIN = 1_000
+
+/**
+ * The larger output cap to retry a truncated answer with, bounded by what the
+ * context can still hold; undefined when there is no meaningful room to grow.
+ */
+export const grownCap = (cap: number, promptTokens?: number): number | undefined => {
+  const room = SAVANT_CONTEXT_WINDOW - (promptTokens ?? 0) - CONTEXT_MARGIN
+  const grown = Math.min(cap * 2, room)
+  return grown > cap ? grown : undefined
+}
+
+/** A context overflow: the request was bigger than the window, and can be shed. */
+export const isContextOverflow = (error: SubqError): boolean =>
+  error.status === 400 && error.code === "context_length_exceeded"
+
+/**
+ * Shed the oldest tool-call exchanges (the assistant message that asked and the
+ * tool results it got), keeping the newest `keep`: the freshest observations
+ * matter most, and an exchange is never split from its results.
+ */
+export const shedOldestToolExchanges = (
+  messages: readonly ChatMessage[],
+  keep = 1,
+): readonly ChatMessage[] => {
+  const starts: number[] = []
+  messages.forEach((message, index) => {
+    if (message.role === "assistant" && (message.tool_calls?.length ?? 0) > 0) starts.push(index)
+  })
+  if (starts.length <= keep) return messages
+
+  const dropped = new Set<number>()
+  for (const start of starts.slice(0, starts.length - keep)) {
+    dropped.add(start)
+    for (let index = start + 1; index < messages.length; index++) {
+      if (messages[index]?.role !== "tool") break
+      dropped.add(index)
+    }
+  }
+  return messages.filter((_, index) => !dropped.has(index))
+}
+
 /** One streamed or complete assistant message, accumulated. */
 interface Reply {
   content: string | null
   reasoning: string | null
   toolCalls: { id: string; name: string; arguments: string }[]
+  finishReason: string | null
   usage?: TokenUsage
 }
 
-const emptyReply = (): Reply => ({ content: null, reasoning: null, toolCalls: [] })
+const emptyReply = (): Reply => ({
+  content: null,
+  reasoning: null,
+  toolCalls: [],
+  finishReason: null,
+})
 
 /** The first choice of a non-streaming answer, or null. */
 const firstChoice = (raw: unknown): Record<string, unknown> | null => {
@@ -123,12 +200,14 @@ const firstChoice = (raw: unknown): Record<string, unknown> | null => {
 
 /** A complete (non-streaming) assistant message as a Reply. */
 const replyFromMessage = (raw: unknown): Reply => {
-  const message = asRecord(firstChoice(raw)?.message) ?? {}
+  const choice = firstChoice(raw)
+  const message = asRecord(choice?.message) ?? {}
   const calls = Array.isArray(message.tool_calls) ? message.tool_calls : []
   const usage = usageFrom(asRecord(raw)?.usage)
   return {
     content: typeof message.content === "string" ? message.content : null,
     reasoning: asText(message.reasoning) ?? null,
+    finishReason: asText(choice?.finish_reason) ?? null,
     toolCalls: calls.flatMap((call) => {
       const record = asRecord(call)
       const fn = asRecord(record?.function)
@@ -149,7 +228,7 @@ const replyFromMessage = (raw: unknown): Reply => {
 /**
  * Fold one streamed chunk into the reply. Tool calls arrive in fragments keyed
  * by index; reasoning arrives whole, as an encrypted string never to be
- * parsed; content arrives in pieces.
+ * parsed; content arrives in pieces; the finish reason arrives last.
  */
 export const applyChunk = (reply: Reply, chunk: unknown): Reply => {
   const record = asRecord(chunk)
@@ -162,6 +241,7 @@ export const applyChunk = (reply: Reply, chunk: unknown): Reply => {
     next.content = (reply.content ?? "") + delta.content
   }
   if (typeof delta.reasoning === "string") next.reasoning = (reply.reasoning ?? "") + delta.reasoning
+  if (typeof choice?.finish_reason === "string") next.finishReason = choice.finish_reason
 
   const fragments = Array.isArray(delta.tool_calls) ? delta.tool_calls : []
   for (const fragment of fragments) {
@@ -300,6 +380,17 @@ const addUsage = (total: { input: number; output: number; reasoning: number }, u
   total.reasoning += usage.reasoning ?? 0
 }
 
+const reportOf = (measured: boolean, total: { input: number; output: number; reasoning: number }): TurnReport =>
+  measured
+    ? {
+        usage: {
+          input: total.input,
+          output: total.output,
+          ...(total.reasoning === 0 ? {} : { reasoning: total.reasoning }),
+        },
+      }
+    : {}
+
 /**
  * The Savant client. Calls go to the SubQ API with the key from the
  * environment; every failure is a `SubqError`, retried only when the API says
@@ -348,9 +439,12 @@ export const makeSavant = (options: SavantOptions = {}): Savant => {
       readonly tools?: readonly FunctionTool[]
       readonly effort?: ReasoningEffort
       readonly stream: boolean
+      readonly maxTokens?: number
+      readonly responseFormat?: ResponseFormat
     },
   ): Effect.Effect<Reply, SubqError> =>
     Effect.gen(function* () {
+      const metadata = options.metadata === undefined ? {} : metadataOf(options.metadata())
       const response = yield* post({
         model,
         messages,
@@ -359,8 +453,21 @@ export const makeSavant = (options: SavantOptions = {}): Savant => {
           ? {}
           : { tools: shape.tools, tool_choice: "auto" }),
         ...(shape.effort === undefined ? {} : { reasoning_effort: shape.effort }),
-        ...(options.maxTokens === undefined ? {} : { max_tokens: options.maxTokens }),
+        ...(shape.maxTokens === undefined ? {} : { max_tokens: shape.maxTokens }),
+        ...(shape.responseFormat === undefined
+          ? {}
+          : {
+              response_format: {
+                type: "json_schema",
+                json_schema: {
+                  name: shape.responseFormat.name,
+                  strict: true,
+                  schema: shape.responseFormat.schema,
+                },
+              },
+            }),
         ...(options.promptCacheKey === undefined ? {} : { prompt_cache_key: options.promptCacheKey }),
+        ...(Object.keys(metadata).length === 0 ? {} : { metadata }),
       })
       const streaming = (response.headers.get("content-type") ?? "").includes("text/event-stream")
       if (streaming) return yield* readStream(response, emptyReply())
@@ -371,58 +478,108 @@ export const makeSavant = (options: SavantOptions = {}): Savant => {
   const turn = (input: ModelTurn): Effect.Effect<TurnReport, TickError> =>
     Effect.gen(function* () {
       const tools = functionTools(input.tools.specs)
-      const messages: ChatMessage[] = [
+      let messages: readonly ChatMessage[] = [
         { role: "system", content: input.context },
         { role: "user", content: input.prompt },
       ]
       const total = { input: 0, output: 0, reasoning: 0 }
       let measured = false
       let nudges = 0
+      // One retry each: more room for a truncated answer, less material for an
+      // oversized request. Both are bounded - a second failure is final.
+      let cap = options.maxTokens
+      let lengthened = false
+      let shed = false
 
       for (let request = 0; request < MAX_TURN_REQUESTS; request++) {
-        const reply = yield* ask(messages, {
-          tools,
-          stream: true,
-          ...(input.reasoningEffort === undefined ? {} : { effort: input.reasoningEffort }),
-        }).pipe(
-          Effect.mapError(
-            (error) => new TickFailure({ reason: "model", message: `${error.code}: ${error.message}` }),
-          ),
+        const attempt = yield* Effect.result(
+          ask(messages, {
+            tools,
+            stream: true,
+            ...(cap === undefined ? {} : { maxTokens: cap }),
+            ...(input.reasoningEffort === undefined ? {} : { effort: input.reasoningEffort }),
+          }),
         )
 
+        if (Result.isFailure(attempt)) {
+          const error = attempt.failure
+          // The request was bigger than the window: shed what is oldest and
+          // least anchored - tool exchanges first, the cued recalls too - and
+          // try the same request once more.
+          if (isContextOverflow(error) && !shed) {
+            const first = messages[0]
+            const currentContext = first?.role === "system" ? first.content : undefined
+            const trimmedContext =
+              input.trimmedContext !== undefined && input.trimmedContext !== currentContext
+                ? input.trimmedContext
+                : undefined
+            const shorter = shedOldestToolExchanges(messages)
+            if (trimmedContext !== undefined || shorter.length !== messages.length) {
+              shed = true
+              messages =
+                trimmedContext === undefined
+                  ? shorter
+                  : [{ role: "system", content: trimmedContext }, ...shorter.slice(1)]
+              continue
+            }
+          }
+          return yield* Effect.fail(
+            new TickFailure({
+              reason: isContextOverflow(error) ? "context" : "model",
+              message: `${error.code}: ${error.message}`,
+            }),
+          )
+        }
+
+        const reply = attempt.success
         if (reply.usage !== undefined) {
           measured = true
           addUsage(total, reply.usage)
         }
 
+        // The cap ran out before the answer did (or reasoning ate it all):
+        // retry once with more room, bounded by the context.
+        if (reply.finishReason === "length") {
+          const grown = cap === undefined ? undefined : grownCap(cap, reply.usage?.input)
+          if (!lengthened && grown !== undefined) {
+            lengthened = true
+            cap = grown
+            continue
+          }
+          return { ...reportOf(measured, total), truncated: true }
+        }
+
         // Fragments are merged by index; a call that never named itself is not a call.
         const calls = reply.toolCalls.filter((call) => call.name.length > 0)
-        messages.push({
-          role: "assistant",
-          content: reply.content,
-          ...(reply.reasoning === null ? {} : { reasoning: reply.reasoning }),
-          ...(calls.length === 0
-            ? {}
-            : {
-                tool_calls: calls.map((call) => ({
-                  id: call.id,
-                  type: "function" as const,
-                  function: { name: call.name, arguments: call.arguments },
-                })),
-              }),
-        })
+        messages = [
+          ...messages,
+          {
+            role: "assistant",
+            content: reply.content,
+            ...(reply.reasoning === null ? {} : { reasoning: reply.reasoning }),
+            ...(calls.length === 0
+              ? {}
+              : {
+                  tool_calls: calls.map((call) => ({
+                    id: call.id,
+                    type: "function" as const,
+                    function: { name: call.name, arguments: call.arguments },
+                  })),
+                }),
+          },
+        ]
 
         if (calls.length === 0) {
           // It spoke but did not act: the turn is not over, it simply has not rested.
           if (nudges >= MAX_RESTS_NUDGES) break
           nudges += 1
-          messages.push({ role: "user", content: REST_NUDGE })
+          messages = [...messages, { role: "user", content: REST_NUDGE }]
           continue
         }
 
         for (const call of calls) {
           const result = yield* runTool(input.tools, call)
-          messages.push({ role: "tool", tool_call_id: call.id, content: result })
+          messages = [...messages, { role: "tool", tool_call_id: call.id, content: result }]
         }
 
         if (yield* Deferred.isDone(input.tools.rest)) break
@@ -431,15 +588,7 @@ export const makeSavant = (options: SavantOptions = {}): Savant => {
         }
       }
 
-      return measured
-        ? {
-            usage: {
-              input: total.input,
-              output: total.output,
-              ...(total.reasoning === 0 ? {} : { reasoning: total.reasoning }),
-            },
-          }
-        : {}
+      return reportOf(measured, total)
     })
 
   const generate: Savant["generate"] = (prompt, generateOptions) =>
@@ -454,6 +603,10 @@ export const makeSavant = (options: SavantOptions = {}): Savant => {
       const reply = yield* ask(messages, {
         stream: true,
         ...(generateOptions?.effort === undefined ? {} : { effort: generateOptions.effort }),
+        ...(generateOptions?.responseFormat === undefined
+          ? {}
+          : { responseFormat: generateOptions.responseFormat }),
+        ...(options.maxTokens === undefined ? {} : { maxTokens: options.maxTokens }),
       })
       return reply.content ?? ""
     })

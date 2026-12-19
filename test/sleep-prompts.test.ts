@@ -1,7 +1,7 @@
 import { describe, expect, test } from "bun:test"
 import { Effect } from "effect"
 import { makeMemory } from "../src/memory/memory"
-import { sleepModelFrom } from "../src/sleep/model"
+import { extractionFormat, reflectionFormat, sleepModelFrom } from "../src/sleep/model"
 import { parseExtractedNotes, parseReflection } from "../src/sleep/prompts"
 import { testMemory } from "./support/fixtures"
 
@@ -31,6 +31,18 @@ describe("sleep: parsing what the model hands back", () => {
     ])
   })
 
+  test("the structured answers are read too, and malformed ones still parse to nothing", () => {
+    expect(
+      parseExtractedNotes(
+        JSON.stringify({ notes: [{ kind: "fact", subject: "the lamp", text: "The lamp is dim." }] }),
+      ),
+    ).toEqual([{ kind: "fact", subject: "the lamp", text: "The lamp is dim." }])
+    expect(parseExtractedNotes('{"notes": "not a list"}')).toEqual([])
+    expect(parseReflection('{"reflection":"I keep circling the lamp."}')).toBe("I keep circling the lamp.")
+    expect(parseReflection('{"reflection":null}')).toBeNull()
+    expect(parseReflection('{"reflection":"NONE"}')).toBeNull()
+  })
+
   test("nothing to keep parses as nothing", () => {
     expect(parseExtractedNotes("[]")).toEqual([])
     expect(parseExtractedNotes("I found nothing durable.")).toEqual([])
@@ -48,14 +60,16 @@ describe("sleep: parsing what the model hands back", () => {
 describe("sleep: the model adapter", () => {
   test("each kind of sleep work becomes one generation, parsed on the way back", async () => {
     const prompts: string[] = []
+    const formats: ({ name: string } | undefined)[] = []
     const answers = [
       "A quiet day: the lamp, then the road.",
       JSON.stringify([{ kind: "fact", subject: "the lamp", text: "The lamp is dim." }]),
       "Lamp, road.",
       "I keep returning to the lamp.",
     ]
-    const model = sleepModelFrom((prompt) => {
+    const model = sleepModelFrom((prompt, format) => {
       prompts.push(prompt)
+      formats.push(format)
       return Effect.succeed(answers[prompts.length - 1] ?? "")
     })
     const mind = testMemory()
@@ -84,5 +98,13 @@ describe("sleep: the model adapter", () => {
     expect(prompts[1]).toContain("JSON")
     expect(prompts[2]).toContain("I found the lamp.")
     expect(prompts[3]).toContain("A quiet day.")
+
+    // Extraction and reflection ask for structured answers; the prose kinds do not.
+    expect(formats.map((format) => format?.name)).toEqual([
+      undefined,
+      extractionFormat.name,
+      undefined,
+      reflectionFormat.name,
+    ])
   })
 })

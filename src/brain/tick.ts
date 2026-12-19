@@ -87,6 +87,16 @@ export const reasoningEffortFor = (input: {
   return input.focus === null ? "low" : "high"
 }
 
+/**
+ * The rest a tick writes when the model ran out of output room: a journal that
+ * says the tick failed, and nothing it did not earn - no note, no focus. The
+ * episode is still lived, so the failure is remembered rather than retried
+ * forever.
+ */
+export const truncatedRest = (): RestInput => ({
+  journal: "My answer ran past the output limit and was cut off; this tick did not finish what it began.",
+})
+
 /** The waking text: first person, never a task dispatch. */
 export const wakePrompt = (first = false): string =>
   first
@@ -195,6 +205,9 @@ export const runTick = (
     const report = yield* ports.model
       .turn({
         context: renderWorkingMemory(working),
+        // What a context overflow sheds first: the same moment without its
+        // cued recalls.
+        trimmedContext: renderWorkingMemory({ ...working, recalls: [] }),
         prompt: wakePrompt(first),
         tools,
         reasoningEffort: reasoningEffortFor({
@@ -214,11 +227,16 @@ export const runTick = (
     if (yield* Deferred.isDone(tools.aborted)) {
       return yield* Effect.fail(yield* Deferred.await(tools.aborted))
     }
-    if (!(yield* Deferred.isDone(tools.rest))) {
+    const rested = yield* Deferred.isDone(tools.rest)
+    // A truncated turn cannot be trusted to close itself: the tick ends with a
+    // failed journal instead of pretending a rest it never made. The first
+    // tick is still held to its guard - no rest before it wrote its goals.
+    const guarded = moment.livedTicks === 0 && ports.memory.openLoops().length === 0
+    if (!rested && (report.truncated !== true || guarded)) {
       return yield* new TickError({ reason: "no-rest", message: "The turn ended without resting." })
     }
 
-    const rest = yield* Deferred.await(tools.rest)
+    const rest = rested ? yield* Deferred.await(tools.rest) : truncatedRest()
     const toolCalls = yield* tools.calls
 
     // What surfaced was used: every recalled memory is reinforced, with
@@ -247,10 +265,10 @@ export const runTick = (
     const judgedImportance =
       rest.journal !== undefined && rest.importance === undefined && ports.subconscious !== undefined
         ? yield* ports.subconscious.judgeEpisode({ text: rest.journal, context: input.inbox ?? [] }).pipe(
-            Effect.catchCause(() => Effect.succeed<number | undefined>(undefined)),
+            Effect.catchCause(() => Effect.succeed(undefined)),
           )
         : undefined
-    const importance = rest.importance ?? judgedImportance
+    const importance = rest.importance ?? judgedImportance?.importance
     const episode =
       rest.journal === undefined
         ? null

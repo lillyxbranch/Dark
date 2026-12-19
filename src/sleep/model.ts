@@ -2,10 +2,12 @@ import { Effect } from "effect"
 import type { DayPage, Episode, FadingMemory, NoteKind } from "../memory/memory"
 import {
   dayPagePrompt,
+  EXTRACTION_SCHEMA,
   extractPrompt,
   gistPrompt,
   parseExtractedNotes,
   parseReflection,
+  REFLECTION_SCHEMA,
   reflectPrompt,
 } from "./prompts"
 
@@ -42,19 +44,35 @@ export interface SleepModel {
   readonly reflect: (pages: readonly DayPage[]) => Effect.Effect<string | null, unknown>
 }
 
+/** A structured answer to ask the API for: a named JSON schema. */
+export interface AnswerFormat {
+  readonly name: string
+  readonly schema: Record<string, unknown>
+}
+
+/** The format extraction answers in: notes the memory can store as they are. */
+export const extractionFormat: AnswerFormat = { name: "extracted_notes", schema: EXTRACTION_SCHEMA }
+
+/** The format the weekly reflection answers in: one reflection, or null. */
+export const reflectionFormat: AnswerFormat = { name: "weekly_reflection", schema: REFLECTION_SCHEMA }
+
 /**
  * Turn one text generator into the SleepModel: each call is a single
  * generation over the material sleep hands it, and the answer is parsed back
  * into what the harness can act on.
  *
- * The generator is the boundary: the daemon passes the pinned SubQ model,
- * tests pass a script.
+ * Extraction and reflection ask for a structured answer (a JSON schema the API
+ * enforces) and still parse tolerantly - a malformed answer is no answer, not a
+ * crash. The generator is the boundary: the daemon passes the pinned SubQ
+ * model, tests pass a script.
  */
 export const sleepModelFrom = (
-  generate: (prompt: string) => Effect.Effect<string, unknown>,
+  generate: (prompt: string, format?: AnswerFormat) => Effect.Effect<string, unknown>,
 ): SleepModel => ({
   dayPage: (day) => generate(dayPagePrompt(day)),
-  extract: (episodes) => generate(extractPrompt(episodes)).pipe(Effect.map(parseExtractedNotes)),
+  extract: (episodes) =>
+    generate(extractPrompt(episodes), extractionFormat).pipe(Effect.map(parseExtractedNotes)),
   gist: (memory) => generate(gistPrompt(memory)),
-  reflect: (pages) => generate(reflectPrompt(pages)).pipe(Effect.map(parseReflection)),
+  reflect: (pages) =>
+    generate(reflectPrompt(pages), reflectionFormat).pipe(Effect.map(parseReflection)),
 })

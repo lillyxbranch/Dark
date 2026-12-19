@@ -225,7 +225,15 @@ export const makeAmazonApp = (options: AmazonOptions): App => {
       { name: "outputs", type: "string[]", description: "What it gives back." },
       { name: "rationale", type: "string", description: "Why this part, which drive or goal it serves." },
       { name: "priority", type: "string", description: "How urgent the order is.", values: ORDER_PRIORITIES },
-      { name: "draft", type: "object", description: "An optional draft of how it might be built." },
+      {
+        name: "draft",
+        type: "object",
+        description: "An optional draft of how it might be built.",
+        properties: [
+          { name: "language", type: "string", description: "What it would be written in." },
+          { name: "files", type: "string[]", description: "The files the draft would touch." },
+        ],
+      },
     ],
     handler: (input, context) =>
       Effect.sync(() => {

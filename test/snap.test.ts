@@ -161,6 +161,19 @@ describe("snap: the subconscious's Decisions client", () => {
     expect(delays).toEqual([3_000])
   })
 
+  test("every request carries a few tracing facts, never content", async () => {
+    const { fetch, calls } = fakeFetch(json(answers))
+    const decide = makeSnap({
+      apiKey: "test-key",
+      fetch,
+      metadata: () => ({ room: "room-01", tick: 4, boot: 1 }),
+    })
+
+    await Effect.runPromise(decide(request))
+
+    expect(calls[0]?.body.metadata).toEqual({ room: "room-01", tick: "4", boot: "1" })
+  })
+
   test("no API key is a clear failure before any request is made", async () => {
     let asked = 0
     const decide = makeSnap({
