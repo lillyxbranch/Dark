@@ -33,6 +33,7 @@ export const roomMain = (room: RoomLayout, operatorNotes: readonly string[] = []
           source: "vigil",
           data: {
             room: room.id,
+            capacity: room.capacity,
             world: room.world,
             data: room.data,
             database: room.database,

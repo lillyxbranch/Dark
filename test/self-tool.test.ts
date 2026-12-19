@@ -2,10 +2,10 @@ import { describe, expect, test } from "bun:test"
 import { makeMemory } from "../src/memory/memory"
 import { makeSelfModel } from "../src/self/self-model"
 import { MAX_SELF_TEXT, runSelfTool } from "../src/self/tool"
+import { NOW, testMemory } from "./support/fixtures"
 
-const NOW = new Date("2026-12-19T12:00:00.000Z")
 
-const self = () => makeSelfModel({ memory: makeMemory({ now: () => NOW }) })
+const self = () => makeSelfModel({ memory: testMemory() })
 
 describe("self tool: reading and revising my identity block", () => {
   test("reading before the first revision says there is nothing yet", () => {

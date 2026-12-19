@@ -67,8 +67,8 @@ test(
     expect(removed).toContain("read")
     expect(removed).toContain("write")
     const kept = sealed?.data.kept as string[]
-    expect(kept).toEqual(expect.arrayContaining(["rest", "goals", "self", "computer_power"]))
-    for (const id of kept) expect(["rest", "goals", "self", "computer_power"]).toContain(id)
+    expect(kept).toEqual(expect.arrayContaining(["rest", "goals", "journal", "self", "computer_power"]))
+    for (const id of kept) expect(["rest", "goals", "journal", "self", "computer_power"]).toContain(id)
 
     // Closing the scope interrupted the subscription and ran the finalizer.
     expect(types).toContain("vigil.shutdown")

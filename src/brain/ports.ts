@@ -16,6 +16,7 @@ export type MemoryPort = Pick<
   Memory,
   | "openLoops"
   | "dayPage"
+  | "episodesOfDay"
   | "recall"
   | "touch"
   | "writeEpisode"

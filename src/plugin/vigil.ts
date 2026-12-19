@@ -1,5 +1,5 @@
-import { Plugin, Tool } from "@opencode/plugin/effect"
-import { Cause, Deferred, type Duration, Effect, Exit, Queue, Ref, Schema, Scope, Stream } from "effect"
+import { Plugin } from "@opencode/plugin/effect"
+import { Cause, Clock as EffectClock, type Duration, Effect, Exit, Queue, Ref, Scope, Stream } from "effect"
 import { basename, join } from "node:path"
 import {
   arrive,
@@ -12,53 +12,27 @@ import {
   energyOf,
   restoreBreath,
 } from "../brain/breathing"
-import { GOALS_TOOL_NAME, goalsTool } from "../brain/goals"
 import { heartbeat } from "../brain/heartbeat"
 import { makeInbox } from "../brain/inbox"
 import { localDayName, momentAt } from "../brain/moment"
-import { TickError, type Clock, type Model, type ToolExecute, type World } from "../brain/ports"
-import {
-  chatSense,
-  orderStatusSense,
-  startSenses,
-  type PerceivedInput,
-  type Sense,
-} from "../brain/senses"
+import type { Clock, World } from "../brain/ports"
+import { chatSense, orderStatusSense, startSenses, type PerceivedInput, type Sense } from "../brain/senses"
 import { lostBeats, tickOnce, wake, WORLD_BEAT } from "../brain/survival"
-import {
-  makeSubconscious,
-  type Decide,
-  type DecisionAnswer,
-  type Subconscious,
-} from "../brain/subconscious"
+import { makeSubconscious, type Subconscious } from "../brain/subconscious"
 import { defaultTickLimits, runTick, type TickLimits } from "../brain/tick"
 import { MAX_INBOX } from "../brain/working-memory"
-import { REST_TOOL_NAME, restTool } from "../brain/tools"
-import { toolJsonSchema, type WorldTime } from "../computer/app"
-import { fileAmazonWorld, makeAmazonApp } from "../computer/apps/amazon"
-import { makeCalculatorApp } from "../computer/apps/calculator"
-import { makeChatApp } from "../computer/apps/chat"
-import { inMemoryNotes, makeNotesApp } from "../computer/apps/notes"
-import { makeComputer, availabilityOf, type Computer } from "../computer/computer"
-import { defaultLimitRules, makeLimits, storedLimitCounters } from "../computer/limits"
-import {
-  filePartSource,
-  makePartLoader,
-  storedParts,
-  type LoadedPart,
-  type PromptSectionPart,
-} from "../computer/parts"
+import { availabilityOf } from "../computer/computer"
+import { filePartSource, makePartLoader, storedParts, type LoadedPart, type PartsBody, type PromptSectionPart } from "../computer/parts"
 import type { EventLog } from "../logging/event-log"
 import { makeMemory, type Memory, type Thread } from "../memory/memory"
 import { localEmbedding } from "../memory/embedding"
-import { pinVigilModel, SAVANT, SNAP } from "../models/model"
+import { pinVigilModel, SAVANT } from "../models/model"
 import { sleepModelFrom } from "../sleep/model"
 import { bunCron, scheduleSleep, sleepJobs, type Cron } from "../sleep/schedule"
 import { bootstrap } from "../self/identity"
 import { makeSelfModel, selfRevisedEvent } from "../self/self-model"
-import { SELF_TOOL_NAME, selfTool } from "../self/tool"
-import { makeLoopbackBus } from "../world/chat"
-import { makeOrderStatusFeed, watchOrderStatus } from "../world/orders"
+import { assembleComputer } from "./computer"
+import { harnessToolNames, makeHostAdapter } from "./host"
 
 /** The one plugin a Vigil boots with. */
 export const VIGIL_PLUGIN_ID = "vigil"
@@ -89,16 +63,6 @@ export interface VigilPluginOptions {
 }
 
 /**
- * Map one OpenCode event into the harness log under its own type.
- * Pure on purpose: the mapping is testable without booting a host.
- */
-export const openCodeEventRecorder =
-  (log: EventLog) =>
-  <T extends { readonly type: string }>(event: T): void => {
-    log.emit({ type: event.type, source: "opencode", data: { ...event } })
-  }
-
-/**
  * Queue the operator's notes as durable inputs. A note is not a conversation:
  * it waits in the inbox like anything else perceived, and a tick may read it,
  * act on it or ignore it.
@@ -111,45 +75,14 @@ export const enqueueOperatorNotes = (
   return notes.length
 }
 
-const describe = (cause: unknown): string =>
-  cause instanceof Error ? cause.message : String(cause)
-
-/**
- * The id the host gives a tool: its name with anything but letters, digits and
- * underscores turned into underscores (`computer.power` becomes `computer_power`).
- */
-export const toolIdOf = (name: string): string => name.replace(/[^A-Za-z0-9_]/g, "_")
-
-/** The arguments rest accepts; decoded by the host before the tick sees them. */
-const RestInputSchema = Schema.Struct({
-  journal: Schema.optional(Schema.String),
-  note: Schema.optional(Schema.String),
-  focus: Schema.optional(Schema.String),
-  importance: Schema.optional(Schema.Number),
-  valence: Schema.optional(Schema.Number),
-})
-
-/** The arguments the self tool accepts. */
-const SelfInputSchema = Schema.Struct({
-  action: Schema.optional(Schema.Literals(["read", "history", "revise"])),
-  version: Schema.optional(Schema.Number),
-  text: Schema.optional(Schema.String),
-})
-
-/** The arguments the goals tool accepts. */
-const GoalsInputSchema = Schema.Struct({
-  action: Schema.optional(Schema.Literals(["list", "add", "complete", "abandon"])),
-  title: Schema.optional(Schema.String),
-  summary: Schema.optional(Schema.String),
-})
-
 /**
  * The Vigil plugin: the harness's foothold inside the embedded OpenCode host.
  *
  * It owns one persistent session and the heartbeat that keeps prompting it.
  * Working memory is pushed into every model call through the session context
  * hook; the rest tool ends a turn. The tick itself is `runTick`, which knows
- * nothing about OpenCode and is exercised against fake ports in tests.
+ * nothing about OpenCode and is exercised against fake ports in tests; the
+ * host-specific half lives in `./host`, the room's machine in `./computer`.
  */
 export const makeVigilPlugin = (log: EventLog, options: VigilPluginOptions = {}) =>
   Plugin.define<Scope.Scope>({
@@ -209,51 +142,37 @@ export const makeVigilPlugin = (log: EventLog, options: VigilPluginOptions = {})
           onRevise: (revision) => log.emit(selfRevisedEvent(revision)),
         })
 
-        const clock: Clock = { now: () => Effect.sync(() => new Date()) }
+        // The wall clock comes from Effect's Clock service - never a fresh
+        // `new Date()` - so a test clock can drive the whole room.
+        const clock: Clock = { now: () => Effect.map(EffectClock.currentTimeMillis, (millis) => new Date(millis)) }
+
+        // One persistent session for the whole life of the process, then the
+        // host adapter that hides everything OpenCode-shaped behind it.
+        const session = yield* ctx.session.create({ title: "Vigil", location: ctx.location }).pipe(
+          Effect.tapCause((cause) =>
+            Effect.sync(() =>
+              log.emit({ type: "vigil.session.failed", source: "vigil", data: { cause: Cause.pretty(cause) } }),
+            ),
+          ),
+          Effect.orDie,
+        )
+        // The model is a fact about Vigil, pinned in code - never inherited from config.
+        yield* pinVigilModel((model) =>
+          ctx.session.switchModel({ sessionID: session.id, model }).pipe(
+            Effect.asVoid,
+            Effect.tapCause((cause) =>
+              Effect.sync(() =>
+                log.emit({ type: "vigil.model.failed", source: "vigil", data: { cause: Cause.pretty(cause) } }),
+              ),
+            ),
+            Effect.orDie,
+          ),
+        )
+        const host = yield* makeHostAdapter(ctx, log, session.id)
 
         // The subconscious: Snap judges what deserves attention, and the
         // deterministic heuristic takes over whenever Snap cannot answer.
-        // Every call goes through the pinned SubQ model - never a catalog default.
-        const decide: Decide = (request) =>
-          ctx.experimental.generate
-            .decisions({
-              model: SNAP,
-              input: request.input.map((text) => ({ type: "text" as const, text })),
-              questions: request.questions.map((question) =>
-                question.type === "predicate"
-                  ? { type: "predicate" as const, name: question.name, instructions: question.instructions }
-                  : {
-                      type: "score" as const,
-                      name: question.name,
-                      instructions: question.instructions,
-                      levels: question.levels.map((label) => ({ label })),
-                    },
-              ),
-            })
-            .pipe(
-              Effect.map(({ answers }) =>
-                answers.map((answer): DecisionAnswer => {
-                  switch (answer.type) {
-                    case "predicate":
-                      return { type: "predicate", name: answer.name, probability: answer.probability }
-                    case "score":
-                      return { type: "score", name: answer.name, score: answer.score, confidence: answer.confidence }
-                    case "choice":
-                      // Never asked for; a host answering one anyway is no answer.
-                      return { type: "error", name: answer.name, reason: "unasked choice" }
-                    default:
-                      return {
-                        type: "error",
-                        name: answer.name,
-                        reason: answer.reason,
-                        ...(answer.message === undefined ? {} : { message: answer.message }),
-                      }
-                  }
-                }),
-              ),
-            )
-
-        const subconscious = yield* makeSubconscious(decide)
+        const subconscious = yield* makeSubconscious(host.decide)
         // Judgments are the harness's, but never invisible: each one is logged.
         const judged: Subconscious = {
           judgeInput: (text) =>
@@ -264,46 +183,48 @@ export const makeVigilPlugin = (log: EventLog, options: VigilPluginOptions = {})
                 ),
               ),
             ),
-          judgeEpisode: subconscious.judgeEpisode,
+          judgeEpisode: (episode) =>
+            subconscious.judgeEpisode(episode).pipe(
+              Effect.tap((importance) =>
+                Effect.sync(() =>
+                  log.emit({
+                    type: "vigil.importance",
+                    source: "vigil",
+                    data: { text: episode.text, importance },
+                  }),
+                ),
+              ),
+            ),
+        }
+
+        // What the room hears, and where what it hears waits.
+        const inbox = yield* makeInbox<PerceivedInput>()
+
+        // The body: parts attach through the loader, which the Amazon app wears.
+        // The loader is built after the machine (its hooks drive it), so the app
+        // gets a forwarding body that is filled in before anything can call it.
+        const registry = storedParts(memory)
+        let loader: ReturnType<typeof makePartLoader> | undefined
+        const parts: PartsBody = {
+          all: () => loader?.all() ?? [],
+          get: (partId) => loader?.get(partId),
+          activate: (partId, at) =>
+            loader?.activate(partId, at) ?? Effect.succeed({ ok: false as const, message: "My body is not ready." }),
+          deactivate: (partId, at) =>
+            loader?.deactivate(partId, at) ?? Effect.succeed({ ok: false as const, message: "My body is not ready." }),
         }
 
         // The computer is the whole external world: the room's only hands.
         const roomId = options.roomId ?? basename(ctx.location.directory)
         const worldDir = options.worldDir ?? join(ctx.location.directory, "world")
-        // Counters are the room's physics and live in its database: a restart
-        // must not refund today's orders or cooldowns.
-        const appLimits = makeLimits(defaultLimitRules, storedLimitCounters(memory))
-        // The bus is both halves of the chat: the app speaks on it, the chat
-        // sense hears it. v0.1 loops back inside this room; another transport
-        // (a shared chat server) swaps in here without touching either half.
-        const bus = yield* makeLoopbackBus()
-        // The body's records outlive the process; parts attach through the loader.
-        const parts = storedParts(memory)
-        const notes = inMemoryNotes()
-        const amazonWorld = fileAmazonWorld({
-          ordersDir: join(worldDir, "orders", roomId),
-          inventoryDir: join(worldDir, "inventory", roomId),
-        })
+        const machine = yield* assembleComputer({ log, memory, roomId, worldDir, parts })
+        const computer = machine.computer
+        const availability = availabilityOf(computer)
 
-        // The order-status feed: the builder writes status files, the watcher
-        // publishes their changes, and the order-status sense decides whether
-        // I want to hear them (notifications are off by default).
-        const orderFeed = yield* makeOrderStatusFeed()
-        yield* watchOrderStatus({
-          source: { listOrders: () => amazonWorld.listOrders() },
-          feed: orderFeed,
-        }).pipe(Effect.forkScoped)
-
-        // What the room hears, and where what it hears waits.
-        const inbox = yield* makeInbox<PerceivedInput>()
-
-        // Parts are modules from inventory: loaded only through the allowlist
-        // and shape checks, attached to the body they say they extend.
         const partSections = yield* Ref.make<readonly PromptSectionPart[]>([])
         const partScope = yield* Scope.make("sequential")
         yield* Effect.addFinalizer(() => Scope.close(partScope, Exit.void))
         const partScopes = new Map<string, Scope.Closeable>()
-        let computer: Computer | undefined
 
         const registerPart = (loaded: LoadedPart): Effect.Effect<void> =>
           Effect.gen(function* () {
@@ -314,7 +235,7 @@ export const makeVigilPlugin = (log: EventLog, options: VigilPluginOptions = {})
               data: { part: loaded.record.partId, kind: part.kind, active: true },
             })
             if (part.kind === "actuator") {
-              computer?.attach({ name: part.name, summary: `a part of me: ${part.name}`, tools: part.tools })
+              computer.attach({ name: part.name, summary: `a part of me: ${part.name}`, tools: part.tools })
               return
             }
             if (part.kind === "prompt-section") {
@@ -350,7 +271,7 @@ export const makeVigilPlugin = (log: EventLog, options: VigilPluginOptions = {})
               source: "vigil",
               data: { part: loaded.record.partId, kind: part.kind, active: false },
             })
-            if (part.kind === "actuator") computer?.detach(part.name)
+            if (part.kind === "actuator") computer.detach(part.name)
             if (part.kind === "prompt-section") {
               yield* Ref.update(partSections, (sections) => sections.filter((section) => section.key !== part.key))
             }
@@ -363,9 +284,9 @@ export const makeVigilPlugin = (log: EventLog, options: VigilPluginOptions = {})
             }
           })
 
-        const loader = makePartLoader({
+        loader = makePartLoader({
           source: filePartSource(join(worldDir, "inventory", roomId)),
-          registry: parts,
+          registry,
           onError: (partId, message) =>
             log.emit({ type: "vigil.part.failed", source: "vigil", data: { part: partId, message } }),
           hooks: {
@@ -374,29 +295,9 @@ export const makeVigilPlugin = (log: EventLog, options: VigilPluginOptions = {})
           },
         })
 
-        computer = makeComputer({
-          apps: [
-            makeCalculatorApp(),
-            makeNotesApp({ store: notes }),
-            makeChatApp({ bus, from: "Vigil", limits: appLimits }),
-            makeAmazonApp({ world: amazonWorld, room: roomId, parts: loader, limits: appLimits }),
-          ],
-          onCall: (record) =>
-            log.emit({ type: "computer.call", source: "vigil", data: { ...record } }),
-        })
-        const machine: Computer = computer
-        const availability = availabilityOf(machine)
-
         // Chat and order status are heard only through a working computer, and
         // every live input is judged before it may interrupt me.
-        yield* startSenses(
-          [
-            chatSense(bus.incoming, availability),
-            orderStatusSense(orderFeed.changes, availability),
-          ],
-          inbox,
-          judged,
-        )
+        yield* startSenses([chatSense(machine.bus.incoming, availability), orderStatusSense(machine.orderFeed.changes, availability)], inbox, judged)
 
         // What the mind already wore is put back on before the first beat.
         yield* loader.restore()
@@ -426,7 +327,7 @@ export const makeVigilPlugin = (log: EventLog, options: VigilPluginOptions = {})
         const localDay = (): string => localDayName(currentLife().bornAt, currentLife().livedTicks)
 
         // Where this beat stands, for the computer's quotas and cooldowns.
-        const currentAt = yield* Ref.make<WorldTime>({
+        const currentAt = yield* Ref.make({
           beat: currentLife().livedTicks,
           worldBeat: currentLife().worldBeats,
           day: localDay(),
@@ -451,7 +352,7 @@ export const makeVigilPlugin = (log: EventLog, options: VigilPluginOptions = {})
         )
 
         const world: World = {
-          computer: machine,
+          computer,
           moment: () =>
             Effect.gen(function* () {
               const now = yield* clock.now()
@@ -472,222 +373,16 @@ export const makeVigilPlugin = (log: EventLog, options: VigilPluginOptions = {})
             }),
         }
 
-        // One persistent session for the whole life of the process.
-        const session = yield* ctx.session.create({ title: "Vigil", location: ctx.location }).pipe(
-          Effect.tapCause((cause) =>
-            Effect.sync(() =>
-              log.emit({ type: "vigil.session.failed", source: "vigil", data: { cause: Cause.pretty(cause) } }),
-            ),
-          ),
-          Effect.orDie,
-        )
-        // The model is a fact about Vigil, pinned in code - never inherited from config.
-        yield* pinVigilModel((model) =>
-          ctx.session.switchModel({ sessionID: session.id, model }).pipe(
-            Effect.asVoid,
-            Effect.tapCause((cause) =>
-              Effect.sync(() =>
-                log.emit({ type: "vigil.model.failed", source: "vigil", data: { cause: Cause.pretty(cause) } }),
-              ),
-            ),
-            Effect.orDie,
-          ),
-        )
-
-        // Working memory for the model call in flight, set by each tick.
-        const contextText = yield* Ref.make("")
-        yield* ctx.session.hook("context", (event) =>
-          Effect.gen(function* () {
-            const text = yield* Ref.get(contextText)
-            if (text.length > 0) event.system.push({ type: "text", text })
-          }),
-        )
-
-        // The turn in flight, so rest (a host tool) can reach the same budget and closing state.
-        const currentTurn = yield* Ref.make<ToolExecute | undefined>(undefined)
-
-        // A host tool runs through the turn in flight, so it shares its budget and state.
-        const throughTurn =
-          (name: string, fallback: string) =>
-          (
-            input: unknown,
-            tool: {
-              readonly id: string
-              readonly cancel?: Effect.Effect<void>
-              readonly progress?: (update: Readonly<Record<string, unknown>>) => Effect.Effect<void>
-            },
-          ) =>
-            Effect.gen(function* () {
-              const execute = yield* Ref.get(currentTurn)
-              if (execute === undefined) {
-                return yield* new Tool.Error({ message: `There is no turn to use ${name} in.` })
-              }
-              const outcome = yield* execute({
-                id: tool.id,
-                name,
-                input,
-                ...(tool.cancel === undefined ? {} : { cancel: tool.cancel }),
-                ...(tool.progress === undefined ? {} : { progress: tool.progress }),
-              }).pipe(Effect.mapError((error) => new Tool.Error({ message: error.message })))
-              return { content: outcome.content ?? fallback }
-            })
-
-        yield* ctx.tool.transform((editor) => {
-          editor.add({
-            name: REST_TOOL_NAME,
-            description: restTool.description,
-            input: RestInputSchema,
-            execute: throughTurn(REST_TOOL_NAME, "You rest."),
-          })
-          editor.add({
-            name: GOALS_TOOL_NAME,
-            description: goalsTool.description,
-            input: GoalsInputSchema,
-            execute: throughTurn(GOALS_TOOL_NAME, "Done."),
-          })
-          editor.add({
-            name: SELF_TOOL_NAME,
-            description: selfTool.description,
-            input: SelfInputSchema,
-            execute: throughTurn(SELF_TOOL_NAME, "Done."),
-          })
-        })
-
-        // The computer's apps, as they are discovered. The transform reads the
-        // computer's current state, so a reload after powering on registers the
-        // newly revealed tools - and nothing exists before then. Every call goes
-        // through the turn in flight: the tick's budget bounds app calls too.
-        yield* ctx.tool.transform((editor) => {
-          for (const definition of machine.tools()) {
-            editor.add({
-              name: definition.name,
-              description: definition.description,
-              input: toolJsonSchema(definition.fields),
-              execute: (input, tool) =>
-                Effect.gen(function* () {
-                  const revision = machine.revision()
-                  const outcome = yield* throughTurn(definition.name, "Done.")(input, tool)
-                  // Discovery changed the tool set: let the host rebuild it before the next call.
-                  if (machine.revision() !== revision) yield* ctx.tool.reload()
-                  return outcome
-                }),
-            })
-          }
-        })
+        yield* host.registerHarnessTools()
+        yield* host.registerComputerTools(computer)
 
         // The room is sealed by its tool set: whatever the host brings - its
         // shell, web, files, skills, questions, automations, session or MCP
         // tools - is taken away, leaving only what is Vigil's own body.
-        const sealedTools = new Set<string>()
-        const sealedMcp = new Set<string>()
-        yield* ctx.mcp.transform((editor) => {
-          const removed = editor
-            .list()
-            .map(([name]) => name)
-            .filter((name) => !sealedMcp.has(name))
-          for (const [name] of editor.list()) editor.remove(name)
-          if (removed.length > 0) {
-            for (const name of removed) sealedMcp.add(name)
-            log.emit({ type: "vigil.sealed.mcp", source: "vigil", data: { removed } })
-          }
-        })
-        yield* ctx.tool.transform((editor) => {
-          const allowed = new Set(
-            [REST_TOOL_NAME, GOALS_TOOL_NAME, SELF_TOOL_NAME, ...machine.tools().map((tool) => tool.name)].map(
-              toolIdOf,
-            ),
-          )
-          const removed: string[] = []
-          for (const tool of editor.list()) {
-            if (allowed.has(tool.id)) continue
-            editor.remove(tool.id)
-            removed.push(tool.id)
-          }
-          const fresh = removed.filter((id) => !sealedTools.has(id))
-          for (const id of fresh) sealedTools.add(id)
-          if (fresh.length > 0) {
-            log.emit({
-              type: "vigil.sealed",
-              source: "vigil",
-              data: { removed: fresh, kept: editor.list().map((tool) => tool.id) },
-            })
-          }
-        })
-
-        // Apply the transforms now: the room is sealed before the first thought,
-        // not merely when the first prompt asks which tools exist.
-        yield* ctx.tool.list().pipe(Effect.asVoid)
-
-        // The execution of the turn in flight: its events say when it started and settled.
-        const turnEnded = yield* Ref.make<Deferred.Deferred<void> | undefined>(undefined)
-        const executionStarted = yield* Ref.make(false)
-
-        const trackExecution = (event: { readonly type: string; readonly data?: unknown }) =>
-          Effect.gen(function* () {
-            if (!event.type.startsWith("session.execution.")) return
-            const data = event.data as { readonly sessionID?: string } | undefined
-            if (data?.sessionID !== session.id) return
-            if (event.type === "session.execution.started") {
-              yield* Ref.set(executionStarted, true)
-              return
-            }
-            if (!(yield* Ref.get(executionStarted))) return
-            const ended = yield* Ref.get(turnEnded)
-            if (ended !== undefined) yield* Deferred.succeed(ended, undefined)
-          })
+        yield* host.seal(() => [...harnessToolNames, ...computer.tools().map((tool) => tool.name)])
 
         // Perceive the host before the heartbeat can prompt it, so no turn is missed.
-        yield* ctx.event
-          .subscribe()
-          .pipe(
-            Stream.runForEach((event) =>
-              Effect.gen(function* () {
-                openCodeEventRecorder(log)(event)
-                yield* trackExecution(event)
-              }),
-            ),
-            Effect.forkScoped,
-          )
-
-        const model: Model = {
-          turn: (input) =>
-            Effect.gen(function* () {
-              yield* Ref.set(contextText, input.context)
-              yield* Ref.set(currentTurn, input.tools.execute)
-              const ended = yield* Deferred.make<void>()
-              yield* Ref.set(turnEnded, ended)
-              yield* Ref.set(executionStarted, false)
-
-              yield* ctx.session.prompt({ sessionID: session.id, text: input.prompt }).pipe(
-                Effect.asVoid,
-                Effect.mapError((cause) => new TickError({ reason: "model", message: describe(cause) })),
-              )
-
-              // A prompt is only admitted to the inbox; its turn runs afterwards.
-              // The execution's events settle it exactly; the delayed wait covers
-              // a turn whose events were somehow missed.
-              const settled = Effect.raceFirst(
-                Deferred.await(ended),
-                Effect.sleep("500 millis").pipe(Effect.andThen(ctx.session.wait({ sessionID: session.id }))),
-              )
-              yield* Effect.raceFirst(
-                settled,
-                Deferred.await(input.tools.aborted).pipe(Effect.flatMap((error) => Effect.fail(error))),
-              ).pipe(
-                Effect.mapError((cause) =>
-                  cause instanceof TickError
-                    ? cause
-                    : new TickError({ reason: "model", message: describe(cause) }),
-                ),
-                // A timed-out or shut-down turn must not leave an execution running.
-                Effect.onInterrupt(() =>
-                  ctx.session.interrupt({ sessionID: session.id }).pipe(Effect.ignoreCause),
-                ),
-                Effect.ensuring(Ref.set(currentTurn, undefined)),
-                Effect.ensuring(Ref.set(turnEnded, undefined)),
-              )
-            }),
-        }
+        yield* host.perceive()
 
         const tick = (inputs: readonly PerceivedInput[]) =>
           Effect.gen(function* () {
@@ -711,7 +406,7 @@ export const makeVigilPlugin = (log: EventLog, options: VigilPluginOptions = {})
                   const sections = yield* Ref.get(partSections)
                   const outcome = yield* runTick(
                     { ...input, focus: current, sections },
-                    { model, memory, world, clock, self, subconscious: judged },
+                    { model: host.model, memory, world, clock, self, subconscious: judged },
                     options.limits ?? defaultTickLimits,
                   )
                   // Input in front of me keeps me quick: the rhythm drops to its floor.

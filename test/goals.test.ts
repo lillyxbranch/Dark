@@ -1,9 +1,9 @@
 import { describe, expect, test } from "bun:test"
 import { GOALS_TOOL_NAME, goalsTool, runGoalsTool } from "../src/brain/goals"
 import { makeMemory, type Memory } from "../src/memory/memory"
+import { NOW, testMemory } from "./support/fixtures"
 
-const NOW = new Date("2026-12-19T12:00:00.000Z")
-const memory = (): Memory => makeMemory({ now: () => NOW })
+const memory = (): Memory => testMemory()
 
 describe("goals: the list I carry across ticks", () => {
   test("is the goals tool, named for the model", () => {

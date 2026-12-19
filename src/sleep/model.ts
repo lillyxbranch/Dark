@@ -17,7 +17,7 @@ export interface DayToSleep {
 
 /** A durable belief distilled out of episodes. */
 export interface ExtractedNote {
-  readonly kind: Extract<NoteKind, "fact" | "reflection">
+  readonly kind: Extract<NoteKind, "fact" | "reflection" | "skill">
   readonly subject: string
   readonly text: string
 }

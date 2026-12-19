@@ -13,19 +13,9 @@ import { makeLoopbackBus } from "../src/world/chat"
 import { makeOrderStatusFeed } from "../src/world/orders"
 import { makeChatApp } from "../src/computer/apps/chat"
 import { makeLimits } from "../src/computer/limits"
-import { AT, computerCall, nextInput, poweredComputer, stubApp } from "./support/fixtures"
+import { AT, computerCall, nextInput, poweredComputer, stubApp, waitFor } from "./support/fixtures"
 
 const run = <A, E>(effect: Effect.Effect<A, E>): Promise<A> => Effect.runPromise(effect)
-
-/** Run `condition` between yields until it holds; the fibers need turns to progress. */
-const waitFor = (condition: Effect.Effect<boolean>) =>
-  Effect.gen(function* () {
-    for (let attempt = 0; attempt < 1000; attempt++) {
-      if (yield* condition) return
-      yield* Effect.yieldNow
-    }
-    throw new Error("condition never became true")
-  })
 
 /** Everything one sense lets through from a fixed source. */
 const perceived = (sense: Sense): Promise<readonly PerceivedInput[]> =>

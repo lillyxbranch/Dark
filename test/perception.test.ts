@@ -9,9 +9,9 @@ import { availabilityOf } from "../src/computer/computer"
 import { makeMemory } from "../src/memory/memory"
 import { makeLoopbackBus } from "../src/world/chat"
 import { fixedClock, fixedWorld, scriptedModel } from "./support/ports"
-import { NOW, nextInput, poweredComputer, stubApp } from "./support/fixtures"
+import { NOW, atMoment, nextInput, poweredComputer, rest, stubApp, testMemory } from "./support/fixtures"
 
-const moment = momentAt({ worldBeat: 12, localBeat: 5, wall: NOW })
+const moment = atMoment()
 
 describe("perception: from the world into a tick", () => {
   test("a chat message perceived through the sense rides into the tick's working memory", async () => {
@@ -27,8 +27,8 @@ describe("perception: from the world into a tick", () => {
           const input = yield* nextInput(inbox)
           if (input === undefined) throw new Error("nothing was perceived")
 
-          const model = scriptedModel({ calls: [{ id: "call-1", name: "rest", input: {} }] })
-          const memory = makeMemory({ now: () => NOW })
+          const model = scriptedModel({ calls: [rest()] })
+          const memory = testMemory()
           const ports: TickPorts = {
             model,
             memory,

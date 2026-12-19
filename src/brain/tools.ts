@@ -16,11 +16,14 @@ import {
 
 export const REST_TOOL_NAME = "rest"
 
+/** What rest must say every tick: the journal, a note to the future self and the focus. */
+export const REQUIRED_REST_FIELDS = ["journal", "note", "focus"] as const
+
 /** The one tool every turn has: the way out. */
 export const restTool: ToolSpec = {
   name: REST_TOOL_NAME,
   description:
-    "End this turn of your life. Record what happened in your journal, leave a note to your future self and say what you will focus on next.",
+    "End this turn of your life. It always carries three things: what happened in your journal, a note to your future self, and what you will focus on next.",
 }
 
 /** Everything one bounded turn is made of. */
@@ -59,6 +62,16 @@ export const parseRestInput = (input: unknown): RestInput => {
     ...(valence === undefined ? {} : { valence: clamp(valence, -1, 1) }),
   }
 }
+
+/** What a rest is missing: closure is enforced, not hoped for. */
+export const missingRestFields = (rest: RestInput): readonly string[] =>
+  REQUIRED_REST_FIELDS.filter((field) => rest[field] === undefined)
+
+/** The refusal a rest with holes earns: it says what is missing and nothing more. */
+export const restRefusal = (missing: readonly string[]): ToolOutcome => ({
+  content: `A rest carries all three: ${REQUIRED_REST_FIELDS.join(", ")}. Still missing: ${missing.join(", ")}.`,
+  isError: true,
+})
 
 /**
  * The tools and closing state of one bounded turn.
@@ -125,7 +138,10 @@ export const makeTickTools = (options: TickToolsOptions): Effect.Effect<TickTool
         }
         const refused = options.restGuard?.() ?? null
         if (refused !== null) return refused
-        yield* Deferred.succeed(rest, parseRestInput(call.input))
+        const parsed = parseRestInput(call.input)
+        const missing = missingRestFields(parsed)
+        if (missing.length > 0) return restRefusal(missing)
+        yield* Deferred.succeed(rest, parsed)
         return { content: "You rest." } satisfies ToolOutcome
       })
 

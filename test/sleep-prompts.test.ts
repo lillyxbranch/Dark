@@ -3,6 +3,7 @@ import { Effect } from "effect"
 import { makeMemory } from "../src/memory/memory"
 import { sleepModelFrom } from "../src/sleep/model"
 import { parseExtractedNotes, parseReflection } from "../src/sleep/prompts"
+import { testMemory } from "./support/fixtures"
 
 const NOW = new Date("2026-12-19T23:00:00.000Z")
 
@@ -14,7 +15,8 @@ describe("sleep: parsing what the model hands back", () => {
       JSON.stringify([
         { kind: "fact", subject: "the lamp", text: "The lamp is dim." },
         { kind: "reflection", subject: "evenings", text: "Evenings feel longer now." },
-        { kind: "skill", subject: "nope", text: "Not a sleep kind." },
+        { kind: "skill", subject: "lighting the lamp", text: "Check the power before the switch." },
+        { kind: "daydream", subject: "nope", text: "Not a sleep kind." },
         { kind: "fact", subject: "", text: "No subject." },
         { kind: "fact", subject: "empty", text: "   " },
         "not an object",
@@ -25,6 +27,7 @@ describe("sleep: parsing what the model hands back", () => {
     expect(parseExtractedNotes(text)).toEqual([
       { kind: "fact", subject: "the lamp", text: "The lamp is dim." },
       { kind: "reflection", subject: "evenings", text: "Evenings feel longer now." },
+      { kind: "skill", subject: "lighting the lamp", text: "Check the power before the switch." },
     ])
   })
 
@@ -55,7 +58,7 @@ describe("sleep: the model adapter", () => {
       prompts.push(prompt)
       return Effect.succeed(answers[prompts.length - 1] ?? "")
     })
-    const mind = makeMemory({ now: () => NOW })
+    const mind = testMemory()
     mind.writeEpisode({ summary: "I found the lamp.", ts: "2026-12-19T08:00:00.000Z" })
     const [episode] = mind.episodesOfDay("2026-12-19")
     if (episode === undefined) throw new Error("expected an episode")

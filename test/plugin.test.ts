@@ -2,7 +2,8 @@ import { expect, test } from "bun:test"
 import type { VigilEvent } from "../src/logging/event"
 import { makeEventLog } from "../src/logging/event-log"
 import { makeMemory } from "../src/memory/memory"
-import { enqueueOperatorNotes, openCodeEventRecorder, toolIdOf } from "../src/plugin/vigil"
+import { openCodeEventRecorder, toolIdOf } from "../src/plugin/host"
+import { enqueueOperatorNotes } from "../src/plugin/vigil"
 import { memorySink } from "./support/sinks"
 
 test("forwards an OpenCode event into the shared log under its own type", () => {

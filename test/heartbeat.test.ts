@@ -10,18 +10,8 @@ import {
 } from "../src/brain/breathing"
 import { heartbeat } from "../src/brain/heartbeat"
 import { makeInbox } from "../src/brain/inbox"
+import { DAY, waitFor } from "./support/fixtures"
 
-/** Run `condition` between yields until it holds; the fibers need turns to progress. */
-const waitFor = (condition: Effect.Effect<boolean>) =>
-  Effect.gen(function* () {
-    for (let attempt = 0; attempt < 1000; attempt++) {
-      if (yield* condition) return
-      yield* Effect.yieldNow
-    }
-    throw new Error("condition never became true")
-  })
-
-const DAY = "2026-12-19"
 
 describe("heartbeat: the loop that never stops by itself", () => {
   test("fires immediately, then once per fixed interval, and stops when interrupted", async () => {

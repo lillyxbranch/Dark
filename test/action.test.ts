@@ -17,9 +17,9 @@ import { inMemoryParts, registryBody } from "../src/computer/parts"
 import { makeMemory } from "../src/memory/memory"
 import { makeLoopbackBus, type LoopbackBus } from "../src/world/chat"
 import { fixedClock, scriptedModel } from "./support/ports"
+import { NOW, atMoment, rest, testMemory } from "./support/fixtures"
 
-const NOW = new Date("2026-12-19T12:00:00.000Z")
-const moment = momentAt({ worldBeat: 12, localBeat: 5, wall: NOW })
+const moment = atMoment()
 const at = { beat: moment.localBeat, worldBeat: moment.worldBeat, day: moment.day, wall: moment.wall }
 const dirs: string[] = []
 
@@ -70,7 +70,7 @@ const room = (extraApps: readonly App[] = []): Room => {
   return {
     ports: {
       model: scriptedModel(),
-      memory: makeMemory({ now: () => NOW }),
+      memory: testMemory(),
       world: { moment: () => Effect.succeed(moment), computer },
       clock: fixedClock(NOW),
     },
@@ -82,7 +82,6 @@ const room = (extraApps: readonly App[] = []): Room => {
 }
 
 const call = (name: string, input: unknown, id = name): ToolCall => ({ id, name, input })
-const rest = (input: unknown = {}): ToolCall => call("rest", input, "rest-1")
 
 describe("action: the computer as Vigil's hands inside a tick", () => {
   test("one tick powers the computer, computes, keeps a note, speaks and orders a part", async () => {
@@ -137,7 +136,7 @@ describe("action: the computer as Vigil's hands inside a tick", () => {
     await Effect.runPromise(runTick({}, { ...lived.ports, model }))
 
     const turn = model.turns[0]
-    expect(turn?.tools.specs.map((spec) => spec.name)).toEqual(["rest", "goals", "computer.power"])
+    expect(turn?.tools.specs.map((spec) => spec.name)).toEqual(["rest", "goals", "journal", "computer.power"])
     expect(turn?.context).toContain("## Your computer")
     expect(turn?.context).toContain("It is off")
   })

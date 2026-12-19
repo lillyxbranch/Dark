@@ -19,14 +19,19 @@ that behaves like a mind. See `DESIGN.md` for the living design.
 ```
 src/
   main.ts            entrypoint: configure the room, then live until interrupted
-  runner/            the room process: argv/env, world and data volumes, signals
   boot.ts            boots the embedded OpenCode host with exactly one Vigil plugin
-  plugin/vigil.ts    the Vigil plugin: one session, the heartbeat, rest tool and context hook
-  brain/             the tick harness: working memory, the bounded turn and the heartbeat
-  models/            Vigil's pinned models: Savant for ticks, Snap for judgments
-  logging/           the single event stream: JSONL + readable tail renderings
+  runner/            the room process: argv/env, world and data volumes, capacity, signals
+  plugin/vigil.ts    the Vigil plugin: one session, the heartbeat, host tools and the context hook
+  brain/             the tick harness: senses, attention, drives, working memory, the bounded turn,
+                     heartbeat, survival bookkeeping, and the goals/journal/self tools' seam
+  computer/          the room's computer: apps (calculator, chat, notes, Amazon), limits, parts
+  world/             the world volume: the chat bus and the order-status feed
   memory/            the mind: SQLite journal, notes, threads, day pages and recall
-  self/              identity card and bootstrap state (empty memory, zero goals)
+  models/            Vigil's pinned models: Savant for ticks, Snap for judgments
+  self/              identity card, the append-only self-model and its tool
+  sleep/             the "sleep" work: day pages, extraction, decay, rehearsal and the cron
+  logging/           the single event stream: JSONL + readable tail renderings
+  shared/            the small helpers every layer shares (text, defensive readers)
   compat/            bundler-only stand-ins for optional native/peer dependencies
 test/                hermetic tests: no network, no real model calls
 ```
@@ -49,6 +54,8 @@ bun run typecheck
 | `--room <id>` | `DARK_ROOM_ID` | `room-01` | the room's id (one path segment) |
 | `--world <dir>` | `DARK_WORLD_DIR` | `world` | the shared world directory |
 | `--data <dir>` | `DARK_DATA_DIR` | `data/<id>` | the room's own data volume |
+| `--capacity <n>` | `DARK_ROOM_CAPACITY` | `100` | how many rooms the world holds |
+| `--note <text>` | | | leave a note for Vigil in its inbox (repeatable) |
 | `-h`, `--help` | | | usage |
 
 The room creates its shelves in the world (`world/orders/<id>/`,

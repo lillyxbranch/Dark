@@ -7,10 +7,11 @@ import { makeMemory, type Memory } from "../src/memory/memory"
 import { sleepJobs } from "../src/sleep/schedule"
 import { decay, nightly, rehearse, weekly } from "../src/sleep/sleep"
 import { fakeSleepModel, type FakeSleepModel } from "./support/sleep"
+import { testMemory } from "./support/fixtures"
 
 const NOW = new Date("2026-12-19T23:00:00.000Z")
 
-const memory = () => makeMemory({ now: () => NOW })
+const memory = () => testMemory({ now: () => NOW })
 
 describe("sleep: nightly", () => {
   test("a simulated day produces a readable day page", async () => {
@@ -60,6 +61,36 @@ describe("sleep: nightly", () => {
     const newId = about.current[0]?.id
     if (oldId === undefined || newId === undefined) throw new Error("expected both versions")
     expect(about.links).toContainEqual({ from: oldId, to: newId, rel: "supersedes" })
+  })
+
+  test("a skill note is rewritten when its procedure fails again", async () => {
+    let now = NOW
+    const mind = makeMemory({ now: () => now })
+    mind.writeEpisode({ summary: "The lamp switch did nothing.", ts: "2026-12-19T08:00:00.000Z" })
+    const first = fakeSleepModel({
+      extract: () =>
+        Effect.succeed([{ kind: "skill", subject: "turning on the lamp", text: "Press the switch once." }]),
+    })
+
+    await Effect.runPromise(nightly({ memory: mind, model: first }))
+    const believed = mind.rememberAbout("turning on the lamp").current
+    expect(believed).toHaveLength(1)
+    expect(believed[0]?.kind).toBe("skill")
+
+    // The procedure fails again: the skill is rewritten, the old one kept as history.
+    now = new Date("2026-12-20T23:00:00.000Z")
+    mind.writeEpisode({ summary: "The switch still did nothing.", ts: "2026-12-20T08:00:00.000Z" })
+    const second = fakeSleepModel({
+      extract: () =>
+        Effect.succeed([
+          { kind: "skill", subject: "turning on the lamp", text: "Check the power first, then press the switch." },
+        ]),
+    })
+    await Effect.runPromise(nightly({ memory: mind, model: second }))
+
+    const about = mind.rememberAbout("turning on the lamp")
+    expect(about.current.map((note) => note.text)).toEqual(["Check the power first, then press the switch."])
+    expect(about.history.map((note) => note.text)).toEqual(["Press the switch once."])
   })
 
   test("related notes are auto-linked, unrelated ones are not, and a relink stores nothing new", async () => {

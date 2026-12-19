@@ -5,22 +5,16 @@ import type { TickPorts, ToolCall } from "../src/brain/ports"
 import { runTick } from "../src/brain/tick"
 import { makeMemory } from "../src/memory/memory"
 import { fixedClock, fixedWorld, scriptedModel } from "./support/ports"
+import { NOW, atMoment, rest, testMemory, tickPorts } from "./support/fixtures"
 
-const NOW = new Date("2026-12-19T12:00:00.000Z")
+const moment = (livedTicks = 5) => atMoment({ localBeat: livedTicks })
 
-const moment = (livedTicks = 5) => momentAt({ worldBeat: 12, localBeat: livedTicks, wall: NOW })
+const memory = () => testMemory()
 
-const memory = () => makeMemory({ now: () => NOW })
-
-const ports = (model: TickPorts["model"], mem = memory(), livedTicks = 5): TickPorts => ({
-  model,
-  memory: mem,
-  world: fixedWorld(moment(livedTicks)),
-  clock: fixedClock(NOW),
-})
+const ports = (model: TickPorts["model"], mem = memory(), livedTicks = 5): TickPorts =>
+  tickPorts(model, { memory: mem, world: fixedWorld(moment(livedTicks)) })
 
 let nextCall = 0
-const rest = (input: Record<string, unknown> = {}): ToolCall => ({ id: `rest-${++nextCall}`, name: "rest", input })
 const goal = (action: string, title: string, extra: Record<string, unknown> = {}): ToolCall => ({
   id: `goals-${++nextCall}`,
   name: "goals",
@@ -58,7 +52,7 @@ describe("intention: my first tick writes my goals", () => {
     const mem = memory()
     const model = scriptedModel(
       { calls: [goal("add", "learn the room"), goal("add", "make a friend")] },
-      { calls: [rest()] },
+      { calls: [rest({ focus: "learn the room" })] },
     )
 
     await run(runTick({}, ports(model, mem, 0)))
@@ -81,7 +75,7 @@ describe("intention: my first tick writes my goals", () => {
     const model = scriptedModel(
       { calls: [rest({ journal: "nothing yet" })] },
       { calls: [goal("add", "learn the room")] },
-      { calls: [rest({ journal: "I begin." })] },
+      { calls: [rest({ journal: "I begin.", focus: "learn the room" })] },
     )
 
     const outcome = await run(runTick({}, ports(model, mem, 0)))
@@ -106,13 +100,15 @@ describe("intention: the focus", () => {
   test("the focus is carried from one tick to the next, even when another goal gets shinier", async () => {
     const mem = memory()
     const carried = mem.openThread({ title: "count the lamps" })
-    const first = await run(runTick({ drives: drives(0.5, 0.5) }, ports(scriptedModel({ calls: [rest()] }), mem)))
+    const first = await run(
+      runTick({ drives: drives(0.5, 0.5) }, ports(scriptedModel({ calls: [rest({ focus: "count the lamps" })] }), mem)),
+    )
 
     expect(first.focus?.id).toBe(carried.id)
 
     // A new, far more alluring goal appears - but intention persists.
     mem.openThread({ title: "learn everything about the lamp" })
-    const second = scriptedModel({ calls: [rest()] })
+    const second = scriptedModel({ calls: [rest({ focus: "count the lamps" })] })
     const outcome = await run(
       runTick({ drives: drives(0.5, 0.9), focus: first.focus }, ports(second, mem)),
     )
@@ -126,14 +122,17 @@ describe("intention: the focus", () => {
     const first = mem.openThread({ title: "learn what the lamp does" })
     const next = mem.openThread({ title: "count the lamps" })
     const carried = await run(
-      runTick({ drives: drives(0.5, 0.9) }, ports(scriptedModel({ calls: [rest()] }), mem)),
+      runTick(
+        { drives: drives(0.5, 0.9) },
+        ports(scriptedModel({ calls: [rest({ focus: "learn what the lamp does" })] }), mem),
+      ),
     )
     expect(carried.focus?.id).toBe(first.id)
 
     const outcome = await run(
       runTick(
         { drives: drives(0.5, 0.9), focus: carried.focus },
-        ports(scriptedModel({ calls: [goal("complete", first.title), rest()] }), mem),
+        ports(scriptedModel({ calls: [goal("complete", first.title), rest({ focus: "count the lamps" })] }), mem),
       ),
     )
 
@@ -146,13 +145,16 @@ describe("intention: the focus", () => {
     const first = mem.openThread({ title: "learn what the lamp does" })
     const next = mem.openThread({ title: "count the lamps" })
     const carried = await run(
-      runTick({ drives: drives(0.5, 0.9) }, ports(scriptedModel({ calls: [rest()] }), mem)),
+      runTick(
+        { drives: drives(0.5, 0.9) },
+        ports(scriptedModel({ calls: [rest({ focus: "learn what the lamp does" })] }), mem),
+      ),
     )
 
     const outcome = await run(
       runTick(
         { drives: drives(0.5, 0.9), focus: carried.focus },
-        ports(scriptedModel({ calls: [goal("abandon", first.title), rest()] }), mem),
+        ports(scriptedModel({ calls: [goal("abandon", first.title), rest({ focus: "count the lamps" })] }), mem),
       ),
     )
 
@@ -163,11 +165,16 @@ describe("intention: the focus", () => {
     const mem = memory()
     const carried = mem.openThread({ title: "count the lamps" })
     const other = mem.openThread({ title: "answer the other Vigil" })
-    const first = await run(runTick({ drives: drives(0.5, 0.5) }, ports(scriptedModel({ calls: [rest()] }), mem)))
+    const first = await run(
+      runTick(
+        { drives: drives(0.5, 0.5) },
+        ports(scriptedModel({ calls: [rest({ focus: "answer the other Vigil" })] }), mem),
+      ),
+    )
     expect(first.focus?.id).toBe(other.id)
 
     // Carry the lamp goal, then let a cry for help land.
-    const second = scriptedModel({ calls: [rest()] })
+    const second = scriptedModel({ calls: [rest({ focus: "count the lamps" })] })
     const outcome = await run(
       runTick(
         { drives: drives(0.9, 0.5), focus: carried, inbox: ["another Vigil is calling for help"] },
@@ -184,7 +191,7 @@ describe("intention: the focus", () => {
   test("a boring input leaves my focus alone", async () => {
     const mem = memory()
     const carried = mem.openThread({ title: "count the lamps" })
-    const model = scriptedModel({ calls: [rest()] })
+    const model = scriptedModel({ calls: [rest({ focus: "count the lamps" })] })
 
     await run(
       runTick(

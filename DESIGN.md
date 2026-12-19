@@ -143,9 +143,9 @@ Vigil is born knowing almost nothing, and the world reveals itself through use.
   time, date and age are intrinsic.
 - **Discovery (learned):** everything external - what apps the computer has,
   what each app can do, what its inventory holds, what other rooms exist. Apps
-  register as tools only when discovered; the `## Your computer` section is
-  rendered from discovered state held in memory, not from code constants. Each
-  app has `help` for details on demand.
+  register as tools only when opened, one at a time, by name (`computer.open`);
+  the `## Your computer` section is rendered from discovered state held in
+  memory, not from code constants. Each app has `help` for details on demand.
 - **The only interface at boot** is the physical one: `computer` - power on/off
   (and later access/notifications toggles).
 - The sealed-room fact is stated as physics, not prohibition - and it is true:
@@ -186,7 +186,8 @@ The **Vigil plugin** (`@opencode/plugin`, server part, id `vigil`) is the harnes
 the clock (world beat + local beat).
 
 **Actuators:** calculator, chat send, notes (read / write / append / list),
-Amazon, computer toggles (power, access, notifications), memory writes.
+Amazon, computer (power, open, access, notifications), and memory writes
+through the harness's own tools (rest, goals, journal, self).
 
 **No shell. No arbitrary file access.** Vigil's hands are the apps.
 
@@ -269,18 +270,24 @@ senses ─► inbox ─► ┌───────────── tick loop 
 ### Tick loop (brainstem) - Effect mechanics
 
 - One scoped main effect; senses and sleep jobs are `forkScoped` fibers.
-- Inbox: bounded `Queue` (256). Salience: bounded `PubSub` (64). Adaptive
-  interval: `Ref<Duration>` - base 60s, immediate on input (floor 5s), slowing
-  toward 5min when idle. Each tick advances the local clock by one beat.
+- Inbox: bounded `Queue` (256), drained by the next tick; the order-status feed
+  is another bounded queue (64). Adaptive interval: a `Ref` holding the breath -
+  base 60s, immediate on input (floor 5s), slowing toward 5min when idle. Each
+  tick advances the local clock by one beat.
 - Heartbeat: `Effect.race(Effect.sleep(interval), Queue.take(inbox))` - input
   interrupts the wait.
 - One tick is a **bounded agentic turn** (think → act → observe, max ~10 tool
   calls) with `Effect.timeout("10 minutes")`, `catchCause` so one bad tick never
   kills the loop, and `onExit` persisting the episode. It ends only through the
-  `rest` tool (journal, self-note, focus).
+  `rest` tool, which always carries its journal, a note to the future self and
+  the focus - a rest with holes is refused and the turn goes on. The first tick
+  of a life has one more guard: it may not rest before it has written the goals
+  it will live by.
 - `BunRuntime.runMain` maps SIGINT to interruption and runs finalizers - graceful
   shutdown for free.
-- A daily token budget is felt through the energy drive; it throttles itself.
+- A daily budget is felt through the energy drive: each beat is charged a
+  nominal cost (real token usage is not yet measured), and the breath stretches
+  as the budget is spent, so Vigil throttles itself instead of crashing.
 
 ### Drives and valence (limbic)
 
@@ -304,13 +311,22 @@ Persistent goal/thread list, scored each tick by drive relevance × urgency ×
 novelty; the top goal becomes the focus, which persists across ticks until done
 or abandoned, and can be preempted by a high-salience input.
 
+Naming: a *goal*, a *thread* and an *open loop* are today the same record (one
+row of `threads`); the words are kept as aliases rather than pretending they are
+different things. *Focus* is the thread being attended right now.
+
 ### Cortex (models)
 
 - **SubQ Savant** (`subq-savant-1.4`) does the tick reasoning: tools, journal,
   goal updates. 4M context, text/image/PDF input, function calling, structured
   outputs, reasoning always on (`low|high|max`), temperature fixed at 1.
-  - `high` by default, `low` for routine ticks, `max` only when stuck.
-  - Effort is chosen by the harness from the tick's focus, not by Vigil.
+  - `high` by default, `low` for routine ticks, `max` only when stuck is the
+    intended shape - but v0.1 does not select effort: the embedded SDK exposes
+    no per-request reasoning effort to a plugin (a session prompt carries text
+    and the pinned model; the generation options carry sampling knobs only, and
+    the `model.request` hook carries transport, not body options). Effort is
+    therefore whatever the provider/model config says, and choosing it from the
+    tick's focus waits for an SDK that exposes it.
 - **SubQ Snap** (`subq-snap-1.3`) is the subconscious: cheap per-input judgments
   ("worth an interrupt?", "how novel?", "how important is this episode?").
   It is a decision model (`noul`/`choice`/`score` with probabilities), consumed
@@ -326,8 +342,11 @@ or abandoned, and can be preempted by a high-salience input.
 
 Five layers, mapped to human memory:
 
-1. **Working memory** - assembled fresh each tick: pinned self block, open
-   threads, today's page, recent episodes, cued recalls. Bounded.
+1. **Working memory** - assembled fresh each tick: the identity card and the
+   pinned self block, how I feel (drives), this moment (beats, day, age), open
+   threads, today's page, cued recalls, what waits in front of me, attached
+   prompt sections, attention's settlement and the computer's discovered
+   state. Bounded.
 2. **Episodic** - dated experiences (what happened, where, how it felt).
 3. **Semantic** - distilled facts, concepts, reflections. Versioned, never
    overwritten: a changed belief closes the old note (`valid_to`) and links to
@@ -385,8 +404,10 @@ Every revision is a new version; never destructive. All revisions logged.
 
 ### Sleep
 
-When idle long enough, in-process `Bun.cron` jobs run: consolidation,
-reflection, rehearsal, pruning.
+Sleep is not idle-triggered: it runs on a fixed in-process `Bun.cron` schedule
+(nightly consolidation, weekly reflection on Mondays, decay in the small hours,
+rehearsal every six hours), each job idempotent so a restart only means the next
+run picks up what was missed.
 
 ### Plasticity
 
