@@ -1,5 +1,5 @@
 import { Plugin, Tool } from "@opencode/plugin/effect"
-import { Cause, Deferred, type Duration, Effect, Ref, Schema, type Scope, Stream } from "effect"
+import { Cause, Deferred, type Duration, Effect, Exit, Queue, Ref, Schema, Scope, Stream } from "effect"
 import { basename, join } from "node:path"
 import {
   arrive,
@@ -13,11 +13,18 @@ import {
   restoreBreath,
 } from "../brain/breathing"
 import { GOALS_TOOL_NAME, goalsTool } from "../brain/goals"
-import { dayOf, heartbeat } from "../brain/heartbeat"
+import { heartbeat } from "../brain/heartbeat"
 import { makeInbox } from "../brain/inbox"
-import { momentAt } from "../brain/moment"
+import { localDayName, momentAt } from "../brain/moment"
 import { TickError, type Clock, type Model, type ToolExecute, type World } from "../brain/ports"
-import { chatSense, perceivedText, startSenses, type PerceivedInput } from "../brain/senses"
+import {
+  chatSense,
+  orderStatusSense,
+  perceivedText,
+  startSenses,
+  type PerceivedInput,
+  type Sense,
+} from "../brain/senses"
 import { lostBeats, tickOnce, wake, WORLD_BEAT } from "../brain/survival"
 import {
   makeSubconscious,
@@ -33,11 +40,18 @@ import { fileAmazonWorld, makeAmazonApp } from "../computer/apps/amazon"
 import { makeCalculatorApp } from "../computer/apps/calculator"
 import { makeChatApp } from "../computer/apps/chat"
 import { inMemoryNotes, makeNotesApp } from "../computer/apps/notes"
-import { makeComputer } from "../computer/computer"
-import { defaultLimitRules, makeLimits } from "../computer/limits"
-import { inMemoryParts } from "../computer/parts"
+import { makeComputer, type Computer } from "../computer/computer"
+import { defaultLimitRules, makeLimits, storedLimitCounters } from "../computer/limits"
+import {
+  filePartSource,
+  makePartLoader,
+  storedParts,
+  type LoadedPart,
+  type PromptSectionPart,
+} from "../computer/parts"
 import type { EventLog } from "../logging/event-log"
 import { makeMemory, type Memory, type Thread } from "../memory/memory"
+import { localEmbedding } from "../memory/embedding"
 import { pinVigilModel, SAVANT, SNAP } from "../models/model"
 import { sleepModelFrom } from "../sleep/model"
 import { bunCron, scheduleSleep, sleepJobs, type Cron } from "../sleep/schedule"
@@ -45,6 +59,7 @@ import { bootstrap } from "../self/identity"
 import { makeSelfModel, selfRevisedEvent } from "../self/self-model"
 import { SELF_TOOL_NAME, selfTool } from "../self/tool"
 import { makeLoopbackBus } from "../world/chat"
+import { makeOrderStatusFeed, watchOrderStatus } from "../world/orders"
 
 /** The one plugin a Vigil boots with. */
 export const VIGIL_PLUGIN_ID = "vigil"
@@ -68,6 +83,10 @@ export interface VigilPluginOptions {
   readonly roomId?: string
   /** Where the world volume lives; defaults to `world/` in the room directory. */
   readonly worldDir?: string
+  /** Operator notes left for this run, queued in the durable inbox. */
+  readonly notes?: readonly string[]
+  /** The text embedder for vector recall; defaults to the deterministic local one. */
+  readonly embed?: (text: string) => readonly number[]
 }
 
 /**
@@ -80,8 +99,27 @@ export const openCodeEventRecorder =
     log.emit({ type: event.type, source: "opencode", data: { ...event } })
   }
 
+/**
+ * Queue the operator's notes as durable inputs. A note is not a conversation:
+ * it waits in the inbox like anything else perceived, and a tick may read it,
+ * act on it or ignore it.
+ */
+export const enqueueOperatorNotes = (
+  memory: Pick<Memory, "enqueueInbox">,
+  notes: readonly string[] = [],
+): number => {
+  for (const note of notes) memory.enqueueInbox({ item: note, source: "operator" })
+  return notes.length
+}
+
 const describe = (cause: unknown): string =>
   cause instanceof Error ? cause.message : String(cause)
+
+/**
+ * The id the host gives a tool: its name with anything but letters, digits and
+ * underscores turned into underscores (`computer.power` becomes `computer_power`).
+ */
+export const toolIdOf = (name: string): string => name.replace(/[^A-Za-z0-9_]/g, "_")
 
 /** The arguments rest accepts; decoded by the host before the tick sees them. */
 const RestInputSchema = Schema.Struct({
@@ -150,10 +188,21 @@ export const makeVigilPlugin = (log: EventLog, options: VigilPluginOptions = {})
           options.memory ??
           (yield* Effect.acquireRelease(
             Effect.sync(() =>
-              makeMemory({ filename: options.databaseFile ?? join(ctx.location.directory, "vigil.db") }),
+              makeMemory({
+                filename: options.databaseFile ?? join(ctx.location.directory, "vigil.db"),
+                // Vector recall always runs in the room: the local embedder is
+                // deterministic and offline, and a caller may still inject one.
+                embed: options.embed ?? localEmbedding,
+              }),
             ),
             (made) => Effect.sync(() => made.close()),
           ))
+
+        // An operator leaves notes without becoming a conversation partner:
+        // each is an input in the durable inbox, lived (or ignored) by a tick.
+        yield* Effect.sync(() => {
+          enqueueOperatorNotes(memory, options.notes ?? [])
+        })
 
         // Who I am: a pinned identity block, append-only, every revision logged.
         const self = makeSelfModel({
@@ -162,112 +211,6 @@ export const makeVigilPlugin = (log: EventLog, options: VigilPluginOptions = {})
         })
 
         const clock: Clock = { now: () => Effect.sync(() => new Date()) }
-
-        // Where this beat stands, for the computer's quotas and cooldowns.
-        const currentAt = yield* Ref.make<WorldTime>({
-          beat: 0,
-          worldBeat: 0,
-          day: new Date().toISOString().slice(0, 10),
-          wall: new Date().toISOString(),
-        })
-
-        // The computer is the whole external world: the room's only hands.
-        const roomId = options.roomId ?? basename(ctx.location.directory)
-        const worldDir = options.worldDir ?? join(ctx.location.directory, "world")
-        const appLimits = makeLimits(defaultLimitRules)
-        // The bus is both halves of the chat: the app speaks on it, the chat
-        // sense hears it. v0.1 loops back inside this room; another transport
-        // (a shared chat server) swaps in here without touching either half.
-        const bus = yield* makeLoopbackBus()
-        const parts = inMemoryParts()
-        const notes = inMemoryNotes()
-        const computer = makeComputer({
-          apps: [
-            makeCalculatorApp(),
-            makeNotesApp({ store: notes }),
-            makeChatApp({ bus, from: "Vigil", limits: appLimits }),
-            makeAmazonApp({
-              world: fileAmazonWorld({
-                ordersDir: join(worldDir, "orders", roomId),
-                inventoryDir: join(worldDir, "inventory", roomId),
-              }),
-              room: roomId,
-              parts,
-              limits: appLimits,
-            }),
-          ],
-          onCall: (record) =>
-            log.emit({ type: "computer.call", source: "vigil", data: { ...record } }),
-        })
-
-        // What the room hears: the chat sense follows the same computer state
-        // the apps do - nothing is heard from an app that is off or unknown.
-        const inbox = yield* makeInbox<PerceivedInput>()
-        yield* startSenses(
-          [
-            chatSense(bus.incoming, {
-              appAvailable: (app) =>
-                Effect.sync(() => computer.power() && computer.discovered().includes(app)),
-              notificationsEnabled: () => Effect.sync(() => computer.notifications()),
-            }),
-          ],
-          inbox,
-        )
-
-        // Waking reconciles my age: the time I was down is existed, not lived,
-        // and whatever waited in my inbox is still in front of me.
-        const reconciled = yield* wake({ memory, clock, beat: WORLD_BEAT })
-        yield* Effect.sync(() =>
-          log.emit({
-            type: "vigil.woke",
-            source: "vigil",
-            data: {
-              firstBoot: reconciled.firstBoot,
-              boots: reconciled.life.boots,
-              missedBeats: reconciled.missedBeats,
-              worldBeats: reconciled.life.worldBeats,
-              livedTicks: reconciled.life.livedTicks,
-              lost: lostBeats(reconciled.life),
-              backlog: reconciled.backlog.length,
-            },
-          }),
-        )
-        // The mind is the one source of truth for my age; wake has just saved it.
-        const currentLife = () => memory.life() ?? reconciled.life
-
-        // What I was in the middle of: attention carries the focus from tick to
-        // tick, and a restart resumes the freshest open loop instead of amnesia.
-        const focus = yield* Ref.make<Thread | null>(memory.openLoops()[0] ?? null)
-
-        // The rhythm of this life: restored from the mind so a restart resumes
-        // breathing where it stopped, and saved again after every change. A
-        // backlog in front of me starts the rhythm at its floor - input is here.
-        const breathConfig: BreathConfig = { ...defaultBreathConfig, ...options.breath }
-        const remembered = restoreBreath(
-          decodeBreath(memory.readState(BREATH_STATE_KEY)),
-          dayOf(yield* clock.now()),
-          breathConfig,
-        )
-        const breath = yield* Ref.make(
-          reconciled.backlog.length > 0 ? arrive(remembered, breathConfig) : remembered,
-        )
-
-        const world: World = {
-          computer,
-          moment: () =>
-            Effect.gen(function* () {
-              const now = yield* clock.now()
-              const current = currentLife()
-              const moment = momentAt({ worldBeat: current.worldBeats, localBeat: current.livedTicks, wall: now })
-              yield* Ref.set(currentAt, {
-                beat: moment.localBeat,
-                worldBeat: moment.worldBeat,
-                day: moment.day,
-                wall: moment.wall,
-              })
-              return moment
-            }),
-        }
 
         // The subconscious: Snap judges what deserves attention, and the
         // deterministic heuristic takes over whenever Snap cannot answer.
@@ -325,6 +268,218 @@ export const makeVigilPlugin = (log: EventLog, options: VigilPluginOptions = {})
           judgeEpisode: subconscious.judgeEpisode,
         }
 
+        // The computer is the whole external world: the room's only hands.
+        const roomId = options.roomId ?? basename(ctx.location.directory)
+        const worldDir = options.worldDir ?? join(ctx.location.directory, "world")
+        // Counters are the room's physics and live in its database: a restart
+        // must not refund today's orders or cooldowns.
+        const appLimits = makeLimits(defaultLimitRules, storedLimitCounters(memory))
+        // The bus is both halves of the chat: the app speaks on it, the chat
+        // sense hears it. v0.1 loops back inside this room; another transport
+        // (a shared chat server) swaps in here without touching either half.
+        const bus = yield* makeLoopbackBus()
+        // The body's records outlive the process; parts attach through the loader.
+        const parts = storedParts(memory)
+        const notes = inMemoryNotes()
+        const amazonWorld = fileAmazonWorld({
+          ordersDir: join(worldDir, "orders", roomId),
+          inventoryDir: join(worldDir, "inventory", roomId),
+        })
+
+        // The order-status feed: the builder writes status files, the watcher
+        // publishes their changes, and the order-status sense decides whether
+        // I want to hear them (notifications are off by default).
+        const orderFeed = yield* makeOrderStatusFeed()
+        yield* watchOrderStatus({
+          source: { listOrders: () => amazonWorld.listOrders() },
+          feed: orderFeed,
+        }).pipe(Effect.forkScoped)
+
+        // What the room hears, and where what it hears waits.
+        const inbox = yield* makeInbox<PerceivedInput>()
+
+        // Parts are modules from inventory: loaded only through the allowlist
+        // and shape checks, attached to the body they say they extend.
+        const partSections = yield* Ref.make<readonly PromptSectionPart[]>([])
+        const partScope = yield* Scope.make("sequential")
+        yield* Effect.addFinalizer(() => Scope.close(partScope, Exit.void))
+        const partScopes = new Map<string, Scope.Closeable>()
+        let computer: Computer | undefined
+
+        const registerPart = (loaded: LoadedPart): Effect.Effect<void> =>
+          Effect.gen(function* () {
+            const part = loaded.part
+            log.emit({
+              type: "vigil.part",
+              source: "vigil",
+              data: { part: loaded.record.partId, kind: part.kind, active: true },
+            })
+            if (part.kind === "actuator") {
+              computer?.attach({ name: part.name, summary: `a part of me: ${part.name}`, tools: part.tools })
+              return
+            }
+            if (part.kind === "prompt-section") {
+              yield* Ref.update(partSections, (sections) =>
+                [...sections.filter((section) => section.key !== part.key), part].sort((a, b) => a.order - b.order),
+              )
+              return
+            }
+            // A sense runs in its own scope, so detaching it really stops it.
+            const child = yield* Scope.fork(partScope)
+            partScopes.set(loaded.record.partId, child)
+            const heard = yield* Queue.unbounded<string>()
+            const sense: Sense = {
+              name: part.name,
+              inputs: Stream.fromQueue(heard).pipe(Stream.map((text) => ({ sense: part.name, text }))),
+            }
+            yield* Scope.provide(child)(
+              Effect.all(
+                [
+                  part.start((text) => Queue.offer(heard, text).pipe(Effect.asVoid)).pipe(Effect.forkScoped),
+                  startSenses([sense], inbox, judged),
+                ],
+                { discard: true },
+              ),
+            )
+          })
+
+        const unregisterPart = (loaded: LoadedPart): Effect.Effect<void> =>
+          Effect.gen(function* () {
+            const part = loaded.part
+            log.emit({
+              type: "vigil.part",
+              source: "vigil",
+              data: { part: loaded.record.partId, kind: part.kind, active: false },
+            })
+            if (part.kind === "actuator") computer?.detach(part.name)
+            if (part.kind === "prompt-section") {
+              yield* Ref.update(partSections, (sections) => sections.filter((section) => section.key !== part.key))
+            }
+            if (part.kind === "sense") {
+              const child = partScopes.get(loaded.record.partId)
+              if (child !== undefined) {
+                partScopes.delete(loaded.record.partId)
+                yield* Scope.close(child, Exit.void)
+              }
+            }
+          })
+
+        const loader = makePartLoader({
+          source: filePartSource(join(worldDir, "inventory", roomId)),
+          registry: parts,
+          onError: (partId, message) =>
+            log.emit({ type: "vigil.part.failed", source: "vigil", data: { part: partId, message } }),
+          hooks: {
+            load: (loaded) => Effect.suspend(() => registerPart(loaded)),
+            unload: (loaded) => Effect.suspend(() => unregisterPart(loaded)),
+          },
+        })
+
+        computer = makeComputer({
+          apps: [
+            makeCalculatorApp(),
+            makeNotesApp({ store: notes }),
+            makeChatApp({ bus, from: "Vigil", limits: appLimits }),
+            makeAmazonApp({ world: amazonWorld, room: roomId, parts: loader, limits: appLimits }),
+          ],
+          onCall: (record) =>
+            log.emit({ type: "computer.call", source: "vigil", data: { ...record } }),
+        })
+        const machine: Computer = computer
+
+        // Chat and order status are heard only through a working computer, and
+        // every live input is judged before it may interrupt me.
+        yield* startSenses(
+          [
+            chatSense(bus.incoming, {
+              appAvailable: (app) =>
+                Effect.sync(() => machine.power() && machine.discovered().includes(app)),
+              notificationsEnabled: () => Effect.sync(() => machine.notifications()),
+            }),
+            orderStatusSense(orderFeed.changes, {
+              appAvailable: (app) =>
+                Effect.sync(() => machine.power() && machine.discovered().includes(app)),
+              notificationsEnabled: () => Effect.sync(() => machine.notifications()),
+            }),
+          ],
+          inbox,
+          judged,
+        )
+
+        // What the mind already wore is put back on before the first beat.
+        yield* loader.restore()
+
+        // Waking reconciles my age: the time I was down is existed, not lived,
+        // and whatever waited in my inbox is still in front of me.
+        const reconciled = yield* wake({ memory, clock, beat: WORLD_BEAT })
+        yield* Effect.sync(() =>
+          log.emit({
+            type: "vigil.woke",
+            source: "vigil",
+            data: {
+              firstBoot: reconciled.firstBoot,
+              boots: reconciled.life.boots,
+              missedBeats: reconciled.missedBeats,
+              worldBeats: reconciled.life.worldBeats,
+              livedTicks: reconciled.life.livedTicks,
+              lost: lostBeats(reconciled.life),
+              backlog: reconciled.backlog.length,
+            },
+          }),
+        )
+        // The mind is the one source of truth for my age; wake has just saved it.
+        const currentLife = () => memory.life() ?? reconciled.life
+
+        // The room's day is counted in beats lived, never read off the wall.
+        const localDay = (): string => localDayName(currentLife().bornAt, currentLife().livedTicks)
+
+        // Where this beat stands, for the computer's quotas and cooldowns.
+        const currentAt = yield* Ref.make<WorldTime>({
+          beat: currentLife().livedTicks,
+          worldBeat: currentLife().worldBeats,
+          day: localDay(),
+          wall: (yield* clock.now()).toISOString(),
+        })
+
+        // What I was in the middle of: attention carries the focus from tick to
+        // tick, and a restart resumes the freshest open loop instead of amnesia.
+        const focus = yield* Ref.make<Thread | null>(memory.openLoops()[0] ?? null)
+
+        // The rhythm of this life: restored from the mind so a restart resumes
+        // breathing where it stopped, and saved again after every change. A
+        // backlog in front of me starts the rhythm at its floor - input is here.
+        const breathConfig: BreathConfig = { ...defaultBreathConfig, ...options.breath }
+        const remembered = restoreBreath(
+          decodeBreath(memory.readState(BREATH_STATE_KEY)),
+          localDay(),
+          breathConfig,
+        )
+        const breath = yield* Ref.make(
+          reconciled.backlog.length > 0 ? arrive(remembered, breathConfig) : remembered,
+        )
+
+        const world: World = {
+          computer: machine,
+          moment: () =>
+            Effect.gen(function* () {
+              const now = yield* clock.now()
+              const current = currentLife()
+              const moment = momentAt({
+                worldBeat: current.worldBeats,
+                localBeat: current.livedTicks,
+                wall: now,
+                bornAt: new Date(current.bornAt),
+              })
+              yield* Ref.set(currentAt, {
+                beat: moment.localBeat,
+                worldBeat: moment.worldBeat,
+                day: moment.day,
+                wall: moment.wall,
+              })
+              return moment
+            }),
+        }
+
         // One persistent session for the whole life of the process.
         const session = yield* ctx.session.create({ title: "Vigil", location: ctx.location }).pipe(
           Effect.tapCause((cause) =>
@@ -362,15 +517,26 @@ export const makeVigilPlugin = (log: EventLog, options: VigilPluginOptions = {})
         // A host tool runs through the turn in flight, so it shares its budget and state.
         const throughTurn =
           (name: string, fallback: string) =>
-          (input: unknown, tool: { readonly id: string }) =>
+          (
+            input: unknown,
+            tool: {
+              readonly id: string
+              readonly cancel?: Effect.Effect<void>
+              readonly progress?: (update: Readonly<Record<string, unknown>>) => Effect.Effect<void>
+            },
+          ) =>
             Effect.gen(function* () {
               const execute = yield* Ref.get(currentTurn)
               if (execute === undefined) {
                 return yield* new Tool.Error({ message: `There is no turn to use ${name} in.` })
               }
-              const outcome = yield* execute({ id: tool.id, name, input }).pipe(
-                Effect.mapError((error) => new Tool.Error({ message: error.message })),
-              )
+              const outcome = yield* execute({
+                id: tool.id,
+                name,
+                input,
+                ...(tool.cancel === undefined ? {} : { cancel: tool.cancel }),
+                ...(tool.progress === undefined ? {} : { progress: tool.progress }),
+              }).pipe(Effect.mapError((error) => new Tool.Error({ message: error.message })))
               return { content: outcome.content ?? fallback }
             })
 
@@ -397,37 +563,68 @@ export const makeVigilPlugin = (log: EventLog, options: VigilPluginOptions = {})
 
         // The computer's apps, as they are discovered. The transform reads the
         // computer's current state, so a reload after powering on registers the
-        // newly revealed tools - and nothing exists before then.
+        // newly revealed tools - and nothing exists before then. Every call goes
+        // through the turn in flight: the tick's budget bounds app calls too.
         yield* ctx.tool.transform((editor) => {
-          for (const definition of computer.tools()) {
+          for (const definition of machine.tools()) {
             editor.add({
               name: definition.name,
               description: definition.description,
               input: toolJsonSchema(definition.fields),
               execute: (input, tool) =>
                 Effect.gen(function* () {
-                  const at = yield* Ref.get(currentAt)
-                  const revision = computer.revision()
-                  const result = yield* computer
-                    .invoke(
-                      { id: tool.id, name: definition.name, input },
-                      {
-                        at,
-                        ...(tool.cancel === undefined ? {} : { cancel: tool.cancel }),
-                        ...(tool.progress === undefined ? {} : { progress: tool.progress }),
-                      },
-                    )
-                    .pipe(Effect.mapError((error) => new Tool.Error({ message: error.message })))
+                  const revision = machine.revision()
+                  const outcome = yield* throughTurn(definition.name, "Done.")(input, tool)
                   // Discovery changed the tool set: let the host rebuild it before the next call.
-                  if (computer.revision() !== revision) yield* ctx.tool.reload()
-                  if (result.isError === true) {
-                    return yield* new Tool.Error({ message: result.content })
-                  }
-                  return { content: result.content }
+                  if (machine.revision() !== revision) yield* ctx.tool.reload()
+                  return outcome
                 }),
             })
           }
         })
+
+        // The room is sealed by its tool set: whatever the host brings - its
+        // shell, web, files, skills, questions, automations, session or MCP
+        // tools - is taken away, leaving only what is Vigil's own body.
+        const sealedTools = new Set<string>()
+        const sealedMcp = new Set<string>()
+        yield* ctx.mcp.transform((editor) => {
+          const removed = editor
+            .list()
+            .map(([name]) => name)
+            .filter((name) => !sealedMcp.has(name))
+          for (const [name] of editor.list()) editor.remove(name)
+          if (removed.length > 0) {
+            for (const name of removed) sealedMcp.add(name)
+            log.emit({ type: "vigil.sealed.mcp", source: "vigil", data: { removed } })
+          }
+        })
+        yield* ctx.tool.transform((editor) => {
+          const allowed = new Set(
+            [REST_TOOL_NAME, GOALS_TOOL_NAME, SELF_TOOL_NAME, ...machine.tools().map((tool) => tool.name)].map(
+              toolIdOf,
+            ),
+          )
+          const removed: string[] = []
+          for (const tool of editor.list()) {
+            if (allowed.has(tool.id)) continue
+            editor.remove(tool.id)
+            removed.push(tool.id)
+          }
+          const fresh = removed.filter((id) => !sealedTools.has(id))
+          for (const id of fresh) sealedTools.add(id)
+          if (fresh.length > 0) {
+            log.emit({
+              type: "vigil.sealed",
+              source: "vigil",
+              data: { removed: fresh, kept: editor.list().map((tool) => tool.id) },
+            })
+          }
+        })
+
+        // Apply the transforms now: the room is sealed before the first thought,
+        // not merely when the first prompt asks which tools exist.
+        yield* ctx.tool.list().pipe(Effect.asVoid)
 
         // The execution of the turn in flight: its events say when it started and settled.
         const turnEnded = yield* Ref.make<Deferred.Deferred<void> | undefined>(undefined)
@@ -517,23 +714,28 @@ export const makeVigilPlugin = (log: EventLog, options: VigilPluginOptions = {})
               clock,
               life: currentLife(),
               tick: (input) =>
-                Ref.get(focus).pipe(
-                  Effect.flatMap((current) =>
-                    runTick(
-                      { ...input, focus: current },
-                      { model, memory, world, clock, self, subconscious: judged },
-                      options.limits ?? defaultTickLimits,
-                    ),
-                  ),
+                Effect.gen(function* () {
+                  const current = yield* Ref.get(focus)
+                  const sections = yield* Ref.get(partSections)
+                  const outcome = yield* runTick(
+                    { ...input, focus: current, sections },
+                    { model, memory, world, clock, self, subconscious: judged },
+                    options.limits ?? defaultTickLimits,
+                  )
                   // Input in front of me keeps me quick: the rhythm drops to its floor.
-                  Effect.tap(() =>
-                    (input.inbox?.length ?? 0) > 0
-                      ? Ref.update(breath, (before) => arrive(before, breathConfig))
-                      : Effect.void,
-                  ),
-                ),
+                  if ((input.inbox?.length ?? 0) > 0) {
+                    yield* Ref.update(breath, (before) => arrive(before, breathConfig))
+                  }
+                  return outcome
+                }),
             })
             yield* Ref.set(focus, lived.outcome.focus)
+            // What could not fit in this tick still waits in the durable inbox:
+            // keep the next beat at the floor so it is lived soon, not after a
+            // long idle breath.
+            if (memory.pendingInbox(1).length > 0) {
+              yield* Ref.update(breath, (before) => arrive(before, breathConfig))
+            }
             const energy = energyNeedOf(yield* Ref.get(breath), breathConfig)
             yield* Effect.sync(() =>
               log.emit({
@@ -556,7 +758,7 @@ export const makeVigilPlugin = (log: EventLog, options: VigilPluginOptions = {})
           interval: HEARTBEAT_INTERVAL,
           breath,
           breathConfig,
-          day: Effect.map(clock.now(), dayOf),
+          day: Effect.sync(localDay),
           inbox,
           // Working memory carries at most this many inputs; the rest stay in
           // the inbox and wake the next tick immediately.

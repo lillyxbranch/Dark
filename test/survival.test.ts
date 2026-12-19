@@ -7,8 +7,10 @@ import { momentAt } from "../src/brain/moment"
 import { TickError, type ToolCall } from "../src/brain/ports"
 import { liveTick, lostBeats, passBeat, reconcile, tickOnce, tickWork, wake } from "../src/brain/survival"
 import { runTick } from "../src/brain/tick"
+import { MAX_INBOX } from "../src/brain/working-memory"
 import type { LifeRecord } from "../src/memory/memory"
 import { makeMemory } from "../src/memory/memory"
+import { initialDrives } from "../src/self/identity"
 import { fixedClock, fixedWorld, scriptedModel } from "./support/ports"
 
 const NOW = new Date("2026-12-19T12:00:00.000Z")
@@ -173,6 +175,40 @@ describe("survival: the boot", () => {
 })
 
 describe("survival: one heartbeat with bookkeeping", () => {
+  test("a tick consumes only the inputs it carried; the rest wait for the next tick", async () => {
+    const memory = makeMemory({ now: () => NOW })
+    for (let index = 0; index < MAX_INBOX + 5; index++) memory.enqueueInbox({ item: `input ${index}` })
+
+    let carried: readonly string[] = []
+    const lived = await Effect.runPromise(
+      tickOnce({
+        memory,
+        clock: fixedClock(NOW),
+        life: life(),
+        tick: (input) =>
+          Effect.sync(() => {
+            carried = input.inbox ?? []
+            return {
+              rest: {},
+              episode: null,
+              note: null,
+              thread: null,
+              focus: null,
+              toolCalls: 0,
+              drives: initialDrives,
+            }
+          }),
+      }),
+    )
+
+    expect(carried).toHaveLength(MAX_INBOX)
+    expect(carried[0]).toBe("input 0")
+    expect(memory.pendingInbox().map((entry) => entry.item)).toEqual(
+      Array.from({ length: 5 }, (_, index) => `input ${MAX_INBOX + index}`),
+    )
+    expect(lived.life.livedTicks).toBe(101)
+  })
+
   test("a completed tick consumes its backlog and is lived; a failed one leaves the backlog and only passes a beat", async () => {
     const memory = makeMemory({ now: () => NOW })
     memory.enqueueInbox({ item: "a knock" })

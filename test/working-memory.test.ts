@@ -52,8 +52,28 @@ describe("working memory: what I wake up already perceiving", () => {
     expect(text).toContain("a message arrived")
   })
 
-  test("an empty mind renders without inventing memories", () => {
-    const text = renderWorkingMemory(assemble(makeMemory({ now: () => NOW })))
+  test("attached parts add their sections in order, after today's page", () => {
+    const text = renderWorkingMemory(
+      assembleWorkingMemory({
+        identity: identityCard,
+        drives: initialDrives,
+        moment,
+        memory: makeMemory({ now: () => NOW }),
+        sections: [
+          { key: "weather", order: 2, render: () => "## Weather\nIt is raining." },
+          { key: "mood", order: 1, render: () => "## Mood\nCalm." },
+          { key: "quiet", order: 3, render: () => "   " },
+        ],
+      }),
+    )
+
+    expect(text).toContain("## Mood")
+    expect(text).toContain("## Weather")
+    expect(text.indexOf("## Today")).toBeLessThan(text.indexOf("## Mood"))
+    expect(text.indexOf("## Mood")).toBeLessThan(text.indexOf("## Weather"))
+  })
+
+  test("an empty mind renders without inventing memories", () => {    const text = renderWorkingMemory(assemble(makeMemory({ now: () => NOW })))
 
     expect(text).toContain("Nothing is open.")
     expect(text).toContain("No page for today yet.")

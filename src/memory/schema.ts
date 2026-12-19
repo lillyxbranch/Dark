@@ -157,6 +157,24 @@ const migrations: readonly (readonly string[])[] = [
        updated_at TEXT NOT NULL
      )`,
   ],
+  // v11: persistent counters - the room's quotas and cooldowns reset with the
+  // local day, not with the process, so a restart does not refund them.
+  [
+    `CREATE TABLE counters (
+       key TEXT PRIMARY KEY,
+       value TEXT NOT NULL,
+       updated_at TEXT NOT NULL
+     )`,
+  ],
+  // v12: the parts of my body - which delivered parts are active, and when
+  // each was attached. The loader reads this at boot and after every change.
+  [
+    `CREATE TABLE parts (
+       part_id TEXT PRIMARY KEY,
+       active INTEGER NOT NULL DEFAULT 0,
+       activated_at TEXT
+     )`,
+  ],
 ]
 
 /** Open (or create) a memory database and bring its schema up to date. */

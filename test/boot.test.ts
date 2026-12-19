@@ -57,6 +57,19 @@ test(
     const bootstrapEvent = events.find((event) => event.type === "vigil.bootstrap")
     expect(bootstrapEvent?.data).toEqual({ memory: "empty", goals: 0 })
 
+    // The room is sealed: the host's own tools are taken away, only Vigil's remain.
+    const sealed = events.find((event) => event.type === "vigil.sealed")
+    expect(sealed).toBeDefined()
+    const removed = sealed?.data.removed as string[]
+    expect(removed).toContain("shell")
+    expect(removed).toContain("webfetch")
+    expect(removed).toContain("websearch")
+    expect(removed).toContain("read")
+    expect(removed).toContain("write")
+    const kept = sealed?.data.kept as string[]
+    expect(kept).toEqual(expect.arrayContaining(["rest", "goals", "self", "computer_power"]))
+    for (const id of kept) expect(["rest", "goals", "self", "computer_power"]).toContain(id)
+
     // Closing the scope interrupted the subscription and ran the finalizer.
     expect(types).toContain("vigil.shutdown")
 

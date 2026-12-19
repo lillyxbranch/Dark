@@ -42,3 +42,85 @@ export const makeOrderStatusFeed = (
       publish: (change) => Queue.offer(changes, change).pipe(Effect.asVoid),
     }
   })
+
+/** One order as the watcher reads it: the app file's shape, structurally. */
+export interface WatchedOrder {
+  readonly order: { readonly id: string }
+  readonly status: { readonly status: OrderStatus; readonly note?: string } | null
+  readonly cancelled: boolean
+}
+
+/** What an order says right now: its status file, or a cancel, or nothing yet. */
+export const orderStatusOf = (entry: WatchedOrder): { readonly status: OrderStatus; readonly note?: string } | null => {
+  if (entry.cancelled) return { status: "cancelled" }
+  if (entry.status === null) return null
+  return entry.status.note === undefined
+    ? { status: entry.status.status }
+    : { status: entry.status.status, note: entry.status.note }
+}
+
+export interface OrderStatusDiff {
+  readonly changes: readonly OrderStatusChange[]
+  readonly seen: ReadonlyMap<string, OrderStatus>
+}
+
+/**
+ * What changed since last time: one change per order whose status moved.
+ * An order with no status yet is not a change - there is nothing to say.
+ */
+export const orderStatusChanges = (
+  seen: ReadonlyMap<string, OrderStatus>,
+  entries: readonly WatchedOrder[],
+): OrderStatusDiff => {
+  const next = new Map(seen)
+  const changes: OrderStatusChange[] = []
+  for (const entry of entries) {
+    const current = orderStatusOf(entry)
+    if (current === null) continue
+    const before = next.get(entry.order.id)
+    if (before === current.status) continue
+    next.set(entry.order.id, current.status)
+    changes.push({
+      orderId: entry.order.id,
+      status: current.status,
+      ...(current.note === undefined ? {} : { note: current.note }),
+    })
+  }
+  return { changes, seen: next }
+}
+
+/** What the watcher can see: the room's orders as the Amazon app lists them. */
+export interface OrderStatusSource {
+  readonly listOrders: () => readonly WatchedOrder[]
+}
+
+export interface OrderStatusWatchOptions {
+  readonly source: OrderStatusSource
+  readonly feed: OrderStatusFeed
+  /** How often status files are read; defaults to a few seconds. */
+  readonly pollEvery?: number
+}
+
+/**
+ * The producer the feed was missing: poll the order files and publish every
+ * status change. The first poll announces what is already there - an order
+ * answered while I was down is still news - and later polls only the moves.
+ *
+ * Polling is the v0.1 way of watching files; a shared world service can push
+ * into the same feed later without the sense changing.
+ */
+export const watchOrderStatus = (
+  options: OrderStatusWatchOptions,
+): Effect.Effect<never> =>
+  Effect.gen(function* () {
+    let seen = new Map<string, OrderStatus>()
+    yield* Effect.forever(
+      Effect.gen(function* () {
+        const diff = orderStatusChanges(seen, options.source.listOrders())
+        seen = new Map(diff.seen)
+        for (const change of diff.changes) yield* options.feed.publish(change)
+        yield* Effect.sleep(options.pollEvery ?? 5_000)
+      }),
+    )
+    return yield* Effect.never
+  })

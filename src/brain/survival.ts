@@ -2,6 +2,7 @@ import { Duration, Effect } from "effect"
 import type { InboxItem, LifeRecord, Memory } from "../memory/memory"
 import type { Clock, TickError } from "./ports"
 import type { TickInput, TickOutcome } from "./tick"
+import { MAX_INBOX } from "./working-memory"
 
 /**
  * Surviving a restart.
@@ -127,6 +128,12 @@ export interface TickOnceInput {
   readonly clock: Clock
   /** The life as it was when this tick began. */
   readonly life: LifeRecord
+  /**
+   * How many waiting inputs this tick may take. Working memory renders only
+   * so many; the rest must stay in the durable inbox for the next tick.
+   * Defaults to working memory's bound.
+   */
+  readonly maxInputs?: number
   readonly tick: (input: TickInput) => Effect.Effect<TickOutcome, TickError>
 }
 
@@ -147,7 +154,8 @@ export interface LivedTick {
  */
 export const tickOnce = (input: TickOnceInput): Effect.Effect<LivedTick, TickError> =>
   Effect.gen(function* () {
-    const backlog = input.memory.pendingInbox(INBOX_CAPACITY)
+    // Only what the tick can carry is taken; the rest keeps waiting, in order.
+    const backlog = input.memory.pendingInbox(input.maxInputs ?? MAX_INBOX)
     const outcome = yield* input.tick({
       inbox: backlog.map((entry) => entry.item),
       workKey: tickWork(input.life),

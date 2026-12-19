@@ -1,4 +1,4 @@
-import { room } from "./runner/configure"
+import { operatorNotes, room } from "./runner/configure"
 import { runRoom } from "./runner/run"
 
 /**
@@ -9,4 +9,4 @@ import { runRoom } from "./runner/run"
  * loads (see `runner/configure.ts`). Nothing here runs when the module is
  * imported as a library.
  */
-if (import.meta.main) runRoom(room)
+if (import.meta.main) runRoom(room, operatorNotes)

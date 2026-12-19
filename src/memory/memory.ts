@@ -19,6 +19,12 @@ export interface EpisodeInput {
   readonly kind?: string
   /** ISO timestamp; defaults to the service clock. */
   readonly ts?: string
+  /**
+   * The local day this experience belongs to, `YYYY-MM-DD`. Days are the
+   * room's own (local beats), so the tick passes its moment's day; without
+   * one the wall date of `ts` is the best a bare write can do.
+   */
+  readonly day?: string
   /** 1..10, how much this experience mattered. */
   readonly importance?: number
   /** -1..1, how it felt. */
@@ -173,6 +179,13 @@ export interface DayPage {
   readonly consolidatedAt: string | null
 }
 
+/** One part of my body as the mind records it: attached or not, and since when. */
+export interface PartState {
+  readonly partId: string
+  readonly active: boolean
+  readonly activatedAt: string | null
+}
+
 export interface EntityMemory {
   readonly entity: string
   /** The current belief(s) about the entity. */
@@ -270,6 +283,14 @@ export interface Memory {
   readonly readState: (key: string) => string | null
   /** Keep a harness fact; writing the same key again replaces it. */
   readonly writeState: (key: string, value: string) => void
+  /** A durable counter (the room's quotas), or null if never written. */
+  readonly readCounter: (key: string) => string | null
+  /** Keep a durable counter; writing the same key again replaces it. */
+  readonly writeCounter: (key: string, value: string) => void
+  /** Every part of my body that was ever recorded, by id. */
+  readonly parts: () => readonly PartState[]
+  /** Record whether a part is attached; returns the part as stored. */
+  readonly setPart: (partId: string, active: boolean, activatedAt: string | null) => PartState
   readonly close: () => void
 }
 
@@ -344,6 +365,12 @@ interface DriveRow {
   readonly name: string
   readonly level: number
   readonly updated_at: string
+}
+
+interface PartRow {
+  readonly part_id: string
+  readonly active: number
+  readonly activated_at: string | null
 }
 
 const clamp = (value: number, min: number, max: number): number => Math.min(max, Math.max(min, value))
@@ -424,6 +451,12 @@ const toInboxItem = (row: InboxRow): InboxItem => ({
   item: row.item,
   source: row.source,
   receivedAt: row.received_at,
+})
+
+const toPartState = (row: PartRow): PartState => ({
+  partId: row.part_id,
+  active: row.active === 1,
+  activatedAt: row.activated_at,
 })
 
 /** Turn free text into a safe FTS5 MATCH expression (any term may match). */
@@ -591,6 +624,17 @@ export const makeMemory = (options: MemoryOptions = {}): Memory => {
     INSERT INTO harness_state (key, value, updated_at) VALUES (?, ?, ?)
     ON CONFLICT(key) DO UPDATE SET value = excluded.value, updated_at = excluded.updated_at
   `)
+  const readCounterRow = db.prepare(`SELECT value FROM counters WHERE key = ?`)
+  const saveCounterRow = db.prepare(`
+    INSERT INTO counters (key, value, updated_at) VALUES (?, ?, ?)
+    ON CONFLICT(key) DO UPDATE SET value = excluded.value, updated_at = excluded.updated_at
+  `)
+  const allParts = db.prepare(`SELECT part_id, active, activated_at FROM parts ORDER BY part_id`)
+  const getPart = db.prepare(`SELECT part_id, active, activated_at FROM parts WHERE part_id = ?`)
+  const putPart = db.prepare(`
+    INSERT INTO parts (part_id, active, activated_at) VALUES (?, ?, ?)
+    ON CONFLICT(part_id) DO UPDATE SET active = excluded.active, activated_at = excluded.activated_at
+  `)
 
   /** Gather every candidate any retrieval method found, fused with RRF. */
   const gatherCandidates = (query: string): Candidate[] => {
@@ -677,7 +721,7 @@ export const makeMemory = (options: MemoryOptions = {}): Memory => {
         if (existing !== null) return toEpisode(existing)
       }
       const ts = input.ts ?? now().toISOString()
-      const day = ts.slice(0, 10)
+      const day = input.day ?? ts.slice(0, 10)
       const importance = clamp(input.importance ?? 5, 1, 10)
       const valence = clamp(input.valence ?? 0, -1, 1)
       const embedding =
@@ -967,6 +1011,19 @@ export const makeMemory = (options: MemoryOptions = {}): Memory => {
 
     writeState: (key, value) => {
       saveStateRow.run(key, value, now().toISOString())
+    },
+
+    readCounter: (key) => (readCounterRow.get(key) as { value: string } | null)?.value ?? null,
+
+    writeCounter: (key, value) => {
+      saveCounterRow.run(key, value, now().toISOString())
+    },
+
+    parts: () => (allParts.all() as PartRow[]).map(toPartState),
+
+    setPart: (partId, active, activatedAt) => {
+      putPart.run(partId, active ? 1 : 0, activatedAt)
+      return toPartState(getPart.get(partId) as PartRow)
     },
 
     close: () => db.close(),

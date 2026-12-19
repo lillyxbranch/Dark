@@ -11,6 +11,8 @@ export interface RoomOptions {
   readonly roomId: string
   readonly worldDir: string
   readonly dataDir: string
+  /** Notes the operator left for this run, queued in the room's durable inbox. */
+  readonly notes?: readonly string[]
 }
 
 export type ParsedRoom =
@@ -44,6 +46,7 @@ Options:
   --room <id>     room id (default: ${DEFAULT_ROOM_ID}; env DARK_ROOM_ID)
   --world <dir>   world directory (default: ${DEFAULT_WORLD_DIR}; env DARK_WORLD_DIR)
   --data <dir>    room data directory (default: data/<id>; env DARK_DATA_DIR)
+  --note <text>   leave a note for Vigil in its inbox (repeatable)
   -h, --help      show this help
 
 Each room is its own process with its own id and data volume; rooms may share
@@ -59,6 +62,7 @@ export const parseRoomArgs = (input: ParseInput): ParsedRoom => {
   let roomId: string | undefined
   let worldDir: string | undefined
   let dataDir: string | undefined
+  const notes: string[] = []
 
   for (let index = 0; index < input.args.length; index++) {
     const arg = input.args[index] as string
@@ -67,7 +71,7 @@ export const parseRoomArgs = (input: ParseInput): ParsedRoom => {
     const inline = equals === -1 ? undefined : arg.slice(equals + 1)
 
     if (option === "-h" || option === "--help") return { kind: "help" }
-    if (option !== "--room" && option !== "--world" && option !== "--data") {
+    if (option !== "--room" && option !== "--world" && option !== "--data" && option !== "--note") {
       return { kind: "error", message: `unknown option: ${option}` }
     }
 
@@ -78,7 +82,8 @@ export const parseRoomArgs = (input: ParseInput): ParsedRoom => {
 
     if (option === "--room") roomId = value
     else if (option === "--world") worldDir = value
-    else dataDir = value
+    else if (option === "--data") dataDir = value
+    else notes.push(value)
   }
 
   const id = roomId ?? input.env.DARK_ROOM_ID ?? DEFAULT_ROOM_ID
@@ -92,6 +97,7 @@ export const parseRoomArgs = (input: ParseInput): ParsedRoom => {
       roomId: id,
       worldDir: worldDir ?? input.env.DARK_WORLD_DIR ?? DEFAULT_WORLD_DIR,
       dataDir: dataDir ?? input.env.DARK_DATA_DIR ?? defaultDataDir(id),
+      notes,
     },
   }
 }

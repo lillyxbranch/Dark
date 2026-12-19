@@ -23,7 +23,7 @@ const cleanInterruptTeardown: Runtime.Teardown = (exit, onExit) => {
  * project's configuration is what the room reads - while OpenCode's global data
  * root was scoped to the room by the launcher before this module loaded.
  */
-export const roomMain = (room: RoomLayout) =>
+export const roomMain = (room: RoomLayout, operatorNotes: readonly string[] = []) =>
   Effect.scoped(
     Effect.gen(function* () {
       const log = makeEventLog({ jsonl: stdoutSink, tail: stderrSink })
@@ -45,13 +45,18 @@ export const roomMain = (room: RoomLayout) =>
       yield* boot({
         log,
         directory: process.cwd(),
-        pluginOptions: { databaseFile: room.database, roomId: room.id, worldDir: room.world },
+        pluginOptions: {
+          databaseFile: room.database,
+          roomId: room.id,
+          worldDir: room.world,
+          ...(operatorNotes.length === 0 ? {} : { notes: operatorNotes }),
+        },
       })
       yield* Effect.never
     }),
   )
 
 /** Run one room as the process's main effect. */
-export const runRoom = (room: RoomLayout): void => {
-  BunRuntime.runMain({ teardown: cleanInterruptTeardown })(roomMain(room))
+export const runRoom = (room: RoomLayout, operatorNotes: readonly string[] = []): void => {
+  BunRuntime.runMain({ teardown: cleanInterruptTeardown })(roomMain(room, operatorNotes))
 }

@@ -5,7 +5,6 @@ import {
   ok,
   refuse,
   type App,
-  type AppName,
   type CallRecord,
   type ToolContext,
   type ToolDefinition,
@@ -41,7 +40,7 @@ export interface Computer {
   readonly access: () => boolean
   readonly notifications: () => boolean
   /** Apps whose existence I have learned, whether or not the computer is on. */
-  readonly discovered: () => readonly AppName[]
+  readonly discovered: () => readonly string[]
   /** The tools registered right now - the whole of what I could call this beat. */
   readonly tools: () => readonly ToolDefinition[]
   readonly invoke: (call: ComputerCall, context: ToolContext) => Effect.Effect<ToolResult, ComputerError>
@@ -49,6 +48,10 @@ export interface Computer {
   readonly prompt: (at: WorldTime) => string
   /** Bumps whenever the registered tool set changes, so a host knows to reload. */
   readonly revision: () => number
+  /** A part brought a new app into my body: its tools exist from now on. */
+  readonly attach: (app: App) => void
+  /** A part was detached: its app and its tools leave my body. */
+  readonly detach: (name: string) => void
 }
 
 export interface ComputerOptions {
@@ -58,12 +61,13 @@ export interface ComputerOptions {
 }
 
 export const makeComputer = (options: ComputerOptions = {}): Computer => {
-  const apps = options.apps ?? []
+  // Mutable: a part may bring an app into the body, or take it away, while I live.
+  const apps: App[] = [...(options.apps ?? [])]
   let powered = false
   let access = true
   let notifications = false
   let revision = 0
-  const discovered = new Set<AppName>()
+  const discovered = new Set<string>()
 
   const powerTool: ToolDefinition = {
     name: "computer.power",
@@ -165,6 +169,21 @@ export const makeComputer = (options: ComputerOptions = {}): Computer => {
     tools: all,
     prompt,
     revision: () => revision,
+
+    attach: (app) => {
+      if (apps.some((candidate) => candidate.name === app.name)) return
+      apps.push(app)
+      if (powered) discovered.add(app.name)
+      revision += 1
+    },
+
+    detach: (name) => {
+      const index = apps.findIndex((candidate) => candidate.name === name)
+      if (index === -1) return
+      apps.splice(index, 1)
+      discovered.delete(name)
+      revision += 1
+    },
 
     invoke: (call, context) =>
       Effect.gen(function* () {

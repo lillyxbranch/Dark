@@ -11,6 +11,7 @@ import type { Effect } from "effect"
 
 export const APP_NAMES = ["calculator", "notes", "chat", "amazon", "computer"] as const
 
+/** The names the room's own computer ships with; parts may extend them. */
 export type AppName = (typeof APP_NAMES)[number]
 
 /** Where the room's clocks stand: quotas reset by day, cooldowns count beats. */
@@ -75,7 +76,8 @@ export interface ToolDefinition {
 
 /** One app of the computer: a group of tools with a shared name and one-line nature. */
 export interface App {
-  readonly name: AppName
+  /** The app's name: a built-in one, or the name of the part that brought it. */
+  readonly name: string
   /** One line for the computer's app list. */
   readonly summary: string
   /** Every tool this app offers, its `help` included. */
