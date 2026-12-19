@@ -1,5 +1,6 @@
 import type { Thread } from "../memory/memory"
 import { DRIVE_NAMES, type DriveLevels, type DriveName } from "../self/identity"
+import { clamp01, STOPWORDS, wordsOf } from "../shared/text"
 
 /**
  * Attention: the goal list and the focus.
@@ -93,13 +94,9 @@ export const DRIVE_WORDS: Readonly<Record<DriveName, readonly string[]>> = {
   ],
 }
 
-const words = (text: string): readonly string[] => text.toLowerCase().match(/[\p{L}\p{N}]+/gu) ?? []
-
-const clamp01 = (value: number): number => Math.min(1, Math.max(0, value))
-
 /** How many of each need's words a text speaks to: { curiosity: 1, social: 2, ... }. */
 export const driveAffinity = (text: string): Readonly<Record<DriveName, number>> => {
-  const tokens = new Set(words(text))
+  const tokens = new Set(wordsOf(text))
   const affinity = {} as Record<DriveName, number>
   for (const name of DRIVE_NAMES) affinity[name] = DRIVE_WORDS[name].filter((word) => tokens.has(word)).length
   return affinity
@@ -176,16 +173,8 @@ export const rankGoals = (
 ): readonly GoalScore[] => goals.map((goal) => scoreGoal(goal, drives, at)).sort((a, b) => b.score - a.score)
 
 /** A word this short, or this common, says nothing about what a text is about. */
-const STOP_WORDS = new Set([
-  "the", "a", "an", "and", "or", "but", "if", "then", "to", "of", "in", "on", "at", "for", "with", "is", "are",
-  "was", "were", "be", "been", "it", "its", "this", "that", "these", "those", "i", "me", "my", "you", "your",
-  "we", "our", "they", "them", "their", "he", "she", "his", "her", "as", "by", "from", "not", "no", "yes", "do",
-  "does", "did", "so", "what", "when", "where", "who", "how", "why", "about", "into", "over", "under", "again",
-  "just", "now", "have", "has", "had", "will", "would", "can", "could", "should", "may", "might", "must",
-])
-
 const contentWords = (text: string): ReadonlySet<string> =>
-  new Set(words(text).filter((word) => word.length > 2 && !STOP_WORDS.has(word)))
+  new Set(wordsOf(text).filter((word) => word.length > 2 && !STOPWORDS.has(word)))
 
 /** How many meaningful words two texts share. */
 export const sharedWords = (left: string, right: string): number => {

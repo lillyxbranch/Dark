@@ -89,26 +89,32 @@ describe("action: the computer as Vigil's hands inside a tick", () => {
     const lived = room()
     const model = scriptedModel(
       { calls: [call("computer.power", { on: true })] },
+      { calls: [call("computer.open", { app: "calculator" })] },
       { calls: [call("calculator.compute", { expression: "6 * 7" })] },
+      { calls: [call("computer.open", { app: "notes" })] },
       { calls: [call("notes.write", { title: "lamp", text: "the lamp hums" })] },
-      { calls: [call("notes.read", { title: "lamp" })] },
+      { calls: [call("computer.open", { app: "chat" })] },
       { calls: [call("chat.send", { text: "hello from room-07" })] },
+      { calls: [call("computer.open", { app: "amazon" })] },
       { calls: [call("amazon.request", { kind: "sense", name: "weather_eye", purpose: "to see the sky" })] },
       { calls: [rest({ journal: "I used my hands today." })] },
     )
 
     const outcome = await Effect.runPromise(runTick({}, { ...lived.ports, model }))
 
-    expect(outcome.toolCalls).toBe(7)
+    expect(outcome.toolCalls).toBe(10)
     expect(outcome.episode?.summary).toBe("I used my hands today.")
     expect(lived.notes.get("lamp")).toBe("the lamp hums")
     expect(lived.chat.said().map((message) => message.text)).toEqual(["hello from room-07"])
     expect(lived.calls.map((record) => record.name)).toEqual([
       "computer.power",
+      "computer.open",
       "calculator.compute",
+      "computer.open",
       "notes.write",
-      "notes.read",
+      "computer.open",
       "chat.send",
+      "computer.open",
       "amazon.request",
     ])
     expect(lived.calls.every((record) => record.ok)).toBe(true)
@@ -140,6 +146,9 @@ describe("action: the computer as Vigil's hands inside a tick", () => {
     const lived = room()
     const first = scriptedModel(
       { calls: [call("computer.power", { on: true })] },
+      { calls: [call("computer.open", { app: "calculator" })] },
+      { calls: [call("computer.open", { app: "chat" })] },
+      { calls: [call("computer.open", { app: "amazon" })] },
       { calls: [call("chat.send", { text: "one" })] },
       { calls: [rest()] },
     )
@@ -158,8 +167,17 @@ describe("action: the computer as Vigil's hands inside a tick", () => {
 
   test("the room has no shell and no file system: every tool is an app or rest", async () => {
     const lived = room()
+    const opens = ["calculator", "notes", "chat", "amazon"].map((app) => ({
+      calls: [call("computer.open", { app })],
+    }))
     await Effect.runPromise(
-      runTick({}, { ...lived.ports, model: scriptedModel({ calls: [call("computer.power", { on: true })], }, { calls: [rest()] }) }),
+      runTick(
+        {},
+        {
+          ...lived.ports,
+          model: scriptedModel({ calls: [call("computer.power", { on: true })] }, ...opens, { calls: [rest()] }),
+        },
+      ),
     )
 
     const computer = lived.ports.world.computer
@@ -191,6 +209,7 @@ describe("action: the computer as Vigil's hands inside a tick", () => {
     const cancel = Deferred.makeUnsafe<void>()
     const model = scriptedModel(
       { calls: [call("computer.power", { on: true })] },
+      { calls: [call("computer.open", { app: "notes" })] },
       { calls: [{ ...call("notes.slow", {}), cancel: Deferred.await(cancel) }] },
     )
 

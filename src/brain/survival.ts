@@ -1,5 +1,6 @@
 import { Duration, Effect } from "effect"
 import type { InboxItem, LifeRecord, Memory } from "../memory/memory"
+import { INBOX_CAPACITY } from "./inbox"
 import type { Clock, TickError } from "./ports"
 import type { TickInput, TickOutcome } from "./tick"
 import { MAX_INBOX } from "./working-memory"
@@ -15,9 +16,6 @@ import { MAX_INBOX } from "./working-memory"
 
 /** Wall time one world beat spans while no operator clock exists (v0.1). */
 export const WORLD_BEAT: Duration.Input = "1 minute"
-
-/** How many waiting inputs a waking carries into its first tick: the inbox is bounded. */
-export const INBOX_CAPACITY = 256
 
 export interface ReconcileInput {
   /** The life record found in the mind, or null on the very first boot. */

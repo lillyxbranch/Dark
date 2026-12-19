@@ -1,4 +1,5 @@
 import type { DayPage, Episode, FadingMemory } from "../memory/memory"
+import { asRecord, asText } from "../shared/read"
 import type { DayToSleep, ExtractedNote } from "./model"
 
 /**
@@ -55,14 +56,6 @@ export const reflectPrompt = (pages: readonly DayPage[]): string =>
     "Answer NONE when nothing surfaces.",
   ].join("\n")
 
-const asRecord = (value: unknown): Record<string, unknown> | null =>
-  typeof value === "object" && value !== null && !Array.isArray(value)
-    ? (value as Record<string, unknown>)
-    : null
-
-const asText = (value: unknown): string | null =>
-  typeof value === "string" && value.trim().length > 0 ? value.trim() : null
-
 /** Read a model's extraction answer: a JSON array, fenced or surrounded by prose, entries validated. */
 export const parseExtractedNotes = (answer: string): readonly ExtractedNote[] => {
   const start = answer.indexOf("[")
@@ -84,7 +77,7 @@ export const parseExtractedNotes = (answer: string): readonly ExtractedNote[] =>
     const kind = record.kind
     const subject = asText(record.subject)
     const text = asText(record.text)
-    if ((kind !== "fact" && kind !== "reflection") || subject === null || text === null) continue
+    if ((kind !== "fact" && kind !== "reflection") || subject === undefined || text === undefined) continue
     notes.push({ kind, subject, text })
   }
   return notes

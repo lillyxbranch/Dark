@@ -10,6 +10,8 @@
  * that mattered, or that was recalled before, fades more slowly.
  */
 
+import { clamp01 } from "../shared/text"
+
 export const DAY_MS = 86_400_000
 
 /** How quickly recency alone fades, in days. */
@@ -20,8 +22,6 @@ export const STABILITY_BASE_DAYS = 7
 
 /** The usual RRF damping constant. */
 export const RRF_K = 60
-
-const clamp01 = (value: number): number => Math.min(1, Math.max(0, value))
 
 export const ageInDays = (iso: string, now: Date): number => Math.max(0, (now.getTime() - Date.parse(iso)) / DAY_MS)
 

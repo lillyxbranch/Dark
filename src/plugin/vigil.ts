@@ -20,7 +20,6 @@ import { TickError, type Clock, type Model, type ToolExecute, type World } from 
 import {
   chatSense,
   orderStatusSense,
-  perceivedText,
   startSenses,
   type PerceivedInput,
   type Sense,
@@ -40,7 +39,7 @@ import { fileAmazonWorld, makeAmazonApp } from "../computer/apps/amazon"
 import { makeCalculatorApp } from "../computer/apps/calculator"
 import { makeChatApp } from "../computer/apps/chat"
 import { inMemoryNotes, makeNotesApp } from "../computer/apps/notes"
-import { makeComputer, type Computer } from "../computer/computer"
+import { makeComputer, availabilityOf, type Computer } from "../computer/computer"
 import { defaultLimitRules, makeLimits, storedLimitCounters } from "../computer/limits"
 import {
   filePartSource,
@@ -386,21 +385,14 @@ export const makeVigilPlugin = (log: EventLog, options: VigilPluginOptions = {})
             log.emit({ type: "computer.call", source: "vigil", data: { ...record } }),
         })
         const machine: Computer = computer
+        const availability = availabilityOf(machine)
 
         // Chat and order status are heard only through a working computer, and
         // every live input is judged before it may interrupt me.
         yield* startSenses(
           [
-            chatSense(bus.incoming, {
-              appAvailable: (app) =>
-                Effect.sync(() => machine.power() && machine.discovered().includes(app)),
-              notificationsEnabled: () => Effect.sync(() => machine.notifications()),
-            }),
-            orderStatusSense(orderFeed.changes, {
-              appAvailable: (app) =>
-                Effect.sync(() => machine.power() && machine.discovered().includes(app)),
-              notificationsEnabled: () => Effect.sync(() => machine.notifications()),
-            }),
+            chatSense(bus.incoming, availability),
+            orderStatusSense(orderFeed.changes, availability),
           ],
           inbox,
           judged,
@@ -707,7 +699,7 @@ export const makeVigilPlugin = (log: EventLog, options: VigilPluginOptions = {})
             // What the senses perceived joins the durable inbox before it is
             // lived: a failed tick leaves it waiting for the next one.
             yield* Effect.sync(() => {
-              for (const input of inputs) memory.enqueueInbox({ item: perceivedText(input), source: input.sense })
+              for (const input of inputs) memory.enqueueInbox({ item: input.text, source: input.sense })
             })
             const lived = yield* tickOnce({
               memory,

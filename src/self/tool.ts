@@ -1,6 +1,8 @@
 import { Effect } from "effect"
 import type { ToolOutcome, ToolSpec } from "../brain/ports"
-import type { TickTool } from "../brain/tools"
+import type { TickTool } from "../brain/ports"
+import { asRecord, asText } from "../shared/read"
+import { oneLine } from "../shared/text"
 import type { SelfModel } from "./self-model"
 
 /** The tool through which I read and rewrite my identity block. */
@@ -15,10 +17,7 @@ export const selfTool: ToolSpec = {
     "Look at or rewrite who I am: read the current identity block, list every past version, or append a new one. Old versions are never erased.",
 }
 
-const snippet = (text: string, max = 100): string => {
-  const oneLine = text.replace(/\s+/g, " ").trim()
-  return oneLine.length <= max ? oneLine : `${oneLine.slice(0, max - 1)}…`
-}
+const snippet = (text: string, max = 100): string => oneLine(text, max)
 
 /**
  * One self-tool call, as the model sees its result.
@@ -27,7 +26,7 @@ const snippet = (text: string, max = 100): string => {
  * confused call is refused with a reason instead of failing the whole tick.
  */
 export const runSelfTool = (self: SelfModel, input: unknown): ToolOutcome => {
-  const record = typeof input === "object" && input !== null ? (input as Record<string, unknown>) : {}
+  const record = asRecord(input) ?? {}
   const action = typeof record.action === "string" ? record.action : "read"
 
   switch (action) {
@@ -53,7 +52,7 @@ export const runSelfTool = (self: SelfModel, input: unknown): ToolOutcome => {
     }
 
     case "revise": {
-      const text = typeof record.text === "string" ? record.text.trim() : ""
+      const text = asText(record.text) ?? ""
       if (text.length === 0) {
         return { content: "A revision needs text: what I now believe about myself.", isError: true }
       }

@@ -1,9 +1,8 @@
 import { DRIVE_NAMES, type DriveLevels, type DriveName } from "../self/identity"
+import { clamp } from "../shared/text"
 
 /** How much one action takes off which needs, as a share of what remains. */
 export type Satisfaction = Partial<Record<DriveName, number>>
-
-const clamp = (value: number, min: number, max: number): number => Math.min(max, Math.max(min, value))
 
 /**
  * How fast each need builds while it goes unmet: the share of the remaining

@@ -1,3 +1,4 @@
+import { oneLine } from "../shared/text"
 import type { VigilEvent } from "./event"
 
 const pad = (value: number, width = 2): string => String(value).padStart(width, "0")
@@ -7,11 +8,6 @@ export const clockTime = (iso: string): string => {
   const date = new Date(iso)
   return `${pad(date.getHours())}:${pad(date.getMinutes())}:${pad(date.getSeconds())}.${pad(date.getMilliseconds(), 3)}`
 }
-
-const truncate = (text: string, max = 160): string => (text.length <= max ? text : `${text.slice(0, max - 1)}…`)
-
-/** Readable lines are always exactly one line. */
-const oneLine = (text: string, max = 160): string => truncate(text.replace(/\s+/g, " ").trim(), max)
 
 const isPrimitive = (value: unknown): value is string | number | boolean | null =>
   value === null || ["string", "number", "boolean"].includes(typeof value)

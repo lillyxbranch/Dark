@@ -1,6 +1,14 @@
 import { describe, expect, test } from "bun:test"
 import { Effect, Fiber, Ref } from "effect"
-import { makeInbox } from "../src/brain/inbox"
+import { makeInbox, type Inbox } from "../src/brain/inbox"
+
+/** Take exactly one input: wait until something is there, then poll it out. */
+const take = <A>(inbox: Inbox<A>): Effect.Effect<A | undefined> =>
+  Effect.gen(function* () {
+    yield* inbox.awaitInput()
+    const [item] = yield* inbox.drain(1)
+    return item
+  })
 
 describe("inbox: what was perceived is never dropped", () => {
   test("inputs come out in the order they went in", async () => {
@@ -28,7 +36,7 @@ describe("inbox: what was perceived is never dropped", () => {
         yield* Effect.yieldNow
         const whileFull = { size: yield* inbox.size(), offered: yield* Ref.get(offered) }
 
-        const first = yield* inbox.take()
+        const first = yield* take(inbox)
         yield* Effect.yieldNow
         const afterTake = { size: yield* inbox.size(), offered: yield* Ref.get(offered) }
 
@@ -49,8 +57,8 @@ describe("inbox: what was perceived is never dropped", () => {
         const inbox = yield* makeInbox<number>(2)
         const producer = yield* inbox.offerAll([1, 2, 3, 4, 5]).pipe(Effect.forkChild)
 
-        const taken: number[] = []
-        for (let index = 0; index < 5; index++) taken.push(yield* inbox.take())
+        const taken: (number | undefined)[] = []
+        for (let index = 0; index < 5; index++) taken.push(yield* take(inbox))
 
         yield* Fiber.join(producer)
         return taken
@@ -66,7 +74,7 @@ describe("inbox: what was perceived is never dropped", () => {
         const inbox = yield* makeInbox<string>()
         yield* inbox.offer("already here")
         yield* inbox.awaitInput()
-        return yield* inbox.take()
+        return yield* take(inbox)
       }),
     )
 
@@ -80,7 +88,7 @@ describe("inbox: what was perceived is never dropped", () => {
         const waiting = yield* inbox.awaitInput().pipe(Effect.forkChild)
         yield* inbox.offer("knock")
         yield* Fiber.join(waiting)
-        return yield* inbox.take()
+        return yield* take(inbox)
       }),
     )
 

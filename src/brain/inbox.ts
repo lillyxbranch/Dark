@@ -34,8 +34,6 @@ export interface Inbox<A> {
   readonly awaitInput: () => Effect.Effect<void>
   /** Take up to `limit` waiting inputs, in order, without waiting for more (all by default). */
   readonly drain: (limit?: number) => Effect.Effect<readonly A[]>
-  /** Take one input, waiting for it if the inbox is empty. */
-  readonly take: () => Effect.Effect<A>
   readonly size: () => Effect.Effect<number>
 }
 
@@ -79,13 +77,6 @@ export const makeInbox = <A>(capacity: number = INBOX_CAPACITY): Effect.Effect<I
         yield* Deferred.await(waiting)
       })
 
-    const take = () =>
-      Effect.gen(function* () {
-        const entry = yield* Queue.take(queue)
-        yield* consume(entry)
-        return entry.item
-      })
-
     const drain = (limit = Number.POSITIVE_INFINITY) =>
       Effect.gen(function* () {
         // `takeBetween(0, n)` short-circuits to nothing in Effect v4, so a
@@ -105,7 +96,6 @@ export const makeInbox = <A>(capacity: number = INBOX_CAPACITY): Effect.Effect<I
       offerAll: (items) => Effect.forEach(items, (item) => offer(item), { discard: true }),
       awaitInput,
       drain,
-      take,
       size: () => Queue.size(queue),
     }
   })

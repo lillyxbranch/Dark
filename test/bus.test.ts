@@ -3,9 +3,10 @@ import { Effect, Queue, Stream } from "effect"
 import { makeInbox } from "../src/brain/inbox"
 import { chatSense, startSenses, type PerceivedInput } from "../src/brain/senses"
 import { makeChatApp } from "../src/computer/apps/chat"
+import { availabilityOf } from "../src/computer/computer"
 import { makeLimits } from "../src/computer/limits"
 import type { Bus, BusMessage } from "../src/world/chat"
-import { makeComputer } from "../src/world/computer"
+import { AT, nextInput, poweredComputer, stubApp } from "./support/fixtures"
 
 const run = <A, E>(effect: Effect.Effect<A, E>): Promise<A> => Effect.runPromise(effect)
 
@@ -39,25 +40,16 @@ describe("the bus is a seam, not a wire", () => {
           const novaBus = yield* line.connect("Nova")
           const vigilBus = yield* line.connect("Vigil")
 
-          const novaComputer = yield* makeComputer()
-          const vigilComputer = yield* makeComputer()
+          const vigilComputer = yield* poweredComputer([stubApp("chat")])
           const vigilInbox = yield* makeInbox<PerceivedInput>()
-          yield* startSenses([chatSense(vigilBus.incoming, vigilComputer)], vigilInbox)
-
-          yield* novaComputer.setPower(true)
-          yield* novaComputer.discover("chat")
-          yield* vigilComputer.setPower(true)
-          yield* vigilComputer.discover("chat")
+          yield* startSenses([chatSense(vigilBus.incoming, availabilityOf(vigilComputer))], vigilInbox)
 
           const novaChat = makeChatApp({ bus: novaBus, from: "Nova", limits: makeLimits({}) })
           const send = novaChat.tools.find((tool) => tool.name === "chat.send")
           if (send === undefined) throw new Error("chat.send is missing")
-          yield* send.handler(
-            { text: "is anyone out there?" },
-            { at: { beat: 1, day: "2026-12-19", wall: "2026-12-19T12:00:00.000Z" } },
-          )
+          yield* send.handler({ text: "is anyone out there?" }, { at: AT })
 
-          return yield* vigilInbox.take()
+          return yield* nextInput(vigilInbox)
         }),
       ),
     )

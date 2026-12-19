@@ -1,7 +1,7 @@
 import { Effect, Stream, type Scope } from "effect"
-import type { Computer } from "../world/computer"
 import type { BusMessage } from "../world/chat"
 import type { OrderStatusChange } from "../world/orders"
+import type { ComputerAvailability } from "../computer/computer"
 import type { Inbox } from "./inbox"
 import type { InputJudgment, Subconscious } from "./subconscious"
 
@@ -19,12 +19,6 @@ import type { InputJudgment, Subconscious } from "./subconscious"
  */
 export type SenseName = "chat" | "order-status" | (string & {})
 
-/** What a sense may ask the computer: can I hear this app right now? */
-export interface ComputerAvailability {
-  readonly appAvailable: Computer["appAvailable"]
-  readonly notificationsEnabled: Computer["notificationsEnabled"]
-}
-
 /** One thing one sense perceived, ready for the inbox. */
 export interface PerceivedInput {
   readonly sense: SenseName
@@ -36,9 +30,6 @@ export interface Sense {
   readonly name: SenseName
   readonly inputs: Stream.Stream<PerceivedInput>
 }
-
-/** How a perceived input is lived: as text, not as harness metadata. */
-export const perceivedText = (input: PerceivedInput): string => input.text
 
 export const chatInput = (message: BusMessage): PerceivedInput => ({
   sense: "chat",

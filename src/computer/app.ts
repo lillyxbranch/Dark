@@ -1,4 +1,5 @@
 import type { Effect } from "effect"
+import { asBoolean, asNumber, asRecord, asText } from "../shared/read"
 
 /**
  * The computer's apps are Vigil's hands: the only way it acts on the world.
@@ -93,38 +94,27 @@ export const ok = (content: string): ToolResult => ({ content })
 export const refuse = (content: string): ToolResult => ({ content, isError: true })
 
 /** Read a tool's arguments defensively: a model may hand us anything. */
-export const asRecord = (input: unknown): Record<string, unknown> =>
-  typeof input === "object" && input !== null && !Array.isArray(input)
-    ? (input as Record<string, unknown>)
-    : {}
+export { asRecord }
 
 /** A non-empty trimmed string argument, or undefined. */
-export const textField = (input: unknown, name: string): string | undefined => {
-  const value = asRecord(input)[name]
-  if (typeof value !== "string") return undefined
-  const trimmed = value.trim()
-  return trimmed.length === 0 ? undefined : trimmed
-}
+export const textField = (input: unknown, name: string): string | undefined =>
+  asText(asRecord(input)?.[name])
 
 /** A string argument kept exactly as given (whitespace matters in prose), if it is not blank. */
 export const contentField = (input: unknown, name: string): string | undefined => {
-  const value = asRecord(input)[name]
+  const value = asRecord(input)?.[name]
   return typeof value === "string" && value.trim().length > 0 ? value : undefined
 }
 
-export const numberField = (input: unknown, name: string): number | undefined => {
-  const value = asRecord(input)[name]
-  return typeof value === "number" && Number.isFinite(value) ? value : undefined
-}
+export const numberField = (input: unknown, name: string): number | undefined =>
+  asNumber(asRecord(input)?.[name])
 
-export const booleanField = (input: unknown, name: string): boolean | undefined => {
-  const value = asRecord(input)[name]
-  return typeof value === "boolean" ? value : undefined
-}
+export const booleanField = (input: unknown, name: string): boolean | undefined =>
+  asBoolean(asRecord(input)?.[name])
 
 /** A string list argument (or a single string, read as a list of one). */
 export const stringListField = (input: unknown, name: string): string[] | undefined => {
-  const value = asRecord(input)[name]
+  const value = asRecord(input)?.[name]
   if (typeof value === "string") return value.trim().length === 0 ? [] : [value.trim()]
   if (!Array.isArray(value)) return undefined
   return value.filter((item): item is string => typeof item === "string").map((item) => item.trim())

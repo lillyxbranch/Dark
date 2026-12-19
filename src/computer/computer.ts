@@ -4,6 +4,7 @@ import {
   describeApp,
   ok,
   refuse,
+  textField,
   type App,
   type CallRecord,
   type ToolContext,
@@ -16,10 +17,11 @@ import {
  * The computer: one machine, its apps, and what of it I have discovered.
  *
  * At boot it is off and the only interface is its power toggle. Powering it on
- * reveals the installed apps and registers their tools; powering it off takes
- * the tools away without unlearning them. Access and notifications are mine to
- * toggle once it is on. Every call - taken or refused - is reported, and a call
- * is interrupted the moment it is cancelled.
+ * makes the machine's own controls reachable - nothing else: each app is
+ * opened by name, one at a time, and only then registers its tools. Powering it
+ * off takes the tools away without unlearning them. Access and notifications
+ * are mine to toggle once it is on. Every call - taken or refused - is
+ * reported, and a call is interrupted the moment it is cancelled.
  */
 
 export interface ComputerCall {
@@ -60,6 +62,24 @@ export interface ComputerOptions {
   readonly onCall?: (record: CallRecord) => void
 }
 
+/**
+ * What a sense may ask the computer: can I hear this app right now?
+ *
+ * The port is deliberately this small - a sense needs availability, nothing
+ * else of the machine - so a test or another body can provide it without
+ * pretending to be a whole computer.
+ */
+export interface ComputerAvailability {
+  readonly appAvailable: (app: string) => Effect.Effect<boolean>
+  readonly notificationsEnabled: () => Effect.Effect<boolean>
+}
+
+/** The availability a real computer answers: powered on, app opened, notifications on. */
+export const availabilityOf = (computer: Computer): ComputerAvailability => ({
+  appAvailable: (app) => Effect.sync(() => computer.power() && computer.discovered().includes(app)),
+  notificationsEnabled: () => Effect.sync(() => computer.notifications()),
+})
+
 export const makeComputer = (options: ComputerOptions = {}): Computer => {
   // Mutable: a part may bring an app into the body, or take it away, while I live.
   const apps: App[] = [...(options.apps ?? [])]
@@ -80,11 +100,30 @@ export const makeComputer = (options: ComputerOptions = {}): Computer => {
         if (on === powered) return refuse(powered ? "The computer is already on." : "The computer is already off.")
         powered = on
         revision += 1
-        if (on) {
-          for (const app of apps) discovered.add(app.name)
-          return ok(`The computer hums to life. I can see: ${apps.map((app) => app.name).join(", ")}.`)
-        }
-        return ok("The screen goes dark.")
+        return ok(on ? "The computer hums to life." : "The screen goes dark.")
+      }),
+  }
+
+  /**
+   * Discovery is one app at a time: the machine has apps installed, but I only
+   * learn one by opening it - and only while the computer is on. There is no
+   * list of what exists: opening a name that is not there is how I find out.
+   */
+  const openTool: ToolDefinition = {
+    name: "computer.open",
+    description: "Open one of the computer's apps by name. Its tools exist from then on.",
+    fields: [{ name: "app", type: "string", description: "Which app to open.", required: true }],
+    handler: (input) =>
+      Effect.sync(() => {
+        const name = textField(input, "app")
+        if (name === undefined) return refuse("I need an app's name to open it.")
+        if (!powered) return refuse("The computer is off.")
+        const app = apps.find((candidate) => candidate.name === name)
+        if (app === undefined) return refuse(`There is no app named "${name}".`)
+        if (discovered.has(name)) return ok(`${name} is already open.`)
+        discovered.add(name)
+        revision += 1
+        return ok(`${name} opens: ${app.summary}.`)
       }),
   }
 
@@ -120,7 +159,7 @@ export const makeComputer = (options: ComputerOptions = {}): Computer => {
   const all = (): ToolDefinition[] => {
     const registered: ToolDefinition[] = [powerTool]
     if (!powered) return registered
-    registered.push(accessTool, notificationsTool, helpTool)
+    registered.push(accessTool, notificationsTool, openTool, helpTool)
     for (const app of apps) {
       if (discovered.has(app.name)) registered.push(...app.tools)
     }
@@ -154,6 +193,8 @@ export const makeComputer = (options: ComputerOptions = {}): Computer => {
     const known = apps.filter((app) => discovered.has(app.name))
     if (known.length > 0) {
       lines.push("Its apps:", ...known.map((app) => `- ${app.name}: ${app.summary}`))
+    } else {
+      lines.push("Nothing is open yet.")
     }
     lines.push(`Notifications are ${notifications ? "on" : "off"}.`)
     const capacity = known.flatMap((app) => (app.capacity === undefined ? [] : [app.capacity(at)]))
@@ -173,7 +214,6 @@ export const makeComputer = (options: ComputerOptions = {}): Computer => {
     attach: (app) => {
       if (apps.some((candidate) => candidate.name === app.name)) return
       apps.push(app)
-      if (powered) discovered.add(app.name)
       revision += 1
     },
 

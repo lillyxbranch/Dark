@@ -1,9 +1,12 @@
 import { Deferred, Effect, Ref } from "effect"
 import type { Computer } from "../computer/computer"
 import type { WorldTime } from "../computer/app"
+import { asNumber, asRecord, asText } from "../shared/read"
+import { clamp } from "../shared/text"
 import {
   TickError,
   type RestInput,
+  type TickTool,
   type TickTools,
   type ToolCall,
   type ToolExecute,
@@ -18,12 +21,6 @@ export const restTool: ToolSpec = {
   name: REST_TOOL_NAME,
   description:
     "End this turn of your life. Record what happened in your journal, leave a note to your future self and say what you will focus on next.",
-}
-
-/** Any tool a turn may also use beyond rest: its description and behaviour. */
-export interface TickTool {
-  readonly spec: ToolSpec
-  readonly execute: ToolExecute
 }
 
 /** Everything one bounded turn is made of. */
@@ -46,17 +43,9 @@ export interface TickToolsOptions {
 /** Where rest's note to the future self lands in semantic memory. */
 export const SELF_NOTE_SUBJECT = "note to my future self"
 
-const clamp = (value: number, min: number, max: number): number => Math.min(max, Math.max(min, value))
-
-const asText = (value: unknown): string | undefined =>
-  typeof value === "string" && value.trim().length > 0 ? value.trim() : undefined
-
-const asNumber = (value: unknown): number | undefined =>
-  typeof value === "number" && Number.isFinite(value) ? value : undefined
-
 /** Read rest's arguments defensively: a model may hand us anything. */
 export const parseRestInput = (input: unknown): RestInput => {
-  const record = typeof input === "object" && input !== null ? (input as Record<string, unknown>) : {}
+  const record = asRecord(input) ?? {}
   const journal = asText(record.journal)
   const note = asText(record.note)
   const focus = asText(record.focus)
