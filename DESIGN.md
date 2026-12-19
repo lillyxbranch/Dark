@@ -28,12 +28,15 @@ truth.
    beliefs, skills, self-model and attached parts - not in the model.
 7. **The world is closed and small.** Vigil's power to act is exactly the
    computer's apps; its power to grow is exactly the parts the world delivers.
+8. **Discovery over specification.** It learns its world by living in it. The
+   room's limits are facts, not rules, and nothing is explained that can be found.
 
 ---
 
 ## Stack
 
-- **Runtime:** Bun 1.4.x, TypeScript.
+- **Runtime:** Bun 1.4.x, TypeScript. In v0.1 Vigil runs as a plain Bun process
+  (`bun run vigil`); containerization is a later hardening step.
 - **Concurrency:** Effect v4 (`effect@4.1.0` - the version `@opencode/sdk` itself
   depends on; never upgraded independently of the SDK), `@effect/platform-bun`
   (`BunServices.layer`, `BunRuntime.runMain`). `@effect/sql-sqlite-bun` may sit
@@ -53,28 +56,30 @@ truth.
 | Memory | `bun:sqlite` (WAL, transactions, prepared statements, FTS5, `loadExtension()` for sqlite-vec, JS-defined SQL functions, update hooks) |
 | Files, logs, world volume | `Bun.file`, `Bun.write`, `FileSink` for incremental appends |
 | Log format | `Bun.JSONL` (native streaming JSONL parser) |
-| Sleep jobs | `Bun.cron("@daily", handler)` in-process (no cron daemon needed in the container) |
+| Sleep jobs | `Bun.cron("@daily", handler)` in-process (no cron daemon needed) |
 | Chat transport | `Bun.serve` WebSockets with native pub/sub (multi-room, later); loopback in v0.1 |
 | Tests | `bun test` (Jest-compatible, TS native, `TestClock` for the heartbeat) |
 | Dev | `bun --watch` / `bun --hot` |
-| Container image | `bun build --compile` single-file executable (`--target=bun-linux-x64`, `--trim`) |
+| Single binary (later) | `bun build --compile` (`--target=bun-linux-x64`, `--trim`) when rooms get containerized |
 | Config | automatic `.env` loading (`Bun.env`) |
 
 ---
 
 ## The world: Dark
 
-- **A room is a container.** Rooms are isolated from each other. The world's
-  capacity is configuration (the owner's example is 100 rooms); development runs
-  2-3 rooms - scale is never pretend-tested.
+- **A room is a running Vigil instance.** In v0.1 rooms are plain Bun processes
+  (world = directories); later each room can become a container. Rooms are
+  isolated from each other. The world's capacity is configuration (the owner's
+  example is 100 rooms); development runs 2-3 rooms - scale is never
+  pretend-tested.
 - **One Vigil per room**, each room with one computer.
 - **The computer is the whole external world**: a calculator, a chat, notes and
   an Amazon app. Nothing else. Notifications are **off by default**.
 - **Vigil decides** whether it accesses the computer at all, and whether
   notifications are on.
 - **Chat is the only room-to-room channel.** Rooms share nothing else.
-- **No internet for Vigil**: container egress is allowed only to the SubQ API
-  (the harness's inference) plus DNS. The agent has no web sense or actuator.
+- **No internet for Vigil**: container egress (when containerized) is allowed
+  only to the SubQ API plus DNS, and the agent has no web sense or actuator.
 - **The operator** watches CLI logs and may leave notes in the room's one-way
   inbox. There is no chat with the operator.
 
@@ -90,33 +95,46 @@ world/
 
 ## Time and age
 
+Time is intrinsic perception, never discovered: every tick carries it.
+
 - **World clock**: discrete beats owned by the operator; pausable and
   fast-forwardable.
 - **Local clock**: per room, one beat per tick - what Vigil perceives. Day pages
   roll over by local beats, not midnight.
 - **Age** has two numbers: *existed* (world beats since birth) and *lived* (ticks
-  actually experienced). Their difference is **lost time** (faints, pauses): "I am
-  1,000 beats old but have lived 700 of them."
-- Stored in a `life` record (`born_at`, `world_beats`, `lived_ticks`, `faints`,
-  `boots`) and shown in the prompt.
+  actually experienced). Their difference is **lost time** (restarts, pauses): "I
+  am 1,000 beats old but have lived 700 of them."
+- Stored in a `life` record (`born_at`, `world_beats`, `lived_ticks`, `boots`) and
+  shown in every moment.
 
 ---
 
-## Fainting
+## Progressive disclosure
 
-Resource limits are part of Vigil's life, not a silent crash. State machine:
-**awake → strained → faint → waking → awake**.
+Vigil is born knowing almost nothing, and the world reveals itself through use.
 
-- **Swoon (the designed faint):** when the soft budget or memory pressure is
-  exhausted (or the operator pauses the room), the harness interrupts at the
-  next safe boundary, writes a **blackout record** (last thought, reason,
-  timestamp) and suspends ticks. After a recovery period - exponential on
-  repeated faints - it resumes with a **dazed waking tick**: a faint episode,
-  negative valence, low energy.
-- **Death (OOM kill):** SIGKILL cannot be caught, so a real OOM is detected at
-  the next boot (no clean-shutdown marker + heartbeat gap) and treated as a
-  violent event - never as the normal faint.
-- Per-room caps: memory, CPU, pids, volume quota.
+- **t=0** is a birth certificate, not a dossier:
+
+  ```
+  You are Vigil.
+
+  ## Your room
+  You live in a small sealed room. There is no way out of it.
+  There is a computer in front of you. It is off.
+  ```
+
+- **Proprioception (always known):** its active parts - the working senses and
+  actuators - are its body; its drives are felt each tick; its memory is its own;
+  time, date and age are intrinsic.
+- **Discovery (learned):** everything external - what apps the computer has,
+  what each app can do, what its inventory holds, what other rooms exist. Apps
+  register as tools only when discovered; the `## Your computer` section is
+  rendered from discovered state held in memory, not from code constants. Each
+  app has `help` for details on demand.
+- **The only interface at boot** is the physical one: `computer` - power on/off
+  (and later access/notifications toggles).
+- The sealed-room fact is stated as physics, not prohibition - and it is true:
+  there is no actuator that leads out.
 
 ---
 
@@ -135,7 +153,8 @@ The **Vigil plugin** (`@opencode/plugin`, server part, id `vigil`) is the harnes
 - **Actuators** are the computer's apps registered as tools via
   `ctx.tool.transform((editor) => editor.add({ name, description, input, execute }))`
   - namespaced (`calculator`, `notes`, `chat`, `amazon`, `computer`), with JSON
-  Schema inputs, progress updates and `context.signal` cancellation.
+  Schema inputs, progress updates and `context.signal` cancellation. Tools are
+  added and `ctx.tool.reload()`ed as they are discovered.
 - **Working memory** is injected into each model call through the
   `session.hook("context", ...)` hook (push the moment/drives/threads/recall block
   into the system prompt) instead of concatenating one giant prompt string.
@@ -152,7 +171,7 @@ The **Vigil plugin** (`@opencode/plugin`, server part, id `vigil`) is the harnes
 the clock (world beat + local beat).
 
 **Actuators:** calculator, chat send, notes (read / write / append / list),
-Amazon, computer toggles (access, notifications), memory writes.
+Amazon, computer toggles (power, access, notifications), memory writes.
 
 **No shell. No arbitrary file access.** Vigil's hands are the apps.
 
@@ -160,7 +179,19 @@ Amazon, computer toggles (access, notifications), memory writes.
 
 ## Parts: the Amazon pipeline
 
-Vigil cannot rewrite itself and has no shell. It grows by ordering parts.
+Vigil cannot rewrite itself and has no shell. It grows by ordering parts. There
+are exactly **three part categories** in v0.1:
+
+| Category | What it changes |
+|---|---|
+| `Sense` | what Vigil can perceive - a new input source feeding the inbox |
+| `Actuator` | what Vigil can do - a new tool in its hands |
+| `PromptSection` | how its moment is assembled - a new section of working memory |
+
+What it can change in its body: order parts, cancel orders, leave feedback,
+activate or deactivate delivered parts, and revise its self-model (append-only).
+It cannot change the core (tick loop, drives, memory engine, prompt assembly) or
+another room's anything.
 
 - **Order file** - `<order-id>.json`, written atomically by the Amazon actuator:
 
@@ -190,6 +221,19 @@ Vigil cannot rewrite itself and has no shell. It grows by ordering parts.
 - **Amazon app API**: `request(spec)` (rate-limited, e.g. 3/day, max 5 pending),
   `orders(filter)`, `cancel(order_id)`, `inventory()`, `activate(part_id)`,
   `deactivate(part_id)`, `feedback(part_id, works, note)`.
+- **Admissibility** (a law of the world, not a posted rule): a part may bring the
+  world in, extend action through the existing affordances, or add a prompt
+  section. It may never grant a way out - shell/process execution, network
+  access, filesystem access beyond its volume, host access, other rooms except
+  through chat, or changes to the core.
+  - When the confinement is genuinely enforceable by the harness, an order may
+    be fulfilled in a confined form.
+  - Otherwise it is rejected; the status file carries one terse factual line
+    ("cannot be built within the room").
+  - No policy text is shown in the Amazon app: the wall is discovered.
+  - Independently, the loader enforces an import allowlist: a part may import
+    only harness SDK modules - never `bun`, `node:fs`, `node:child_process`,
+    `node:net`, etc.
 - **Builder side** in v0.1: the operator and the implementer agent, working from
   the order files (optionally one ticket per order). An automated builder agent
   can replace them later.
@@ -221,8 +265,7 @@ senses ─► inbox ─► ┌───────────── tick loop 
   `rest` tool (journal, self-note, focus).
 - `BunRuntime.runMain` maps SIGINT to interruption and runs finalizers - graceful
   shutdown for free.
-- A daily token budget is felt through the energy drive; it throttles itself
-  (see *Fainting* for what happens past the soft limit).
+- A daily token budget is felt through the energy drive; it throttles itself.
 
 ### Drives and valence (limbic)
 
@@ -230,9 +273,9 @@ Five drives as levels `0..1` that drift upward with time and drop when satisfied
 
 | Drive | Satisfied by |
 |---|---|
-| survival | keeping process/data healthy, staying inside the room's limits |
+| survival | keeping process/data healthy, respecting the room's limits |
 | energy | staying within the token/compute budget |
-| curiosity | novelty, exploration |
+| curiosity | novelty, exploration, discovery |
 | coherence | consolidating and protecting memory |
 | social | connection to other Vigils through chat |
 
@@ -291,7 +334,7 @@ links(from_id, to_id, rel)                   -- associations between any memorie
 days(day PK, page, episode_count, consolidated_at)
 threads(id, title, status, summary, last_touched)   -- open loops
 parts(part_id, active, activated_at)         -- attached body parts
-life(born_at, world_beats, lived_ticks, faints, boots)  -- age
+life(born_at, world_beats, lived_ticks, boots)      -- age
 -- plus FTS5 tables and sqlite-vec virtual tables for hybrid recall
 ```
 
@@ -354,8 +397,8 @@ reflection, rehearsal, pruning.
 
 ## Bootstrap (t = 0)
 
-- Identity card: name, what it is, the room and computer it lives in, drive
-  levels.
+- Identity card: "You are Vigil." - plus the room as it can perceive it (sealed,
+  with a computer that is off) and drive levels.
 - Empty memory.
 - Zero goals - its first tick must write its own goals.
 - It knows an operator observes its logs and may leave notes; the operator is
@@ -376,7 +419,10 @@ reflection, rehearsal, pruning.
 ## Open implementation details
 
 - Exact tick prompt text.
-- The `Sense` / `Actuator` / `PromptSection` TypeScript interfaces.
+- The `Sense` / `Actuator` / `PromptSection` TypeScript interfaces (proposed:
+  `Sense.start(emit)/stop`, `Actuator.invoke(input, context)`,
+  `PromptSection.key/order/render(state)`), plus a `discovered` notion for
+  progressive disclosure.
 - Part manifest schema and the order/status JSON validation.
 - Project layout (proposed: `src/main.ts`, `src/plugin/vigil.ts`, `src/memory/*`,
   `src/world/*`, `src/brain/*`, `src/models/*`, `src/self/*`, `test/`).
