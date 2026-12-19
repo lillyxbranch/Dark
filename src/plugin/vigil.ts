@@ -1,9 +1,19 @@
 import { Plugin, Tool } from "@opencode/plugin/effect"
-import { Cause, Deferred, type Duration, Effect, Ref, Schema, type Scope, Stream } from "effect"
+import { Cause, Clock, Deferred, Effect, Queue, Ref, Schema, type Scope, Stream } from "effect"
 import { join } from "node:path"
-import { heartbeat } from "../brain/heartbeat"
+import {
+  type Breath,
+  type BreathConfig,
+  decodeBreath,
+  defaultBreathConfig,
+  encodeBreath,
+  energyNeedOf,
+  energyOf,
+  restoreBreath,
+} from "../brain/breathing"
+import { dayOf, heartbeat, type Wake } from "../brain/heartbeat"
 import { momentAt } from "../brain/moment"
-import { TickError, type Clock, type Model, type ToolExecute, type World } from "../brain/ports"
+import { TickError, type Clock as WorldClock, type Model, type ToolExecute, type World } from "../brain/ports"
 import { defaultTickLimits, runTick, type TickLimits } from "../brain/tick"
 import { REST_TOOL_NAME, restTool } from "../brain/tools"
 import type { EventLog } from "../logging/event-log"
@@ -16,15 +26,20 @@ import { SELF_TOOL_NAME, selfTool } from "../self/tool"
 /** The one plugin a Vigil boots with. */
 export const VIGIL_PLUGIN_ID = "vigil"
 
-/** How long between heartbeats when nothing adapts it yet. */
-export const HEARTBEAT_INTERVAL = "60 seconds" satisfies Duration.Input
+/** How many inputs may wait in front of a tick: the inbox is bounded. */
+export const INBOX_CAPACITY = 256
+
+/** Where the breath is kept in the mind, so a restart resumes the rhythm. */
+export const BREATH_STATE_KEY = "breath"
 
 export interface VigilPluginOptions {
   /** The mind to live in; defaults to `vigil.db` in the room directory. */
   readonly memory?: Memory
   readonly databaseFile?: string
-  /** Fixed heartbeat interval in v0.1; the adaptive one arrives later. */
-  readonly interval?: Duration.Input
+  /** The rhythm's shape; defaults to the adaptive heartbeat's own. */
+  readonly breath?: Partial<BreathConfig>
+  /** The inbox senses push into; defaults to a bounded queue owned by the plugin. */
+  readonly inbox?: Queue.Queue<string>
   readonly limits?: TickLimits
 }
 
@@ -108,7 +123,7 @@ export const makeVigilPlugin = (log: EventLog, options: VigilPluginOptions = {})
           onRevise: (revision) => log.emit(selfRevisedEvent(revision)),
         })
 
-        const clock: Clock = { now: () => Effect.sync(() => new Date()) }
+        const clock: WorldClock = { now: () => Effect.sync(() => new Date()) }
 
         // One room, one local clock: every tick advances it by one beat.
         const beats = yield* Ref.make(0)
@@ -256,13 +271,35 @@ export const makeVigilPlugin = (log: EventLog, options: VigilPluginOptions = {})
             }),
         }
 
-        const tick = runTick({}, { model, memory, world, clock, self }, options.limits ?? defaultTickLimits).pipe(
-          Effect.tap((outcome) =>
-            Effect.sync(() =>
+        // The rhythm of this life: restored from the mind so a restart resumes
+        // breathing where it stopped, and saved again after every change.
+        const breathConfig: BreathConfig = { ...defaultBreathConfig, ...options.breath }
+        const breath = yield* Ref.make(
+          restoreBreath(
+            decodeBreath(memory.readState(BREATH_STATE_KEY)),
+            dayOf(yield* clock.now()),
+            breathConfig,
+          ),
+        )
+        // Senses push in here; the heartbeat drains it into the next tick.
+        const inbox = options.inbox ?? (yield* Queue.bounded<string>(INBOX_CAPACITY))
+
+        const tick = (wake: Wake) =>
+          Effect.gen(function* () {
+            const energy = energyNeedOf(yield* Ref.get(breath), breathConfig)
+            const outcome = yield* runTick(
+              { inbox: wake.input, energy },
+              { model, memory, world, clock, self },
+              options.limits ?? defaultTickLimits,
+            )
+            yield* Effect.sync(() =>
               log.emit({
                 type: "vigil.tick",
                 source: "vigil",
                 data: {
+                  waitedMs: wake.waitedMs,
+                  input: wake.input.length,
+                  energy,
                   toolCalls: outcome.toolCalls,
                   drives: outcome.drives,
                   episode: outcome.episode?.id ?? null,
@@ -270,12 +307,14 @@ export const makeVigilPlugin = (log: EventLog, options: VigilPluginOptions = {})
                   thread: outcome.thread?.id ?? null,
                 },
               }),
-            ),
-          ),
-        )
+            )
+          })
 
         yield* heartbeat({
-          interval: options.interval ?? HEARTBEAT_INTERVAL,
+          breath,
+          inbox,
+          config: breathConfig,
+          day: Effect.map(clock.now(), dayOf),
           tick,
           onError: (cause) =>
             Effect.sync(() =>
@@ -285,6 +324,15 @@ export const makeVigilPlugin = (log: EventLog, options: VigilPluginOptions = {})
                 data: { cause: Cause.pretty(cause) },
               }),
             ),
+          onBreath: (next: Breath) =>
+            Effect.sync(() => {
+              memory.writeState(BREATH_STATE_KEY, encodeBreath(next))
+              log.emit({
+                type: "vigil.breath",
+                source: "vigil",
+                data: { ...next, energy: energyOf(next, breathConfig) },
+              })
+            }),
         }).pipe(Effect.forkScoped)
 
         yield* Effect.sync(() => log.emit({ type: "vigil.ready", source: "vigil", data: {} }))

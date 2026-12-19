@@ -112,6 +112,14 @@ const migrations: readonly (readonly string[])[] = [
        updated_at TEXT NOT NULL
      )`,
   ],
+  // v6: harness state - small facts the harness keeps between lives (the breath).
+  [
+    `CREATE TABLE harness_state (
+       key TEXT PRIMARY KEY,
+       value TEXT NOT NULL,
+       updated_at TEXT NOT NULL
+     )`,
+  ],
 ]
 
 /** Open (or create) a memory database and bring its schema up to date. */
