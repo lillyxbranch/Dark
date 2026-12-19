@@ -1,0 +1,109 @@
+import { Database } from "bun:sqlite"
+
+/**
+ * Schema migrations, keyed by the version they bring the database to.
+ *
+ * `PRAGMA user_version` records which migration ran last, so an existing
+ * memory file upgrades in place and a fresh one starts at the newest shape.
+ */
+const migrations: readonly (readonly string[])[] = [
+  // v1: the episodic journal, with FTS5 keyword index.
+  [
+    `CREATE TABLE episodes (
+       id INTEGER PRIMARY KEY,
+       ts TEXT NOT NULL,
+       day TEXT NOT NULL,
+       kind TEXT NOT NULL,
+       summary TEXT NOT NULL,
+       detail TEXT NOT NULL DEFAULT '',
+       embedding BLOB,
+       importance REAL NOT NULL,
+       valence REAL NOT NULL,
+       strength REAL NOT NULL,
+       access_count INTEGER NOT NULL DEFAULT 0,
+       last_access TEXT NOT NULL
+     )`,
+    `CREATE INDEX episodes_day ON episodes(day)`,
+    `CREATE VIRTUAL TABLE episodes_fts USING fts5(
+       summary, detail,
+       content='episodes', content_rowid='id', tokenize='unicode61'
+     )`,
+    `CREATE TRIGGER episodes_ai AFTER INSERT ON episodes BEGIN
+       INSERT INTO episodes_fts(rowid, summary, detail) VALUES (new.id, new.summary, new.detail);
+     END`,
+    `CREATE TRIGGER episodes_ad AFTER DELETE ON episodes BEGIN
+       INSERT INTO episodes_fts(episodes_fts, rowid, summary, detail)
+       VALUES ('delete', old.id, old.summary, old.detail);
+     END`,
+    `CREATE TRIGGER episodes_au AFTER UPDATE ON episodes BEGIN
+       INSERT INTO episodes_fts(episodes_fts, rowid, summary, detail)
+       VALUES ('delete', old.id, old.summary, old.detail);
+       INSERT INTO episodes_fts(rowid, summary, detail) VALUES (new.id, new.summary, new.detail);
+     END`,
+  ],
+  // v2: semantic notes (versioned beliefs), links between memories, FTS5 index.
+  [
+    `CREATE TABLE notes (
+       id INTEGER PRIMARY KEY,
+       created TEXT NOT NULL,
+       updated TEXT NOT NULL,
+       kind TEXT NOT NULL,
+       subject TEXT NOT NULL,
+       text TEXT NOT NULL,
+       embedding BLOB,
+       strength REAL NOT NULL,
+       valid_from TEXT NOT NULL,
+       valid_to TEXT,
+       source_ids TEXT NOT NULL DEFAULT '[]',
+       access_count INTEGER NOT NULL DEFAULT 0,
+       last_access TEXT NOT NULL
+     )`,
+    `CREATE INDEX notes_subject ON notes(kind, subject)`,
+    `CREATE INDEX notes_current ON notes(valid_to)`,
+    `CREATE VIRTUAL TABLE notes_fts USING fts5(
+       subject, text,
+       content='notes', content_rowid='id', tokenize='unicode61'
+     )`,
+    `CREATE TRIGGER notes_ai AFTER INSERT ON notes BEGIN
+       INSERT INTO notes_fts(rowid, subject, text) VALUES (new.id, new.subject, new.text);
+     END`,
+    `CREATE TRIGGER notes_ad AFTER DELETE ON notes BEGIN
+       INSERT INTO notes_fts(notes_fts, rowid, subject, text) VALUES ('delete', old.id, old.subject, old.text);
+     END`,
+    `CREATE TRIGGER notes_au AFTER UPDATE ON notes BEGIN
+       INSERT INTO notes_fts(notes_fts, rowid, subject, text) VALUES ('delete', old.id, old.subject, old.text);
+       INSERT INTO notes_fts(rowid, subject, text) VALUES (new.id, new.subject, new.text);
+     END`,
+    `CREATE TABLE links (
+       from_id TEXT NOT NULL,
+       to_id TEXT NOT NULL,
+       rel TEXT NOT NULL,
+       created TEXT NOT NULL,
+       PRIMARY KEY (from_id, to_id, rel)
+     )`,
+    `CREATE INDEX links_to ON links(to_id)`,
+  ],
+]
+
+/** Open (or create) a memory database and bring its schema up to date. */
+export const openMemoryDatabase = (filename: string): Database => {
+  const db = new Database(filename, { strict: true })
+  // WAL keeps readers and the writer from blocking each other; NORMAL is the
+  // right durability trade for a mind that can lose one tick on power loss.
+  db.run("PRAGMA journal_mode = WAL")
+  db.run("PRAGMA synchronous = NORMAL")
+  migrate(db)
+  return db
+}
+
+const migrate = (db: Database): void => {
+  const row = db.query("PRAGMA user_version").get() as { user_version: number } | null
+  const current = row?.user_version ?? 0
+  for (let version = current; version < migrations.length; version++) {
+    const statements = migrations[version] ?? []
+    db.transaction(() => {
+      for (const statement of statements) db.run(statement)
+      db.run(`PRAGMA user_version = ${version + 1}`)
+    })()
+  }
+}
