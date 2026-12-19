@@ -6,6 +6,7 @@
   "description": "Vigil - a continuously living autonomous agent harness built on OpenCode.",
   "scripts": {
     "vigil": "bun run src/main.ts",
+    "build": "bun build --compile --outfile dist/vigil src/main.ts",
     "test": "bun test",
     "typecheck": "bunx tsc --noEmit"
   },

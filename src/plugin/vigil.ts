@@ -63,7 +63,7 @@ export interface VigilPluginOptions {
   readonly limits?: TickLimits
   /** Where sleep jobs are placed; defaults to the in-process Bun.cron. */
   readonly cron?: Cron
-  /** This room's name in the world; defaults to the directory's name. */
+  /** This room's id and name in the world; defaults to the directory's name. */
   readonly roomId?: string
   /** Where the world volume lives; defaults to `world/` in the room directory. */
   readonly worldDir?: string
@@ -115,7 +115,11 @@ export const makeVigilPlugin = (log: EventLog, options: VigilPluginOptions = {})
           log.emit({
             type: "vigil.boot",
             source: "vigil",
-            data: { location: ctx.location.directory, project: ctx.location.project.canonical },
+            data: {
+              location: ctx.location.directory,
+              project: ctx.location.project.canonical,
+              ...(options.roomId === undefined ? {} : { room: options.roomId }),
+            },
           }),
         )
         yield* Effect.sync(() =>
