@@ -1,29 +1,26 @@
-import { Model, Provider } from "@opencode/plugin/effect"
-import type { Effect } from "effect"
-
 /**
  * Vigil's models, pinned here as facts about Vigil.
  *
- * Every model call in the harness goes through the `subq-alt` provider: the
- * tick reasons with Savant and cheap judgments use Snap. Both are passed
- * explicitly by the code that needs them - never taken from a catalog default,
- * and never `subq/...` or `opencode/...`.
+ * Every model call in the harness goes to the SubQ API directly - there is no
+ * agent framework in between: the tick reasons with Savant and the
+ * subconscious's cheap judgments use Snap. The IDs are code constants, never
+ * taken from configuration, and the API key comes from the environment.
  */
-const subq = (id: string): Model.Ref => ({
-  providerID: Provider.ID.make("subq-alt"),
-  id: Model.ID.make(id),
-})
+
+/** Where every SubQ call goes: the API's base URL. */
+export const SUBQ_BASE_URL = "https://api.subq.ai/v1"
 
 /** The tick's reasoning model. */
-export const SAVANT = subq("subq-savant-1.4")
+export const SAVANT_MODEL = "subq-savant-1.4"
 
 /** The subconscious decision model, for cheap per-input judgments. */
-export const SNAP = subq("subq-snap-1.3")
+export const SNAP_MODEL = "subq-snap-1.3"
 
-export const SAVANT_ID = `${String(SAVANT.providerID)}/${String(SAVANT.id)}`
-export const SNAP_ID = `${String(SNAP.providerID)}/${String(SNAP.id)}`
+/** The environment variable holding the API key (never committed). */
+export const SUBQ_API_KEY_ENV = "SUBQ_API_KEY_ALT"
 
-/** Select the tick's model on Vigil's session, whatever configuration says. */
-export const pinVigilModel = <E>(
-  select: (model: Model.Ref) => Effect.Effect<void, E>,
-): Effect.Effect<void, E> => select(SAVANT)
+/** The key as the environment has it, or undefined when the room has none. */
+export const subqApiKey = (value?: string): string | undefined => {
+  const key = value ?? Bun.env[SUBQ_API_KEY_ENV]
+  return key === undefined || key.length === 0 ? undefined : key
+}

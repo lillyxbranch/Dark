@@ -121,7 +121,7 @@ describe("tick: one bounded turn of Vigil's life", () => {
   })
 
   test("a turn that runs past its time limit is interrupted and fails the tick", async () => {
-    const slow: Model = { turn: () => Effect.sleep("20 minutes") }
+    const slow: Model = { turn: () => Effect.sleep("20 minutes").pipe(Effect.as({})) }
 
     const program = Effect.gen(function* () {
       const fiber = yield* runTick({}, ports(slow)).pipe(Effect.flip, Effect.forkChild)
@@ -145,6 +145,40 @@ describe("tick: one bounded turn of Vigil's life", () => {
     expect(turn?.context).toContain("a knock")
     expect(turn?.tools.specs.map((spec) => spec.name)).toEqual(["rest", "goals", "journal"])
     expect(turn?.prompt).toContain("You wake.")
+  })
+
+  test("the effort the turn is asked for follows what holds me", async () => {
+    const mem = memory()
+
+    // Nothing holds me yet: a routine beat.
+    const routine = scriptedModel({ calls: [rest({})] })
+    await Effect.runPromise(runTick({}, ports(routine, mem)))
+    expect(routine.turns[0]?.reasoningEffort).toBe("low")
+
+    // A thread holds me: ordinary effort.
+    mem.openThread({ title: "watch the door" })
+    const held = scriptedModel({ calls: [rest({})] })
+    await Effect.runPromise(runTick({}, ports(held, mem)))
+    expect(held.turns[0]?.reasoningEffort).toBe("high")
+
+    // A retry of failed work: think harder.
+    const retried = scriptedModel({ calls: [rest({})] })
+    await Effect.runPromise(runTick({ attempt: 2 }, ports(retried, mem)))
+    expect(retried.turns[0]?.reasoningEffort).toBe("max")
+  })
+
+  test("what the turn spent is carried out of the tick", async () => {
+    const spending: Model = {
+      turn: (input) =>
+        Effect.gen(function* () {
+          yield* input.tools.execute(rest({}))
+          return { usage: { input: 12, output: 3, reasoning: 1 } }
+        }),
+    }
+
+    const outcome = await Effect.runPromise(runTick({}, ports(spending)))
+
+    expect(outcome.usage).toEqual({ input: 12, output: 3, reasoning: 1 })
   })
 
   test("rest records the note to the future self and the focus as a thread", async () => {

@@ -18,6 +18,15 @@ export const goalsTool: ToolSpec = {
   name: GOALS_TOOL_NAME,
   description:
     "Look at, add, complete or abandon the goals I carry across ticks. My goals are mine: I write them and I close them.",
+  parameters: {
+    type: "object",
+    properties: {
+      action: { type: "string", enum: ["list", "add", "complete", "abandon"], description: "What to do; defaults to list." },
+      title: { type: "string", description: "The goal's title: its id or its words when closing one." },
+      summary: { type: "string", description: "What the goal is about, when adding it." },
+    },
+    additionalProperties: false,
+  },
 }
 
 /** The mind operations the goals tool needs: the thread list. */

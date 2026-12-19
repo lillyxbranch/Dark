@@ -24,9 +24,10 @@ export const scriptedModel = (...steps: readonly ScriptStep[]): ScriptedModel =>
       Effect.gen(function* () {
         turns.push(input)
         for (const step of steps) {
-          if (!("calls" in step)) return
+          if (!("calls" in step)) return {}
           for (const call of step.calls) yield* input.tools.execute(call)
         }
+        return {}
       }),
   }
 }

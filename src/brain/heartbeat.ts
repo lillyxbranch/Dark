@@ -13,8 +13,12 @@ import type { Inbox } from "./inbox"
 export interface HeartbeatOptions<A = never> {
   /** Time between ticks when nothing arrives, and no breath adapts it. */
   readonly interval: Duration.Input
-  /** One tick of life, with the inputs that woke it (empty on a plain beat). */
-  readonly tick: (input: readonly A[]) => Effect.Effect<void, unknown>
+  /**
+   * One tick of life, with the inputs that woke it (empty on a plain beat).
+   * It may report what it spent (tokens) so the breath is charged the real
+   * amount; returning nothing falls back to `cost`.
+   */
+  readonly tick: (input: readonly A[]) => Effect.Effect<number | void, unknown>
   /**
    * The senses' inbox. When present, arriving input wakes the loop before the
    * interval elapses; every tick drains what is waiting, in order.
@@ -81,13 +85,15 @@ export const heartbeat = <A = never>(options: HeartbeatOptions<A>): Effect.Effec
     const beat = () =>
       Effect.gen(function* () {
         const input = inbox === undefined ? [] : yield* inbox.drain(options.maxInputsPerTick)
-        yield* options.tick(input).pipe(
+        const reported = yield* options.tick(input).pipe(
           Effect.catchCause((cause) => options.onError?.(cause) ?? Effect.void),
         )
-        // Compute was spent even when the tick failed.
+        // Compute was spent even when the tick failed; a tick that measured its
+        // own usage is charged that instead of the nominal cost.
         if (breath !== undefined) {
           const today = yield* day
-          yield* breathe((before) => spend(before, cost, today))
+          const amount = typeof reported === "number" ? reported : cost
+          yield* breathe((before) => spend(before, amount, today))
         }
       })
 

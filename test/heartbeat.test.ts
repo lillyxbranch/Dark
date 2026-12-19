@@ -254,6 +254,31 @@ describe("heartbeat: living on a breath", () => {
     expect(result.energy).toBe(0)
   })
 
+  test("a tick that reports its spend is charged that instead of the nominal cost", async () => {
+    const spent = await Effect.runPromise(
+      Effect.provide(
+        Effect.gen(function* () {
+          const breath = yield* Ref.make(firstBreath(DAY))
+          const fiber = yield* heartbeat({
+            interval: "1 minute",
+            breath,
+            day: Effect.succeed(DAY),
+            cost: 1_000,
+            tick: () => Effect.succeed(250),
+          }).pipe(Effect.forkChild)
+
+          yield* waitFor(Effect.map(Ref.get(breath), (current) => current.spent > 0))
+          const current = yield* Ref.get(breath)
+          yield* Fiber.interrupt(fiber)
+          return current.spent
+        }),
+        TestClock.layer(),
+      ),
+    )
+
+    expect(spent).toBe(250)
+  })
+
   test("every change of breath is handed back, so it can be saved", async () => {
     const result = await Effect.runPromise(
       Effect.provide(

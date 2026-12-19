@@ -35,7 +35,7 @@ export interface ToolContext {
    * a tool that cannot be stopped would keep acting after nobody listens.
    */
   readonly cancel?: Effect.Effect<void>
-  /** Progress for a long call, as the host displays it. */
+  /** Progress for a long call, as the harness displays it. */
   readonly progress?: (update: Readonly<Record<string, unknown>>) => Effect.Effect<void>
 }
 
@@ -54,7 +54,7 @@ export interface CallRecord {
   readonly content: string
 }
 
-/** One argument a tool takes, enough to render help and a host JSON schema. */
+/** One argument a tool takes, enough to render help and a JSON schema. */
 export interface Field {
   readonly name: string
   readonly type: "string" | "number" | "boolean" | "object" | "string[]"
@@ -120,7 +120,7 @@ export const stringListField = (input: unknown, name: string): string[] | undefi
   return value.filter((item): item is string => typeof item === "string").map((item) => item.trim())
 }
 
-/** The JSON schema the host registers for a tool's fields. */
+/** The JSON schema the harness sends for a tool's fields. */
 export const toolJsonSchema = (fields: readonly Field[] = []): Record<string, unknown> => {
   const properties: Record<string, unknown> = {}
   const required: string[] = []

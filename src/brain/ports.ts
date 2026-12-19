@@ -34,7 +34,7 @@ export interface ToolCall {
   readonly input: unknown
   /** Completes when the call is cancelled; a long call is interrupted with it. */
   readonly cancel?: Effect.Effect<void>
-  /** Progress for a long call, as the host displays it. */
+  /** Progress for a long call, as the harness displays it. */
   readonly progress?: (update: Readonly<Record<string, unknown>>) => Effect.Effect<void>
 }
 
@@ -56,10 +56,12 @@ export class TickError extends Data.TaggedError("TickError")<{
 
 export type ToolExecute = (call: ToolCall) => Effect.Effect<ToolOutcome, TickError>
 
-/** A tool as the model sees it; the host owns the real schema and executor. */
+/** A tool as the model sees it: its name, what it does, and the schema of its arguments. */
 export interface ToolSpec {
   readonly name: string
   readonly description: string
+  /** The JSON Schema of the tool's arguments, sent with every request. */
+  readonly parameters: Record<string, unknown>
 }
 
 /**
@@ -95,16 +97,37 @@ export interface TickTools {
   readonly calls: Effect.Effect<number>
 }
 
+/** How hard the harness asks the model to think before it answers. */
+export type ReasoningEffort = "low" | "high" | "max"
+
 /** One bounded agentic turn: the model reasons, calls tools, observes, repeats - until it rests. */
 export interface ModelTurn {
-  /** Working memory, as the host injects it through the session context hook. */
+  /** Working memory, assembled fresh for this tick. */
   readonly context: string
   readonly prompt: string
   readonly tools: TickTools
+  /** Chosen by the harness from what holds me: routine, ordinary, or stuck. */
+  readonly reasoningEffort?: ReasoningEffort
+}
+
+/**
+ * What the model spent on one turn, when the client can measure it: real
+ * token usage replaces the nominal per-tick charge in the energy budget.
+ * Reasoning tokens are billed as output and counted inside `output`.
+ */
+export interface TokenUsage {
+  readonly input: number
+  readonly output: number
+  readonly reasoning?: number
+}
+
+/** What one bounded turn reports back to the harness. */
+export interface TurnReport {
+  readonly usage?: TokenUsage
 }
 
 export interface Model {
-  readonly turn: (input: ModelTurn) => Effect.Effect<void, TickError>
+  readonly turn: (input: ModelTurn) => Effect.Effect<TurnReport, TickError>
 }
 
 /** The world around the room: what time it is, and what tools this body has. */

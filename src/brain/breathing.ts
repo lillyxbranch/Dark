@@ -25,7 +25,7 @@ export interface BreathConfig {
   readonly growth: number
   /** Tokens/compute the day allows. */
   readonly dailyBudget: number
-  /** What one beat is charged, nominally, until real model usage is wired. */
+  /** What one beat is charged when its tick cannot report its real token usage. */
   readonly costPerTick: number
   /** The longest the wait may stretch when the budget is exhausted, as a multiple. */
   readonly maxThrottle: number
