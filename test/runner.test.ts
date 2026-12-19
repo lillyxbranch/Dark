@@ -9,14 +9,14 @@ describe("parseRoomArgs", () => {
   test("with nothing given, starts the default room in world/ and data/<room>/", () => {
     expect(parseRoomArgs({ args: [], env: {} })).toEqual({
       kind: "room",
-      options: { roomId: "room-01", worldDir: "world", dataDir: join("data", "room-01") },
+      options: { roomId: "room-01", worldDir: "world", dataDir: join("data", "room-01"), notes: [] },
     })
   })
 
   test("room id is configurable and carries its own default data directory", () => {
     expect(parseRoomArgs({ args: ["--room", "room-02"], env: {} })).toEqual({
       kind: "room",
-      options: { roomId: "room-02", worldDir: "world", dataDir: join("data", "room-02") },
+      options: { roomId: "room-02", worldDir: "world", dataDir: join("data", "room-02"), notes: [] },
     })
   })
 
@@ -28,7 +28,7 @@ describe("parseRoomArgs", () => {
       }),
     ).toEqual({
       kind: "room",
-      options: { roomId: "room-07", worldDir: "/srv/dark/world", dataDir: "/srv/dark/rooms/07" },
+      options: { roomId: "room-07", worldDir: "/srv/dark/world", dataDir: "/srv/dark/rooms/07", notes: [] },
     })
   })
 
@@ -36,11 +36,11 @@ describe("parseRoomArgs", () => {
     const env = { DARK_ROOM_ID: "room-env", DARK_WORLD_DIR: "/env/world", DARK_DATA_DIR: "/env/data" }
     expect(parseRoomArgs({ args: [], env })).toEqual({
       kind: "room",
-      options: { roomId: "room-env", worldDir: "/env/world", dataDir: "/env/data" },
+      options: { roomId: "room-env", worldDir: "/env/world", dataDir: "/env/data", notes: [] },
     })
     expect(parseRoomArgs({ args: ["--room", "room-flag"], env })).toEqual({
       kind: "room",
-      options: { roomId: "room-flag", worldDir: "/env/world", dataDir: "/env/data" },
+      options: { roomId: "room-flag", worldDir: "/env/world", dataDir: "/env/data", notes: [] },
     })
   })
 
@@ -52,7 +52,7 @@ describe("parseRoomArgs", () => {
       }),
     ).toEqual({
       kind: "room",
-      options: { roomId: "room-flag", worldDir: "world", dataDir: "/env/data" },
+      options: { roomId: "room-flag", worldDir: "world", dataDir: "/env/data", notes: [] },
     })
   })
 
@@ -85,6 +85,12 @@ describe("parseRoomArgs", () => {
   test("accepts dotted room ids, but not ones too long to be a sensible name", () => {
     expect(parseRoomArgs({ args: ["--room", "room.v1"], env: {} }).kind).toBe("room")
     expect(parseRoomArgs({ args: ["--room", "r".repeat(65)], env: {} }).kind).toBe("error")
+  })
+
+  test("--note is repeatable and carries the operator's words", () => {
+    const parsed = parseRoomArgs({ args: ["--note", "the lamp arrived", "--note=water the plant"], env: {} })
+    if (parsed.kind !== "room") throw new Error("expected a room")
+    expect(parsed.options.notes).toEqual(["the lamp arrived", "water the plant"])
   })
 
   test("--help asks for usage rather than starting a room", () => {
