@@ -1,6 +1,5 @@
 {
   "$schema": "https://opencode.ai/config.json",
-  "model": "subq-alt/subq-savant-1.4",
   "mcp": {
     "servers": {
       "bun-docs": {

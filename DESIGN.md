@@ -47,7 +47,9 @@ truth.
   `@opencode/plugin` (Effect flavor: `@opencode/plugin/effect`).
 - **Models:** SubQ Savant 1.4 and SubQ Snap 1.3 via the `subq-alt` OpenCode
   provider (API key from `SUBQ_API_KEY_ALT` in the environment) at
-  `https://api.subq.ai/v1`.
+  `https://api.subq.ai/v1`. Model IDs are pinned in harness code
+  (`subq-alt/subq-savant-1.4`; Snap `subq-snap-1.3`), never taken from
+  configuration defaults.
 - **No TUI** (decided 2026-12-19): the embedded host opens no HTTP listener, so
   no TUI/desktop/web client can attach. Observation is CLI logs only.
 
