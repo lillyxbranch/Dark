@@ -1,0 +1,243 @@
+import { Effect } from "effect"
+import type { Link, Memory, Note } from "../memory/memory"
+import type { SleepModel } from "./model"
+
+/** What one sleep job runs against: the mind, and the model work of sleep. */
+export interface SleepPorts {
+  readonly memory: Memory
+  readonly model: SleepModel
+}
+
+/** How many episodes one night distills: sleep is bounded, the backlog waits. */
+export const EXTRACTION_LIMIT = 50
+
+/** How many current notes one linking pass scans. */
+export const LINK_SCAN_LIMIT = 200
+
+/** The relation auto-linking writes between notes that belong together. */
+export const RELATED_LINK = "related"
+
+/** Two notes are related when they share at least this many meaningful terms. */
+export const MIN_SHARED_TERMS = 2
+
+/** Words too common to say anything about what a note is about. */
+const STOPWORDS = new Set([
+  "and", "are", "but", "for", "from", "had", "has", "have", "her", "his", "into", "its", "not",
+  "one", "our", "out", "she", "that", "the", "their", "them", "then", "there", "these", "they",
+  "this", "those", "was", "were", "what", "when", "where", "which", "who", "will", "with", "you",
+  "your", "above", "about", "after", "again", "all", "any", "because", "been", "before", "being",
+  "below", "between", "both", "can", "could", "did", "does", "doing", "down", "during", "each",
+  "few", "more", "most", "now", "off", "once", "only", "other", "over", "same", "should", "some",
+  "such", "than", "through", "too", "under", "until", "very", "while", "would",
+])
+
+/** The meaningful words of a text: lowercase, long enough, not a stopword. */
+export const termsOf = (text: string): readonly string[] =>
+  (text.toLowerCase().match(/[\p{L}\p{N}_]+/gu) ?? []).filter(
+    (term) => term.length >= 3 && !STOPWORDS.has(term),
+  )
+
+/** The meaningful words two texts share, sorted - how related they read. */
+export const sharedTerms = (a: string, b: string): readonly string[] => {
+  const right = new Set(termsOf(b))
+  return [...new Set(termsOf(a))].filter((term) => right.has(term)).sort()
+}
+
+/**
+ * Link notes that read as being about the same thing.
+ *
+ * Pairs are walked newest-last in id order and links are stored once, so a
+ * second pass over unchanged notes adds nothing.
+ */
+export const autoLink = (memory: Memory): readonly Link[] => {
+  const notes = memory.currentNotes().slice(0, LINK_SCAN_LIMIT)
+  const made: Link[] = []
+  for (let left = 0; left < notes.length; left++) {
+    for (let right = left + 1; right < notes.length; right++) {
+      const from = notes[left]
+      const to = notes[right]
+      if (from === undefined || to === undefined) continue
+      if (sharedTerms(`${from.subject} ${from.text}`, `${to.subject} ${to.text}`).length < MIN_SHARED_TERMS)
+        continue
+      made.push(memory.link(from.id, to.id, RELATED_LINK))
+    }
+  }
+  return made
+}
+
+/** What the night did: days written up, notes distilled, links made. */
+export interface NightlyReport {
+  readonly days: readonly string[]
+  readonly notes: readonly string[]
+  readonly links: number
+}
+
+/**
+ * The nightly consolidation: write up every day that lived since its page was
+ * written, distill undistilled episodes into notes, then link what belongs
+ * together.
+ *
+ * Everything is derived from what memory already holds, so a restart changes
+ * nothing: a day with a fresh page is skipped, a distilled episode is skipped,
+ * and a link that exists is not duplicated.
+ */
+export const nightly = (ports: SleepPorts): Effect.Effect<NightlyReport, unknown> =>
+  Effect.gen(function* () {
+    const days: string[] = []
+    for (const day of ports.memory.unconsolidatedDays()) {
+      const episodes = ports.memory.episodesOfDay(day)
+      if (episodes.length === 0) continue
+      const page = (yield* ports.model.dayPage({ day, episodes })).trim()
+      if (page.length === 0) continue
+      ports.memory.writeDayPage({ day, page })
+      days.push(day)
+    }
+
+    const notes: string[] = []
+    const undistilled = ports.memory.undistilledEpisodes(EXTRACTION_LIMIT)
+    if (undistilled.length > 0) {
+      const sourceIds = undistilled.map((episode) => episode.id)
+      const extracted = yield* ports.model.extract(undistilled)
+      for (const entry of extracted) {
+        notes.push(
+          ports.memory.writeNote({
+            kind: entry.kind,
+            subject: entry.subject,
+            text: entry.text,
+            sourceIds,
+          }).id,
+        )
+      }
+      // Only after the notes are safe are the episodes slept over.
+      ports.memory.markDistilled(sourceIds)
+    }
+
+    return { days, notes, links: autoLink(ports.memory).length }
+  })
+
+/** Retention below which a memory is worn enough to be compressed or archived. */
+export const DECAY_BELOW = 0.1
+
+/** How many fading memories one decay pass examines. */
+export const DECAY_LIMIT = 100
+
+/** What decay wore away: episodes compressed to gist, notes archived. */
+export interface DecayReport {
+  readonly compressed: readonly string[]
+  readonly archived: readonly string[]
+}
+
+/**
+ * Retention decay: `R = exp(-Δt / S)` decides what is wearing away.
+ *
+ * Episodes below the floor are compressed to a gist - kept, never deleted -
+ * and notes below it are archived. Both marks make a second pass a no-op, so
+ * decay can run as often as the cron likes.
+ */
+export const decay = (ports: SleepPorts): Effect.Effect<DecayReport, unknown> =>
+  Effect.gen(function* () {
+    const compressed: string[] = []
+    const archived: string[] = []
+    for (const memory of ports.memory.fadingMemories(DECAY_LIMIT)) {
+      if (memory.retention >= DECAY_BELOW) continue
+      if (memory.type === "episode") {
+        if (memory.compressed) continue
+        const gist = (yield* ports.model.gist(memory)).trim()
+        if (gist.length === 0) continue
+        if (ports.memory.compressEpisode(memory.id, gist) !== null) compressed.push(memory.id)
+      } else {
+        if (memory.archived) continue
+        if (ports.memory.archiveNote(memory.id) !== null) archived.push(memory.id)
+      }
+    }
+    return { compressed, archived }
+  })
+
+/** Fading memories this important still resurface. */
+export const REHEARSAL_IMPORTANCE = 0.6
+
+/** Retention below which an important memory is worth rehearsing. */
+export const REHEARSAL_BELOW = 0.3
+
+/** How many fading memories one rehearsal pass scans. */
+export const REHEARSAL_SCAN = 100
+
+/** How many memories one rehearsal revives: sleep is quiet. */
+export const REHEARSAL_LIMIT = 3
+
+/** What rehearsal brought back to the surface. */
+export interface RehearsalReport {
+  readonly rehearsed: readonly string[]
+}
+
+/**
+ * Rehearsal: resurface what mattered and is fading.
+ *
+ * Touching a memory is how it is rehearsed - strength rises with diminishing
+ * returns and retention resets - so what was rehearsed does not fade again
+ * until it has earned it. A note rehearsed out of the archive comes back into
+ * play: archived things may resurface, they are never gone. A second pass
+ * therefore finds nothing to revive.
+ */
+export const rehearse = (ports: SleepPorts): Effect.Effect<RehearsalReport> => {
+  const chosen = ports.memory
+    .fadingMemories(REHEARSAL_SCAN)
+    .filter((memory) => memory.importance >= REHEARSAL_IMPORTANCE && memory.retention < REHEARSAL_BELOW)
+    .sort((a, b) => b.importance - a.importance || a.retention - b.retention || a.id.localeCompare(b.id))
+    .slice(0, REHEARSAL_LIMIT)
+  for (const memory of chosen) ports.memory.touch(memory.id)
+  return Effect.succeed({ rehearsed: chosen.map((memory) => memory.id) })
+}
+
+/** The subject a week's reflection is versioned under. */
+export const reflectionSubject = (through: string): string => `weekly reflection through ${through}`
+
+/** What the week did: the reflection written, and duplicates merged away. */
+export interface WeeklyReport {
+  readonly reflection: string | null
+  readonly merged: readonly string[]
+}
+
+/**
+ * Merge notes that say the same thing: the strongest copy stays current, the
+ * others are archived and linked to it. Nothing is deleted.
+ */
+export const mergeDuplicates = (memory: Memory): readonly string[] => {
+  const kept = new Map<string, Note>()
+  const merged: string[] = []
+  for (const note of memory.currentNotes()) {
+    const key = note.text.trim().toLowerCase()
+    const incumbent = kept.get(key)
+    if (incumbent === undefined) {
+      kept.set(key, note)
+      continue
+    }
+    const [keep, drop] = note.strength > incumbent.strength ? [note, incumbent] : [incumbent, note]
+    kept.set(key, keep)
+    memory.link(drop.id, keep.id, "duplicate")
+    if (memory.archiveNote(drop.id) !== null) merged.push(drop.id)
+  }
+  return merged
+}
+
+/**
+ * The weekly reflection across the day pages.
+ *
+ * A week is reflected once: the subject names the last day it saw, and an
+ * existing reflection under that subject means the week was already thought
+ * through - even after a restart, because the check lives in memory itself.
+ */
+export const weekly = (ports: SleepPorts): Effect.Effect<WeeklyReport, unknown> =>
+  Effect.gen(function* () {
+    const merged = mergeDuplicates(ports.memory)
+    const pages = ports.memory.dayPages()
+    const latest = pages[pages.length - 1]
+    if (latest === undefined) return { reflection: null, merged }
+    const subject = reflectionSubject(latest.day)
+    if (ports.memory.rememberAbout(subject).current.length > 0) return { reflection: null, merged }
+
+    const text = yield* ports.model.reflect(pages)
+    if (text === null || text.trim().length === 0) return { reflection: null, merged }
+    const note = ports.memory.writeNote({ kind: "reflection", subject, text: text.trim() })
+    return { reflection: note.id, merged }
+  })
