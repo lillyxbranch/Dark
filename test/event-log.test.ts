@@ -73,4 +73,44 @@ describe("event log", () => {
     expect(line.endsWith("\n")).toBe(true)
     expect(line.trimEnd().split("\n")).toHaveLength(1)
   })
+
+  test("paints the tail only when color is enabled", () => {
+    const event: VigilEvent = {
+      ts: "2026-12-19T12:34:56.789Z",
+      type: "vigil.tick",
+      source: "vigil",
+      data: { toolCalls: 2, inputTokens: 10, outputTokens: 4 },
+    }
+    const plain = renderTail(event, { color: false })
+    const painted = renderTail(event, { color: true })
+    expect(plain).not.toContain("\x1b[")
+    expect(painted).toContain("\x1b[")
+    expect(painted).toContain("vigil.tick")
+    expect(painted).toContain("12:34:56.789")
+  })
+
+  test("summarizes a tick with its calls, tokens, episode and focus", () => {
+    const summary = summarize({
+      ts: "2026-12-19T12:34:56.789Z",
+      type: "vigil.tick",
+      source: "vigil",
+      data: { toolCalls: 9, inputTokens: 13188, outputTokens: 1012, episode: "episode:2", focus: "thread:4", energy: 0.42 },
+    })
+    expect(summary).toContain("calls=9")
+    expect(summary).toContain("tokens=13188/1012")
+    expect(summary).toContain("episode=episode:2")
+    expect(summary).toContain("focus=thread:4")
+  })
+
+  test("summarizes a computer call with its content", () => {
+    const summary = summarize({
+      ts: "2026-12-19T12:34:56.789Z",
+      type: "computer.call",
+      source: "vigil",
+      data: { name: "computer.power", ok: true, content: "The computer hums to life." },
+    })
+    expect(summary).toContain("computer.power")
+    expect(summary).toContain("ok=true")
+    expect(summary).toContain("hums to life")
+  })
 })
