@@ -1,5 +1,6 @@
 import { Data, type Deferred, type Effect } from "effect"
 import type { Memory } from "../memory/memory"
+import type { SelfModel } from "../self/self-model"
 import type { Moment } from "./moment"
 
 /**
@@ -99,4 +100,6 @@ export interface TickPorts {
   readonly memory: MemoryPort
   readonly world: World
   readonly clock: Clock
+  /** The identity block I may read and revise; absent in a bare tick. */
+  readonly self?: SelfModel
 }

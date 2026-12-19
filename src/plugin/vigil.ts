@@ -10,6 +10,8 @@ import type { EventLog } from "../logging/event-log"
 import { makeMemory, type Memory } from "../memory/memory"
 import { pinVigilModel } from "../models/model"
 import { bootstrap } from "../self/identity"
+import { makeSelfModel, selfRevisedEvent } from "../self/self-model"
+import { SELF_TOOL_NAME, selfTool } from "../self/tool"
 
 /** The one plugin a Vigil boots with. */
 export const VIGIL_PLUGIN_ID = "vigil"
@@ -46,6 +48,13 @@ const RestInputSchema = Schema.Struct({
   focus: Schema.optional(Schema.String),
   importance: Schema.optional(Schema.Number),
   valence: Schema.optional(Schema.Number),
+})
+
+/** The arguments the self tool accepts. */
+const SelfInputSchema = Schema.Struct({
+  action: Schema.optional(Schema.Literals(["read", "history", "revise"])),
+  version: Schema.optional(Schema.Number),
+  text: Schema.optional(Schema.String),
 })
 
 /**
@@ -92,6 +101,12 @@ export const makeVigilPlugin = (log: EventLog, options: VigilPluginOptions = {})
             ),
             (made) => Effect.sync(() => made.close()),
           ))
+
+        // Who I am: a pinned identity block, append-only, every revision logged.
+        const self = makeSelfModel({
+          memory,
+          onRevise: (revision) => log.emit(selfRevisedEvent(revision)),
+        })
 
         const clock: Clock = { now: () => Effect.sync(() => new Date()) }
 
@@ -140,22 +155,33 @@ export const makeVigilPlugin = (log: EventLog, options: VigilPluginOptions = {})
         // The turn in flight, so rest (a host tool) can reach the same budget and closing state.
         const currentTurn = yield* Ref.make<ToolExecute | undefined>(undefined)
 
+        // A host tool runs through the turn in flight, so it shares its budget and state.
+        const throughTurn =
+          (name: string, fallback: string) =>
+          (input: unknown, tool: { readonly id: string }) =>
+            Effect.gen(function* () {
+              const execute = yield* Ref.get(currentTurn)
+              if (execute === undefined) {
+                return yield* new Tool.Error({ message: `There is no turn to use ${name} in.` })
+              }
+              const outcome = yield* execute({ id: tool.id, name, input }).pipe(
+                Effect.mapError((error) => new Tool.Error({ message: error.message })),
+              )
+              return { content: outcome.content ?? fallback }
+            })
+
         yield* ctx.tool.transform((editor) => {
           editor.add({
             name: REST_TOOL_NAME,
             description: restTool.description,
             input: RestInputSchema,
-            execute: (input, tool) =>
-              Effect.gen(function* () {
-                const execute = yield* Ref.get(currentTurn)
-                if (execute === undefined) {
-                  return yield* new Tool.Error({ message: "There is no turn to rest." })
-                }
-                const outcome = yield* execute({ id: tool.id, name: REST_TOOL_NAME, input }).pipe(
-                  Effect.mapError((error) => new Tool.Error({ message: error.message })),
-                )
-                return { content: outcome.content ?? "You rest." }
-              }),
+            execute: throughTurn(REST_TOOL_NAME, "You rest."),
+          })
+          editor.add({
+            name: SELF_TOOL_NAME,
+            description: selfTool.description,
+            input: SelfInputSchema,
+            execute: throughTurn(SELF_TOOL_NAME, "Done."),
           })
         })
 
@@ -230,7 +256,7 @@ export const makeVigilPlugin = (log: EventLog, options: VigilPluginOptions = {})
             }),
         }
 
-        const tick = runTick({}, { model, memory, world, clock }, options.limits ?? defaultTickLimits).pipe(
+        const tick = runTick({}, { model, memory, world, clock, self }, options.limits ?? defaultTickLimits).pipe(
           Effect.tap((outcome) =>
             Effect.sync(() =>
               log.emit({
