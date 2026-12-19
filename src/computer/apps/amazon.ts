@@ -1,5 +1,5 @@
 import { Effect } from "effect"
-import { mkdirSync, readdirSync, readFileSync, renameSync, writeFileSync } from "node:fs"
+import { mkdirSync, readFileSync, renameSync, writeFileSync } from "node:fs"
 import { join } from "node:path"
 import {
   booleanField,
@@ -125,9 +125,10 @@ export interface FileAmazonWorldOptions {
 }
 
 export const fileAmazonWorld = (options: FileAmazonWorldOptions): AmazonWorld => {
-  const list = (dir: string): string[] => {
+  /** Files matching `pattern` under `dir`, in name order; an unreadable directory is empty. */
+  const scan = (dir: string, pattern: string): string[] => {
     try {
-      return readdirSync(dir).sort()
+      return [...new Bun.Glob(pattern).scanSync({ cwd: dir, dot: true, followSymlinks: true })].sort()
     } catch {
       return []
     }
@@ -140,14 +141,8 @@ export const fileAmazonWorld = (options: FileAmazonWorldOptions): AmazonWorld =>
     },
 
     listOrders: () =>
-      list(options.ordersDir)
-        .filter(
-          (file) =>
-            file.endsWith(".json") &&
-            !file.includes(".status.") &&
-            !file.includes(".cancel.") &&
-            !file.endsWith(".tmp"),
-        )
+      scan(options.ordersDir, "*.json")
+        .filter((file) => !file.includes(".status.") && !file.includes(".cancel.") && !file.endsWith(".tmp"))
         .flatMap((file) => {
           const order = readJson<OrderFile>(join(options.ordersDir, file))
           if (order === null || typeof order.id !== "string") return []
@@ -166,8 +161,8 @@ export const fileAmazonWorld = (options: FileAmazonWorldOptions): AmazonWorld =>
     },
 
     listInventory: () =>
-      list(options.inventoryDir).flatMap((entry) => {
-        const manifest = readJson<PartManifest>(join(options.inventoryDir, entry, "part.json"))
+      scan(options.inventoryDir, "*/part.json").flatMap((file) => {
+        const manifest = readJson<PartManifest>(join(options.inventoryDir, file))
         return manifest === null || typeof manifest.id !== "string" ? [] : [manifest]
       }),
 
@@ -200,12 +195,7 @@ export interface AmazonOptions {
 export const MAX_PENDING_ORDERS = 5
 export const MAX_ACTIVE_PARTS = 10
 
-const defaultOrderId = (): string => {
-  const alphabet = "abcdefghijklmnopqrstuvwxyz0123456789"
-  let id = ""
-  for (let index = 0; index < 8; index++) id += alphabet[Math.floor(Math.random() * alphabet.length)]
-  return `ord_${id}`
-}
+const defaultOrderId = (): string => `ord_${Bun.randomUUIDv7()}`
 
 const requestedAt = (at: WorldTime): OrderFile["requested_at"] => ({
   world_beat: at.worldBeat ?? at.beat,
