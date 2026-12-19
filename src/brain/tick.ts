@@ -33,6 +33,11 @@ export interface TickInput {
    */
   readonly energy?: number
   readonly identity?: IdentityCard
+  /**
+   * What identifies this tick's work. A retried tick keeps its key, so the
+   * episode it already wrote is found instead of written a second time.
+   */
+  readonly workKey?: string
 }
 
 /** What one tick leaves behind: its rest, at most one episode, and how I feel now. */
@@ -105,8 +110,19 @@ export const runTick = (
       selfModel: self?.current() ?? null,
       inbox: input.inbox ?? [],
       cues: input.cues ?? [],
+      computer: ports.world.computer,
     })
-    const tools = yield* makeTickTools(limits.maxToolCalls, self === undefined ? [] : [makeSelfTool(self)])
+    const tools = yield* makeTickTools(
+      limits.maxToolCalls,
+      self === undefined ? [] : [makeSelfTool(self)],
+      ports.world.computer,
+      {
+        beat: moment.localBeat,
+        worldBeat: moment.worldBeat,
+        day: moment.day,
+        wall: moment.wall,
+      },
+    )
 
     yield* ports.model.turn({ context: renderWorkingMemory(working), prompt: wakePrompt(), tools }).pipe(
       Effect.timeout(limits.timeout),
@@ -154,6 +170,7 @@ export const runTick = (
             // Every episode carries how it felt: spoken if the model said so,
             // otherwise measured from what it did to my needs.
             valence: rest.valence ?? valenceOf(felt, drives),
+            ...(input.workKey === undefined ? {} : { workKey: input.workKey }),
           })
     const note =
       rest.note === undefined

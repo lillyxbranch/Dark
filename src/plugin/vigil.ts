@@ -1,7 +1,8 @@
 import { Plugin, Tool } from "@opencode/plugin/effect"
-import { Cause, Clock, Deferred, Effect, Queue, Ref, Schema, type Scope, Stream } from "effect"
-import { join } from "node:path"
+import { Cause, Deferred, type Duration, Effect, Ref, Schema, type Scope, Stream } from "effect"
+import { basename, join } from "node:path"
 import {
+  arrive,
   type Breath,
   type BreathConfig,
   decodeBreath,
@@ -11,14 +12,25 @@ import {
   energyOf,
   restoreBreath,
 } from "../brain/breathing"
-import { dayOf, heartbeat, type Wake } from "../brain/heartbeat"
+import { dayOf, heartbeat } from "../brain/heartbeat"
 import { momentAt } from "../brain/moment"
-import { TickError, type Clock as WorldClock, type Model, type ToolExecute, type World } from "../brain/ports"
+import { TickError, type Clock, type Model, type ToolExecute, type World } from "../brain/ports"
+import { lostBeats, tickOnce, wake, WORLD_BEAT } from "../brain/survival"
 import { defaultTickLimits, runTick, type TickLimits } from "../brain/tick"
 import { REST_TOOL_NAME, restTool } from "../brain/tools"
+import { toolJsonSchema, type WorldTime } from "../computer/app"
+import { fileAmazonWorld, makeAmazonApp } from "../computer/apps/amazon"
+import { makeCalculatorApp } from "../computer/apps/calculator"
+import { loopbackChat, makeChatApp } from "../computer/apps/chat"
+import { inMemoryNotes, makeNotesApp } from "../computer/apps/notes"
+import { makeComputer } from "../computer/computer"
+import { defaultLimitRules, makeLimits } from "../computer/limits"
+import { inMemoryParts } from "../computer/parts"
 import type { EventLog } from "../logging/event-log"
 import { makeMemory, type Memory } from "../memory/memory"
-import { pinVigilModel } from "../models/model"
+import { pinVigilModel, SAVANT } from "../models/model"
+import { sleepModelFrom } from "../sleep/model"
+import { bunCron, scheduleSleep, sleepJobs, type Cron } from "../sleep/schedule"
 import { bootstrap } from "../self/identity"
 import { makeSelfModel, selfRevisedEvent } from "../self/self-model"
 import { SELF_TOOL_NAME, selfTool } from "../self/tool"
@@ -26,8 +38,8 @@ import { SELF_TOOL_NAME, selfTool } from "../self/tool"
 /** The one plugin a Vigil boots with. */
 export const VIGIL_PLUGIN_ID = "vigil"
 
-/** How many inputs may wait in front of a tick: the inbox is bounded. */
-export const INBOX_CAPACITY = 256
+/** The wait between beats when no breath adapts it. */
+export const HEARTBEAT_INTERVAL = "60 seconds" satisfies Duration.Input
 
 /** Where the breath is kept in the mind, so a restart resumes the rhythm. */
 export const BREATH_STATE_KEY = "breath"
@@ -38,9 +50,13 @@ export interface VigilPluginOptions {
   readonly databaseFile?: string
   /** The rhythm's shape; defaults to the adaptive heartbeat's own. */
   readonly breath?: Partial<BreathConfig>
-  /** The inbox senses push into; defaults to a bounded queue owned by the plugin. */
-  readonly inbox?: Queue.Queue<string>
   readonly limits?: TickLimits
+  /** Where sleep jobs are placed; defaults to the in-process Bun.cron. */
+  readonly cron?: Cron
+  /** This room's name in the world; defaults to the directory's name. */
+  readonly roomId?: string
+  /** Where the world volume lives; defaults to `world/` in the room directory. */
+  readonly worldDir?: string
 }
 
 /**
@@ -123,16 +139,90 @@ export const makeVigilPlugin = (log: EventLog, options: VigilPluginOptions = {})
           onRevise: (revision) => log.emit(selfRevisedEvent(revision)),
         })
 
-        const clock: WorldClock = { now: () => Effect.sync(() => new Date()) }
+        const clock: Clock = { now: () => Effect.sync(() => new Date()) }
 
-        // One room, one local clock: every tick advances it by one beat.
-        const beats = yield* Ref.make(0)
+        // Where this beat stands, for the computer's quotas and cooldowns.
+        const currentAt = yield* Ref.make<WorldTime>({
+          beat: 0,
+          worldBeat: 0,
+          day: new Date().toISOString().slice(0, 10),
+          wall: new Date().toISOString(),
+        })
+
+        // The computer is the whole external world: the room's only hands.
+        const roomId = options.roomId ?? basename(ctx.location.directory)
+        const worldDir = options.worldDir ?? join(ctx.location.directory, "world")
+        const appLimits = makeLimits(defaultLimitRules)
+        const chatBus = loopbackChat()
+        const parts = inMemoryParts()
+        const notes = inMemoryNotes()
+        const computer = makeComputer({
+          apps: [
+            makeCalculatorApp(),
+            makeNotesApp({ store: notes }),
+            makeChatApp({ bus: chatBus, from: "Vigil", limits: appLimits }),
+            makeAmazonApp({
+              world: fileAmazonWorld({
+                ordersDir: join(worldDir, "orders", roomId),
+                inventoryDir: join(worldDir, "inventory", roomId),
+              }),
+              room: roomId,
+              parts,
+              limits: appLimits,
+            }),
+          ],
+          onCall: (record) =>
+            log.emit({ type: "computer.call", source: "vigil", data: { ...record } }),
+        })
+
+        // Waking reconciles my age: the time I was down is existed, not lived,
+        // and whatever waited in my inbox is still in front of me.
+        const reconciled = yield* wake({ memory, clock, beat: WORLD_BEAT })
+        yield* Effect.sync(() =>
+          log.emit({
+            type: "vigil.woke",
+            source: "vigil",
+            data: {
+              firstBoot: reconciled.firstBoot,
+              boots: reconciled.life.boots,
+              missedBeats: reconciled.missedBeats,
+              worldBeats: reconciled.life.worldBeats,
+              livedTicks: reconciled.life.livedTicks,
+              lost: lostBeats(reconciled.life),
+              backlog: reconciled.backlog.length,
+            },
+          }),
+        )
+        // The mind is the one source of truth for my age; wake has just saved it.
+        const currentLife = () => memory.life() ?? reconciled.life
+
+        // The rhythm of this life: restored from the mind so a restart resumes
+        // breathing where it stopped, and saved again after every change. A
+        // backlog in front of me starts the rhythm at its floor - input is here.
+        const breathConfig: BreathConfig = { ...defaultBreathConfig, ...options.breath }
+        const remembered = restoreBreath(
+          decodeBreath(memory.readState(BREATH_STATE_KEY)),
+          dayOf(yield* clock.now()),
+          breathConfig,
+        )
+        const breath = yield* Ref.make(
+          reconciled.backlog.length > 0 ? arrive(remembered, breathConfig) : remembered,
+        )
+
         const world: World = {
+          computer,
           moment: () =>
             Effect.gen(function* () {
-              const beat = yield* Ref.updateAndGet(beats, (count) => count + 1)
               const now = yield* clock.now()
-              return momentAt({ worldBeat: beat, localBeat: beat, wall: now })
+              const current = currentLife()
+              const moment = momentAt({ worldBeat: current.worldBeats, localBeat: current.livedTicks, wall: now })
+              yield* Ref.set(currentAt, {
+                beat: moment.localBeat,
+                worldBeat: moment.worldBeat,
+                day: moment.day,
+                wall: moment.wall,
+              })
+              return moment
             }),
         }
 
@@ -198,6 +288,40 @@ export const makeVigilPlugin = (log: EventLog, options: VigilPluginOptions = {})
             input: SelfInputSchema,
             execute: throughTurn(SELF_TOOL_NAME, "Done."),
           })
+        })
+
+        // The computer's apps, as they are discovered. The transform reads the
+        // computer's current state, so a reload after powering on registers the
+        // newly revealed tools - and nothing exists before then.
+        yield* ctx.tool.transform((editor) => {
+          for (const definition of computer.tools()) {
+            editor.add({
+              name: definition.name,
+              description: definition.description,
+              input: toolJsonSchema(definition.fields),
+              execute: (input, tool) =>
+                Effect.gen(function* () {
+                  const at = yield* Ref.get(currentAt)
+                  const revision = computer.revision()
+                  const result = yield* computer
+                    .invoke(
+                      { id: tool.id, name: definition.name, input },
+                      {
+                        at,
+                        ...(tool.cancel === undefined ? {} : { cancel: tool.cancel }),
+                        ...(tool.progress === undefined ? {} : { progress: tool.progress }),
+                      },
+                    )
+                    .pipe(Effect.mapError((error) => new Tool.Error({ message: error.message })))
+                  // Discovery changed the tool set: let the host rebuild it before the next call.
+                  if (computer.revision() !== revision) yield* ctx.tool.reload()
+                  if (result.isError === true) {
+                    return yield* new Tool.Error({ message: result.content })
+                  }
+                  return { content: result.content }
+                }),
+            })
+          }
         })
 
         // The execution of the turn in flight: its events say when it started and settled.
@@ -271,51 +395,50 @@ export const makeVigilPlugin = (log: EventLog, options: VigilPluginOptions = {})
             }),
         }
 
-        // The rhythm of this life: restored from the mind so a restart resumes
-        // breathing where it stopped, and saved again after every change.
-        const breathConfig: BreathConfig = { ...defaultBreathConfig, ...options.breath }
-        const breath = yield* Ref.make(
-          restoreBreath(
-            decodeBreath(memory.readState(BREATH_STATE_KEY)),
-            dayOf(yield* clock.now()),
-            breathConfig,
+        const tick = Effect.gen(function* () {
+          const lived = yield* tickOnce({
+            memory,
+            clock,
+            life: currentLife(),
+            tick: (input) =>
+              runTick(input, { model, memory, world, clock, self }, options.limits ?? defaultTickLimits).pipe(
+                // Input in front of me keeps me quick: the rhythm drops to its floor.
+                Effect.tap(() =>
+                  (input.inbox?.length ?? 0) > 0
+                    ? Ref.update(breath, (before) => arrive(before, breathConfig))
+                    : Effect.void,
+                ),
+              ),
+          })
+          return lived.outcome
+        }).pipe(
+          Effect.tap((outcome) =>
+            Effect.gen(function* () {
+              const energy = energyNeedOf(yield* Ref.get(breath), breathConfig)
+              yield* Effect.sync(() =>
+                log.emit({
+                  type: "vigil.tick",
+                  source: "vigil",
+                  data: {
+                    energy,
+                    toolCalls: outcome.toolCalls,
+                    drives: outcome.drives,
+                    episode: outcome.episode?.id ?? null,
+                    note: outcome.note?.id ?? null,
+                    thread: outcome.thread?.id ?? null,
+                  },
+                }),
+              )
+            }),
           ),
         )
-        // Senses push in here; the heartbeat drains it into the next tick.
-        const inbox = options.inbox ?? (yield* Queue.bounded<string>(INBOX_CAPACITY))
-
-        const tick = (wake: Wake) =>
-          Effect.gen(function* () {
-            const energy = energyNeedOf(yield* Ref.get(breath), breathConfig)
-            const outcome = yield* runTick(
-              { inbox: wake.input, energy },
-              { model, memory, world, clock, self },
-              options.limits ?? defaultTickLimits,
-            )
-            yield* Effect.sync(() =>
-              log.emit({
-                type: "vigil.tick",
-                source: "vigil",
-                data: {
-                  waitedMs: wake.waitedMs,
-                  input: wake.input.length,
-                  energy,
-                  toolCalls: outcome.toolCalls,
-                  drives: outcome.drives,
-                  episode: outcome.episode?.id ?? null,
-                  note: outcome.note?.id ?? null,
-                  thread: outcome.thread?.id ?? null,
-                },
-              }),
-            )
-          })
 
         yield* heartbeat({
+          interval: HEARTBEAT_INTERVAL,
           breath,
-          inbox,
-          config: breathConfig,
+          breathConfig,
           day: Effect.map(clock.now(), dayOf),
-          tick,
+          tick: () => tick,
           onError: (cause) =>
             Effect.sync(() =>
               log.emit({
@@ -334,6 +457,42 @@ export const makeVigilPlugin = (log: EventLog, options: VigilPluginOptions = {})
               })
             }),
         }).pipe(Effect.forkScoped)
+
+        // Sleep: the subconscious on the in-process cron. One-shot generative
+        // calls with Savant (Snap is a decision model and stays reserved for
+        // judgments), never a second conversation; each job is idempotent, so a
+        // restart only means the next run picks up whatever was missed.
+        const sleepModel = sleepModelFrom((prompt) =>
+          ctx.experimental.generate
+            .text({ prompt, model: SAVANT })
+            .pipe(Effect.map((generated) => generated.text)),
+        )
+        const cronJobs = scheduleSleep(
+          sleepJobs({ memory, model: sleepModel }).map((job) => ({
+            name: job.name,
+            run: job.run.pipe(
+              Effect.tap((report) =>
+                Effect.sync(() =>
+                  log.emit({
+                    type: `vigil.sleep.${job.name}`,
+                    source: "vigil",
+                    data: { ...(report as Record<string, unknown>) },
+                  }),
+                ),
+              ),
+            ),
+          })),
+          options.cron ?? bunCron,
+          (name, cause) =>
+            log.emit({
+              type: `vigil.sleep.${name}.failed`,
+              source: "vigil",
+              data: { cause: Cause.pretty(cause) },
+            }),
+        )
+        // Cron dies before the mind it reads from: registered after the mind's
+        // own finalizer, so it runs first.
+        yield* Effect.addFinalizer(() => Effect.sync(() => cronJobs.forEach((job) => job.stop())))
 
         yield* Effect.sync(() => log.emit({ type: "vigil.ready", source: "vigil", data: {} }))
         yield* Effect.addFinalizer(() => Effect.sync(() => log.emit({ type: "vigil.shutdown", source: "vigil", data: {} })))
