@@ -1,10 +1,11 @@
 import { describe, expect, test } from "bun:test"
 import { Effect, Fiber } from "effect"
 import { TestClock } from "effect/testing"
-import { momentAt } from "../src/brain/moment"
+import { BEATS_PER_DAY, momentAt } from "../src/brain/moment"
 import { TickError, type Clock, type Model, type TickPorts, type ToolCall } from "../src/brain/ports"
 import type { EpisodeToJudge, Subconscious } from "../src/brain/subconscious"
 import { runTick } from "../src/brain/tick"
+import { makeComputer } from "../src/computer/computer"
 import { makeMemory } from "../src/memory/memory"
 import { initialDrives } from "../src/self/identity"
 import { fixedClock, fixedWorld, scriptedModel } from "./support/ports"
@@ -76,6 +77,30 @@ describe("tick: one bounded turn of Vigil's life", () => {
     expect(error.reason).toBe("budget")
     // A failed tick persists nothing, even though an early rest was accepted.
     expect(episodes(mem)).toBe(0)
+  })
+
+  test("app calls spend the same budget as rest and the harness tools", async () => {
+    const computer = makeComputer({ apps: [] })
+    const calls = Array.from({ length: 11 }, (_, index) => ({
+      id: `call-${index}`,
+      name: "computer.power",
+      input: { on: index % 2 === 0 },
+    }))
+    const error = await Effect.runPromise(
+      Effect.flip(
+        runTick(
+          {},
+          {
+            model: scriptedModel({ calls }),
+            memory: memory(),
+            world: { moment: () => Effect.succeed(moment), computer },
+            clock: fixedClock(NOW),
+          },
+        ),
+      ),
+    )
+
+    expect(error.reason).toBe("budget")
   })
 
   test("resting twice still persists at most one episode", async () => {
@@ -170,6 +195,44 @@ describe("tick: one bounded turn of Vigil's life", () => {
     expect(context.indexOf("first")).toBeGreaterThanOrEqual(0)
     expect(context.indexOf("first")).toBeLessThan(context.indexOf("second"))
     expect(context.indexOf("second")).toBeLessThan(context.indexOf("third"))
+  })
+
+  test("what surfaced in working memory is reinforced", async () => {
+    const mem = memory()
+    const episode = mem.writeEpisode({ summary: "I found the lamp." })
+    const before = mem.rememberAbout("lamp").episodes.find((entry) => entry.id === episode.id)?.accessCount ?? 0
+
+    await Effect.runPromise(runTick({ inbox: ["lamp"] }, ports(scriptedModel({ calls: [rest({})] }), mem)))
+
+    const after = mem.rememberAbout("lamp").episodes.find((entry) => entry.id === episode.id)?.accessCount ?? 0
+    expect(after).toBe(before + 1)
+  })
+
+  test("an episode is tagged with the local day, not the wall date", async () => {
+    const mem = memory()
+    const wall = new Date("2026-12-19T23:59:00.000Z")
+    const late = momentAt({
+      worldBeat: 5000,
+      localBeat: BEATS_PER_DAY,
+      wall,
+      bornAt: new Date("2026-12-01T08:00:00.000Z"),
+    })
+
+    await Effect.runPromise(
+      runTick(
+        {},
+        {
+          model: scriptedModel({ calls: [rest({ journal: "the second day" })] }),
+          memory: mem,
+          world: fixedWorld(late),
+          clock: fixedClock(wall),
+        },
+      ),
+    )
+
+    // One full local day after birth, even though the wall clock still says 12-19.
+    expect(mem.dayPage("2026-12-02")?.episodeCount).toBe(1)
+    expect(mem.dayPage("2026-12-19")).toBeNull()
   })
 
   test("retrying the same work writes its episode once", async () => {

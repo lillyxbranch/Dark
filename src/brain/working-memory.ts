@@ -23,10 +23,23 @@ export interface WorkingMemory {
   readonly dayPage: DayPage | null
   readonly recalls: readonly RecallHit[]
   readonly inbox: readonly string[]
+  /** What attached parts added to the moment, rendered in their order. */
+  readonly sections: readonly string[]
   /** What I am attending to, and every goal ranked by how alive it is. */
   readonly attention: Attention | null
   /** The computer section, rendered from what has been discovered; absent in a world without one. */
   readonly computer?: string
+}
+
+/** One attached part's contribution to working memory. */
+export interface WorkingSection {
+  readonly key: string
+  readonly order: number
+  readonly render: (state: {
+    readonly moment: Moment
+    readonly drives: DriveLevels
+    readonly inbox: readonly string[]
+  }) => string
 }
 
 export interface AssembleInput {
@@ -41,6 +54,8 @@ export interface AssembleInput {
   readonly cues?: readonly string[]
   /** The room's computer, if it has one. */
   readonly computer?: Computer
+  /** Attached prompt-section parts, rendered after the day's page. */
+  readonly sections?: readonly WorkingSection[]
   /** Attention's settlement for this tick: focus, ranked goals and any interruption. */
   readonly attention?: Attention
 }
@@ -57,6 +72,11 @@ export const assembleWorkingMemory = (input: AssembleInput): WorkingMemory => {
       if (!recalled.has(hit.id)) recalled.set(hit.id, hit)
     }
   }
+  const inbox = input.inbox ?? []
+  const sections = [...(input.sections ?? [])]
+    .sort((a, b) => a.order - b.order || a.key.localeCompare(b.key))
+    .map((section) => section.render({ moment: input.moment, drives: input.drives, inbox }).trim())
+    .filter((text) => text.length > 0)
   return {
     identity: input.identity,
     selfModel: input.selfModel ?? null,
@@ -65,7 +85,8 @@ export const assembleWorkingMemory = (input: AssembleInput): WorkingMemory => {
     threads: input.memory.openLoops().slice(0, MAX_THREADS),
     dayPage: input.memory.dayPage(input.moment.day),
     recalls: [...recalled.values()].slice(0, MAX_RECALLS),
-    inbox: (input.inbox ?? []).slice(0, MAX_INBOX),
+    inbox: inbox.slice(0, MAX_INBOX),
+    sections,
     attention: input.attention ?? null,
     ...(input.computer === undefined
       ? {}
@@ -152,6 +173,7 @@ export const renderWorkingMemory = (working: WorkingMemory): string => {
     "",
     "## Today",
     working.dayPage?.page ?? "No page for today yet.",
+    ...working.sections.flatMap((section) => ["", section]),
   )
 
   if (working.recalls.length > 0) {

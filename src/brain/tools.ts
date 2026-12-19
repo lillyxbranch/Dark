@@ -121,6 +121,7 @@ export const makeTickTools = (options: TickToolsOptions): Effect.Effect<TickTool
             .invoke(call, {
               at: options.at ?? { beat: 0, day: "1970-01-01", wall: new Date(0).toISOString() },
               ...(call.cancel === undefined ? {} : { cancel: call.cancel }),
+              ...(call.progress === undefined ? {} : { progress: call.progress }),
             })
             .pipe(
               Effect.mapError((error) =>

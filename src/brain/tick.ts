@@ -7,7 +7,7 @@ import { drift, normalizeLevels, satisfactionOf, satisfy, valenceOf } from "./dr
 import { makeGoalsTool } from "./goals"
 import { TickError, type RestInput, type TickPorts } from "./ports"
 import { SELF_NOTE_SUBJECT, makeTickTools } from "./tools"
-import { assembleWorkingMemory, renderWorkingMemory } from "./working-memory"
+import { assembleWorkingMemory, renderWorkingMemory, type WorkingSection } from "./working-memory"
 
 export interface TickLimits {
   /** Tool calls one turn may make, rest included. */
@@ -45,6 +45,8 @@ export interface TickInput {
    * episode it already wrote is found instead of written a second time.
    */
   readonly workKey?: string
+  /** Prompt-section parts attached to my body, rendered into working memory. */
+  readonly sections?: readonly WorkingSection[]
 }
 
 /** What one tick leaves behind: its rest, at most one episode, and how I feel now. */
@@ -145,6 +147,7 @@ export const runTick = (
       cues: input.cues ?? [],
       computer: ports.world.computer,
       attention,
+      ...(input.sections === undefined ? {} : { sections: input.sections }),
     })
     const tools = yield* makeTickTools({
       maxToolCalls: limits.maxToolCalls,
@@ -184,6 +187,10 @@ export const runTick = (
     const rest = yield* Deferred.await(tools.rest)
     const toolCalls = yield* tools.calls
 
+    // What surfaced was used: every recalled memory is reinforced, with
+    // diminishing returns, so remembering strengthens what it brings back.
+    for (const hit of working.recalls) ports.memory.touch(hit.id)
+
     // What living did to my needs: the turn is finished, and rest's contents
     // say what else happened.
     const drives = withBudget(
@@ -217,6 +224,8 @@ export const runTick = (
             summary: rest.journal,
             kind: "journal",
             ts,
+            // The day is the room's own: the moment counted it in local beats.
+            day: moment.day,
             ...(importance === undefined ? {} : { importance }),
             // Every episode carries how it felt: spoken if the model said so,
             // otherwise measured from what it did to my needs.

@@ -17,6 +17,7 @@ export type MemoryPort = Pick<
   | "openLoops"
   | "dayPage"
   | "recall"
+  | "touch"
   | "writeEpisode"
   | "writeNote"
   | "openThread"
@@ -32,6 +33,8 @@ export interface ToolCall {
   readonly input: unknown
   /** Completes when the call is cancelled; a long call is interrupted with it. */
   readonly cancel?: Effect.Effect<void>
+  /** Progress for a long call, as the host displays it. */
+  readonly progress?: (update: Readonly<Record<string, unknown>>) => Effect.Effect<void>
 }
 
 /** What a tool hands back to the model. */
