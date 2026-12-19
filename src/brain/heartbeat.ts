@@ -1,8 +1,17 @@
-import { type Cause, type Duration, Effect } from "effect"
+import { type Cause, Clock, Duration, Effect, Ref } from "effect"
+import {
+  arrive,
+  type Breath,
+  type BreathConfig,
+  defaultBreathConfig,
+  idle,
+  intervalOf,
+  spend,
+} from "./breathing"
 import type { Inbox } from "./inbox"
 
 export interface HeartbeatOptions<A = never> {
-  /** Time between ticks when nothing arrives. */
+  /** Time between ticks when nothing arrives, and no breath adapts it. */
   readonly interval: Duration.Input
   /** One tick of life, with the inputs that woke it (empty on a plain beat). */
   readonly tick: (input: readonly A[]) => Effect.Effect<void, unknown>
@@ -15,7 +24,24 @@ export interface HeartbeatOptions<A = never> {
   readonly maxInputsPerTick?: number
   /** A failed tick is logged, never fatal. */
   readonly onError?: (cause: Cause.Cause<unknown>) => Effect.Effect<void>
+  /**
+   * The rhythm of this life. When present it replaces the fixed interval: the
+   * wait is the breath's, adapted beat by beat and stretched by the day's
+   * budget. The Ref is updated in place, and every change is handed to
+   * `onBreath` so it can be saved.
+   */
+  readonly breath?: Ref.Ref<Breath>
+  readonly breathConfig?: BreathConfig
+  /** Today, for the budget's day rollover; defaults to the wall date. */
+  readonly day?: Effect.Effect<string>
+  /** What one beat spends; defaults to the config's nominal cost. */
+  readonly cost?: number
+  /** After every change of breath, so the caller can persist it. */
+  readonly onBreath?: (breath: Breath) => Effect.Effect<void>
 }
+
+/** The local day of a moment, `YYYY-MM-DD` - how the budget counts days. */
+export const dayOf = (date: Date): string => date.toISOString().slice(0, 10)
 
 /**
  * The heartbeat: run a tick, wait, repeat, forever.
@@ -26,21 +52,60 @@ export interface HeartbeatOptions<A = never> {
  * one immediately. Each tick is failure-isolated, so one bad turn can never end
  * the daemon; the effect only stops when its fiber is interrupted (SIGINT or
  * scope close), which is exactly the intended way for it to stop.
+ *
+ * With a breath the interval is not fixed: it starts at the base, snaps to the
+ * floor when input arrives, stretches toward the ceiling while nothing happens,
+ * and stretches further as the day's budget is spent - Vigil throttles itself
+ * instead of crashing into a limit.
  */
 export const heartbeat = <A = never>(options: HeartbeatOptions<A>): Effect.Effect<never> =>
   Effect.gen(function* () {
     const inbox = options.inbox
+    const breath = options.breath
+    const config = options.breathConfig ?? defaultBreathConfig
+    const cost = options.cost ?? config.costPerTick
+    const day = options.day ?? Effect.map(Clock.currentTimeMillis, (now) => dayOf(new Date(now)))
+
+    const persist = (next: Breath): Effect.Effect<void> =>
+      options.onBreath === undefined ? Effect.void : options.onBreath(next)
+
+    /** Change the breath in place and hand the new state back. */
+    const breathe = (change: (before: Breath) => Breath): Effect.Effect<void> =>
+      Effect.gen(function* () {
+        if (breath === undefined) return
+        const next = change(yield* Ref.get(breath))
+        yield* Ref.set(breath, next)
+        yield* persist(next)
+      })
+
     const beat = () =>
       Effect.gen(function* () {
         const input = inbox === undefined ? [] : yield* inbox.drain(options.maxInputsPerTick)
         yield* options.tick(input).pipe(
           Effect.catchCause((cause) => options.onError?.(cause) ?? Effect.void),
         )
+        // Compute was spent even when the tick failed.
+        if (breath !== undefined) {
+          const today = yield* day
+          yield* breathe((before) => spend(before, cost, today))
+        }
       })
-    const wait =
-      inbox === undefined
-        ? Effect.sleep(options.interval)
-        : Effect.raceFirst(Effect.sleep(options.interval), inbox.awaitInput())
+
+    const wait = Effect.gen(function* () {
+      const before = breath === undefined ? undefined : yield* Ref.get(breath)
+      const interval =
+        before === undefined ? options.interval : Duration.millis(intervalOf(before, config))
+      const arrived =
+        inbox === undefined
+          ? yield* Effect.sleep(interval).pipe(Effect.as(false))
+          : yield* Effect.raceFirst(
+              Effect.sleep(interval).pipe(Effect.as(false)),
+              inbox.awaitInput().pipe(Effect.as(true)),
+            )
+      if (before !== undefined) {
+        yield* breathe((current) => (arrived ? arrive(current, config) : idle(current, config)))
+      }
+    })
 
     // The heartbeat fires at once, then waits between beats.
     yield* beat()

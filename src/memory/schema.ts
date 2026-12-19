@@ -149,6 +149,14 @@ const migrations: readonly (readonly string[])[] = [
     `ALTER TABLE notes ADD COLUMN archived_at TEXT`,
     `CREATE INDEX episodes_distilled ON episodes(distilled_at)`,
   ],
+  // v10: harness state - small facts the harness keeps between lives (the breath).
+  [
+    `CREATE TABLE harness_state (
+       key TEXT PRIMARY KEY,
+       value TEXT NOT NULL,
+       updated_at TEXT NOT NULL
+     )`,
+  ],
 ]
 
 /** Open (or create) a memory database and bring its schema up to date. */

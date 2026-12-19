@@ -272,4 +272,34 @@ describe("tick: how I feel", () => {
     expect(error.reason).toBe("no-rest")
     expect(mem.drives()).toEqual(saved)
   })
+
+  test("the day's energy budget is felt as the energy drive", async () => {
+    const outcome = await Effect.runPromise(
+      runTick({ energy: 1 }, ports(scriptedModel({ calls: [rest({})] }))),
+    )
+
+    expect(outcome.drives.energy).toBe(1)
+  })
+
+  test("a lighter budget never quiets a louder need", async () => {
+    const without = await Effect.runPromise(runTick({}, ports(scriptedModel({ calls: [rest({})] }))))
+    const light = await Effect.runPromise(
+      runTick({ energy: 0.1 }, ports(scriptedModel({ calls: [rest({})] }))),
+    )
+
+    expect(light.drives.energy).toBe(without.drives.energy)
+  })
+
+  test("an unreadable energy is ignored and a wild one is clamped", async () => {
+    const without = await Effect.runPromise(runTick({}, ports(scriptedModel({ calls: [rest({})] }))))
+    const broken = await Effect.runPromise(
+      runTick({ energy: Number.NaN }, ports(scriptedModel({ calls: [rest({})] }))),
+    )
+    const wild = await Effect.runPromise(
+      runTick({ energy: 7 }, ports(scriptedModel({ calls: [rest({})] }))),
+    )
+
+    expect(broken.drives.energy).toBe(without.drives.energy)
+    expect(wild.drives.energy).toBe(1)
+  })
 })

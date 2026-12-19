@@ -1,7 +1,18 @@
 import { Plugin, Tool } from "@opencode/plugin/effect"
 import { Cause, Deferred, type Duration, Effect, Ref, Schema, type Scope, Stream } from "effect"
 import { basename, join } from "node:path"
-import { heartbeat } from "../brain/heartbeat"
+import {
+  arrive,
+  type Breath,
+  type BreathConfig,
+  decodeBreath,
+  defaultBreathConfig,
+  encodeBreath,
+  energyNeedOf,
+  energyOf,
+  restoreBreath,
+} from "../brain/breathing"
+import { dayOf, heartbeat } from "../brain/heartbeat"
 import { momentAt } from "../brain/moment"
 import { TickError, type Clock, type Model, type ToolExecute, type World } from "../brain/ports"
 import { lostBeats, tickOnce, wake, WORLD_BEAT } from "../brain/survival"
@@ -27,15 +38,18 @@ import { SELF_TOOL_NAME, selfTool } from "../self/tool"
 /** The one plugin a Vigil boots with. */
 export const VIGIL_PLUGIN_ID = "vigil"
 
-/** How long between heartbeats when nothing adapts it yet. */
+/** The wait between beats when no breath adapts it. */
 export const HEARTBEAT_INTERVAL = "60 seconds" satisfies Duration.Input
+
+/** Where the breath is kept in the mind, so a restart resumes the rhythm. */
+export const BREATH_STATE_KEY = "breath"
 
 export interface VigilPluginOptions {
   /** The mind to live in; defaults to `vigil.db` in the room directory. */
   readonly memory?: Memory
   readonly databaseFile?: string
-  /** Fixed heartbeat interval in v0.1; the adaptive one arrives later. */
-  readonly interval?: Duration.Input
+  /** The rhythm's shape; defaults to the adaptive heartbeat's own. */
+  readonly breath?: Partial<BreathConfig>
   readonly limits?: TickLimits
   /** Where sleep jobs are placed; defaults to the in-process Bun.cron. */
   readonly cron?: Cron
@@ -181,6 +195,19 @@ export const makeVigilPlugin = (log: EventLog, options: VigilPluginOptions = {})
         )
         // The mind is the one source of truth for my age; wake has just saved it.
         const currentLife = () => memory.life() ?? reconciled.life
+
+        // The rhythm of this life: restored from the mind so a restart resumes
+        // breathing where it stopped, and saved again after every change. A
+        // backlog in front of me starts the rhythm at its floor - input is here.
+        const breathConfig: BreathConfig = { ...defaultBreathConfig, ...options.breath }
+        const remembered = restoreBreath(
+          decodeBreath(memory.readState(BREATH_STATE_KEY)),
+          dayOf(yield* clock.now()),
+          breathConfig,
+        )
+        const breath = yield* Ref.make(
+          reconciled.backlog.length > 0 ? arrive(remembered, breathConfig) : remembered,
+        )
 
         const world: World = {
           computer,
@@ -374,29 +401,43 @@ export const makeVigilPlugin = (log: EventLog, options: VigilPluginOptions = {})
             clock,
             life: currentLife(),
             tick: (input) =>
-              runTick(input, { model, memory, world, clock, self }, options.limits ?? defaultTickLimits),
+              runTick(input, { model, memory, world, clock, self }, options.limits ?? defaultTickLimits).pipe(
+                // Input in front of me keeps me quick: the rhythm drops to its floor.
+                Effect.tap(() =>
+                  (input.inbox?.length ?? 0) > 0
+                    ? Ref.update(breath, (before) => arrive(before, breathConfig))
+                    : Effect.void,
+                ),
+              ),
           })
           return lived.outcome
         }).pipe(
           Effect.tap((outcome) =>
-            Effect.sync(() =>
-              log.emit({
-                type: "vigil.tick",
-                source: "vigil",
-                data: {
-                  toolCalls: outcome.toolCalls,
-                  drives: outcome.drives,
-                  episode: outcome.episode?.id ?? null,
-                  note: outcome.note?.id ?? null,
-                  thread: outcome.thread?.id ?? null,
-                },
-              }),
-            ),
+            Effect.gen(function* () {
+              const energy = energyNeedOf(yield* Ref.get(breath), breathConfig)
+              yield* Effect.sync(() =>
+                log.emit({
+                  type: "vigil.tick",
+                  source: "vigil",
+                  data: {
+                    energy,
+                    toolCalls: outcome.toolCalls,
+                    drives: outcome.drives,
+                    episode: outcome.episode?.id ?? null,
+                    note: outcome.note?.id ?? null,
+                    thread: outcome.thread?.id ?? null,
+                  },
+                }),
+              )
+            }),
           ),
         )
 
         yield* heartbeat({
-          interval: options.interval ?? HEARTBEAT_INTERVAL,
+          interval: HEARTBEAT_INTERVAL,
+          breath,
+          breathConfig,
+          day: Effect.map(clock.now(), dayOf),
           tick: () => tick,
           onError: (cause) =>
             Effect.sync(() =>
@@ -406,6 +447,15 @@ export const makeVigilPlugin = (log: EventLog, options: VigilPluginOptions = {})
                 data: { cause: Cause.pretty(cause) },
               }),
             ),
+          onBreath: (next: Breath) =>
+            Effect.sync(() => {
+              memory.writeState(BREATH_STATE_KEY, encodeBreath(next))
+              log.emit({
+                type: "vigil.breath",
+                source: "vigil",
+                data: { ...next, energy: energyOf(next, breathConfig) },
+              })
+            }),
         }).pipe(Effect.forkScoped)
 
         // Sleep: the subconscious on the in-process cron. One-shot generative

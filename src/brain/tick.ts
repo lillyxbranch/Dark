@@ -27,6 +27,11 @@ export interface TickInput {
    * they were last felt.
    */
   readonly drives?: DriveLevels
+  /**
+   * How loud the day's energy budget makes the energy need (0 content,
+   * 1 exhausted). It can only make the need louder, never quieter.
+   */
+  readonly energy?: number
   readonly identity?: IdentityCard
   /**
    * What identifies this tick's work. A retried tick keeps its key, so the
@@ -57,6 +62,15 @@ const persistFocus = (memory: TickPorts["memory"], focus: string, summary: strin
     return memory.updateThread(existing.id, summary.length > 0 ? { summary } : {}) ?? existing
   }
   return memory.openThread({ title: focus, summary })
+}
+
+/**
+ * The day's energy budget, felt: a low budget raises the energy drive, but it
+ * can never quiet a need that is already louder.
+ */
+const withBudget = (drives: DriveLevels, energy: number | undefined): DriveLevels => {
+  if (energy === undefined || !Number.isFinite(energy)) return drives
+  return { ...drives, energy: Math.max(drives.energy, Math.min(1, Math.max(0, energy))) }
 }
 
 /**
@@ -130,15 +144,18 @@ export const runTick = (
 
     // What living did to my needs: the turn is finished, and rest's contents
     // say what else happened.
-    const drives = satisfy(
-      felt,
-      satisfactionOf({
-        perceived: (input.inbox ?? []).length,
-        recalled: working.recalls.length,
-        journaled: rest.journal !== undefined,
-        noted: rest.note !== undefined,
-        focused: rest.focus !== undefined,
-      }),
+    const drives = withBudget(
+      satisfy(
+        felt,
+        satisfactionOf({
+          perceived: (input.inbox ?? []).length,
+          recalled: working.recalls.length,
+          journaled: rest.journal !== undefined,
+          noted: rest.note !== undefined,
+          focused: rest.focus !== undefined,
+        }),
+      ),
+      input.energy,
     )
 
     const ts = now.toISOString()
