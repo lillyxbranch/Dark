@@ -104,6 +104,16 @@ const migrations: readonly (readonly string[])[] = [
        consolidated_at TEXT
      )`,
   ],
+  // v5: sleep marks - what consolidation has already slept over, the gist a
+  // fading episode is compressed to, and the archive a stale note is set aside
+  // in. Nothing is ever deleted: these are states, not removals.
+  [
+    `ALTER TABLE episodes ADD COLUMN gist TEXT`,
+    `ALTER TABLE episodes ADD COLUMN distilled_at TEXT`,
+    `ALTER TABLE episodes ADD COLUMN compressed_at TEXT`,
+    `ALTER TABLE notes ADD COLUMN archived_at TEXT`,
+    `CREATE INDEX episodes_distilled ON episodes(distilled_at)`,
+  ],
 ]
 
 /** Open (or create) a memory database and bring its schema up to date. */
