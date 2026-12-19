@@ -45,11 +45,12 @@ truth.
 - **Agent engine:** OpenCode embedded in-process - `@opencode/sdk` (Promise) via
   `@opencode/sdk/effect` (Effect-native flavor), with Vigil implemented as an
   `@opencode/plugin` (Effect flavor: `@opencode/plugin/effect`).
-- **Models:** SubQ Savant 1.4 and SubQ Snap 1.3 via the `subq-alt` OpenCode
-  provider (API key from `SUBQ_API_KEY_ALT` in the environment) at
-  `https://api.subq.ai/v1`. Model IDs are pinned in harness code
-  (`subq-alt/subq-savant-1.4`; Snap `subq-snap-1.3`), never taken from
-  configuration defaults.
+- **Models:** Every model call goes through the `subq-alt` OpenCode provider
+  (API key from `SUBQ_API_KEY_ALT` in the environment) at
+  `https://api.subq.ai/v1` - no other provider or model is ever used. Savant
+  `subq-alt/subq-savant-1.4` for ticks, Snap `subq-alt/subq-snap-1.3` for
+  decisions. Model IDs are pinned in harness code and passed explicitly, never
+  taken from configuration or catalog defaults.
 - **No TUI** (decided 2026-12-19): the embedded host opens no HTTP listener, so
   no TUI/desktop/web client can attach. Observation is CLI logs only.
 
@@ -314,10 +315,10 @@ or abandoned, and can be preempted by a high-salience input.
   ("worth an interrupt?", "how novel?", "how important is this episode?").
   It is a decision model (`noul`/`choice`/`score` with probabilities), consumed
   through OpenCode's decision-model support (the `classify` tool /
-  `experimental.generate.decisions`), which exposes all three question types
-  with probabilities and confidence. The direct Decisions API remains the
-  fallback for what that path does not expose (e.g. image input) or if the
-  experimental API changes.
+  `experimental.generate.decisions`) with the model `subq-alt/subq-snap-1.3`
+  always passed explicitly - never a catalog default. The direct Decisions API
+  (same `SUBQ_API_KEY_ALT` key) remains the fallback for what that path does
+  not expose (e.g. image input) or if the experimental API changes.
 - No second LLM loop: the only model loop in the brain is the tick itself; the
   subconscious work is deterministic harness code plus Snap calls.
 
