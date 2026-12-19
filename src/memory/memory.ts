@@ -24,6 +24,11 @@ export interface EpisodeInput {
   /** -1..1, how it felt. */
   readonly valence?: number
   readonly embedding?: readonly number[]
+  /**
+   * What work this episode records. Writing the same work again returns the
+   * first episode instead of a second one - a retried tick cannot duplicate it.
+   */
+  readonly workKey?: string
 }
 
 export interface Episode {
@@ -115,6 +120,42 @@ export interface DayPageInput {
   readonly page: string
 }
 
+/** One input waiting in the durable inbox: an operator note, a chat line, a clock event. */
+export interface InboxItem {
+  readonly id: number
+  readonly item: string
+  readonly source: string
+  readonly receivedAt: string
+}
+
+export interface InboxInput {
+  readonly item: string
+  /** Where it came from: `operator` (the default), `chat`, `clock`, a sense's name. */
+  readonly source?: string
+}
+
+/** One step of life to checkpoint: what it consumed and where it aged to. */
+export interface LifeStep {
+  /** Inbox rows this step handled. */
+  readonly consumed?: readonly number[]
+  readonly life: LifeRecord
+}
+
+/**
+ * Vigil's age: how much world time it has existed through and how much of it it
+ * actually lived. The difference is lost time - downtime, failed ticks, sleeps.
+ */
+export interface LifeRecord {
+  readonly bornAt: string
+  /** World beats since birth: time that passed, lived or not. */
+  readonly worldBeats: number
+  /** Ticks that were actually lived to their rest. */
+  readonly livedTicks: number
+  readonly boots: number
+  /** The last wall-clock moment this life was known to be alive. */
+  readonly lastSeenAt: string
+}
+
 /** One day of Vigil's life: its page, how many episodes it held, when it was written. */
 export interface DayPage {
   readonly day: string
@@ -132,6 +173,15 @@ export interface EntityMemory {
   readonly history: readonly Note[]
   readonly episodes: readonly Episode[]
   readonly links: readonly Link[]
+}
+
+/**
+ * How I felt last time I woke: the drive levels I left behind and when.
+ * Drift is measured from `updatedAt`, so a restart resumes where feeling stopped.
+ */
+export interface DriveState {
+  readonly levels: Readonly<Record<string, number>>
+  readonly updatedAt: string
 }
 
 export interface MemoryOptions {
@@ -155,6 +205,24 @@ export interface Memory {
   readonly writeDayPage: (input: DayPageInput) => DayPage
   readonly link: (from: MemoryId, to: MemoryId, rel: string) => Link
   readonly touch: (id: MemoryId) => TouchedMemory | null
+  /** The one life record, or null before the first boot. */
+  readonly life: () => LifeRecord | null
+  readonly saveLife: (record: LifeRecord) => LifeRecord
+  /** Queue an input durably; it stays pending until consumed. */
+  readonly enqueueInbox: (input: InboxInput) => InboxItem
+  /** The oldest pending inputs, bounded. */
+  readonly pendingInbox: (limit?: number) => readonly InboxItem[]
+  /** Mark inputs as handled. Idempotent: consumed inputs never return. */
+  readonly consumeInbox: (ids: readonly number[]) => void
+  /**
+   * One durable step of life: its inputs are consumed and the life record
+   * advances together, so a crash can never separate them.
+   */
+  readonly advanceLife: (step: LifeStep) => LifeRecord
+  /** The drives I last left behind, or null if I have never felt anything. */
+  readonly drives: () => DriveState | null
+  /** Persist how I feel now; replaces the previous state. */
+  readonly writeDrives: (levels: Readonly<Record<string, number>>) => DriveState
   readonly close: () => void
 }
 
@@ -203,6 +271,28 @@ interface DayRow {
   readonly page: string | null
   readonly episode_count: number
   readonly consolidated_at: string | null
+}
+
+interface LifeRow {
+  readonly born_at: string
+  readonly world_beats: number
+  readonly lived_ticks: number
+  readonly boots: number
+  readonly last_seen_at: string
+}
+
+interface InboxRow {
+  readonly id: number
+  readonly item: string
+  readonly source: string
+  readonly received_at: string
+  readonly consumed_at: string | null
+}
+
+interface DriveRow {
+  readonly name: string
+  readonly level: number
+  readonly updated_at: string
 }
 
 const clamp = (value: number, min: number, max: number): number => Math.min(max, Math.max(min, value))
@@ -266,6 +356,21 @@ const toDayPage = (row: DayRow): DayPage => ({
   consolidatedAt: row.consolidated_at,
 })
 
+const toLife = (row: LifeRow): LifeRecord => ({
+  bornAt: row.born_at,
+  worldBeats: row.world_beats,
+  livedTicks: row.lived_ticks,
+  boots: row.boots,
+  lastSeenAt: row.last_seen_at,
+})
+
+const toInboxItem = (row: InboxRow): InboxItem => ({
+  id: row.id,
+  item: row.item,
+  source: row.source,
+  receivedAt: row.received_at,
+})
+
 /** Turn free text into a safe FTS5 MATCH expression (any term may match). */
 export const toFtsQuery = (query: string): string | null => {
   const terms = query.match(/[\p{L}\p{N}_]+/gu)
@@ -290,10 +395,11 @@ export const makeMemory = (options: MemoryOptions = {}): Memory => {
   const now = options.now ?? (() => new Date())
 
   const insertEpisode = db.prepare(`
-    INSERT INTO episodes (ts, day, kind, summary, detail, embedding, importance, valence, strength, last_access)
-    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+    INSERT INTO episodes (ts, day, kind, summary, detail, embedding, importance, valence, strength, last_access, work_key)
+    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
     RETURNING id
   `)
+  const episodeByWork = db.prepare(`SELECT * FROM episodes WHERE work_key = ?`)
   const getEpisode = db.prepare(`SELECT * FROM episodes WHERE id = ?`)
   const searchEpisodes = db.prepare(`
     SELECT e.* FROM episodes_fts f JOIN episodes e ON e.id = f.rowid
@@ -366,6 +472,38 @@ export const makeMemory = (options: MemoryOptions = {}): Memory => {
   const getDay = db.prepare(`SELECT * FROM days WHERE day = ?`)
   const embeddableEpisodes = db.prepare(`SELECT * FROM episodes WHERE embedding IS NOT NULL`)
   const embeddableNotes = db.prepare(`SELECT * FROM notes WHERE embedding IS NOT NULL AND valid_to IS NULL`)
+  const getLife = db.prepare(`SELECT * FROM life WHERE id = 1`)
+  const putLife = db.prepare(`
+    INSERT INTO life (id, born_at, world_beats, lived_ticks, boots, last_seen_at)
+    VALUES (1, ?, ?, ?, ?, ?)
+    ON CONFLICT(id) DO UPDATE SET
+      born_at = excluded.born_at, world_beats = excluded.world_beats,
+      lived_ticks = excluded.lived_ticks, boots = excluded.boots,
+      last_seen_at = excluded.last_seen_at
+  `)
+  const insertInbox = db.prepare(`
+    INSERT INTO inbox (item, source, received_at) VALUES (?, ?, ?) RETURNING *
+  `)
+  const pendingInboxAll = db.prepare(`SELECT * FROM inbox WHERE consumed_at IS NULL ORDER BY id`)
+  const pendingInboxLimited = db.prepare(`SELECT * FROM inbox WHERE consumed_at IS NULL ORDER BY id LIMIT ?`)
+
+  const saveLife = (record: LifeRecord): LifeRecord => {
+    putLife.run(record.bornAt, record.worldBeats, record.livedTicks, record.boots, record.lastSeenAt)
+    return record
+  }
+
+  const consumeInbox = (ids: readonly number[]): void => {
+    if (ids.length === 0) return
+    const placeholders = ids.map(() => "?").join(", ")
+    db.prepare(`UPDATE inbox SET consumed_at = ? WHERE id IN (${placeholders}) AND consumed_at IS NULL`).run(
+      now().toISOString(),
+      ...ids,
+    )
+  }
+
+  const readDriveRows = db.prepare(`SELECT name, level, updated_at FROM drives ORDER BY name`)
+  const clearDrives = db.prepare(`DELETE FROM drives`)
+  const saveDrive = db.prepare(`INSERT INTO drives (name, level, updated_at) VALUES (?, ?, ?)`)
 
   /** Gather every candidate any retrieval method found, fused with RRF. */
   const gatherCandidates = (query: string): Candidate[] => {
@@ -446,6 +584,11 @@ export const makeMemory = (options: MemoryOptions = {}): Memory => {
 
   return {
     writeEpisode: (input) => {
+      // A retried piece of work finds its first episode and writes nothing new.
+      if (input.workKey !== undefined) {
+        const existing = episodeByWork.get(input.workKey) as EpisodeRow | null
+        if (existing !== null) return toEpisode(existing)
+      }
       const ts = input.ts ?? now().toISOString()
       const day = ts.slice(0, 10)
       const importance = clamp(input.importance ?? 5, 1, 10)
@@ -465,6 +608,7 @@ export const makeMemory = (options: MemoryOptions = {}): Memory => {
           valence,
           importance / 10,
           ts,
+          input.workKey ?? null,
         ) as { id: number }
         bumpDay.run(day)
         return row
@@ -593,6 +737,50 @@ export const makeMemory = (options: MemoryOptions = {}): Memory => {
     link: (from, to, rel) => {
       insertLink.run(from, to, rel, now().toISOString())
       return { from, to, rel }
+    },
+
+    life: () => {
+      const row = getLife.get() as LifeRow | null
+      return row === null ? null : toLife(row)
+    },
+
+    saveLife: (record) => saveLife(record),
+
+    enqueueInbox: (input) =>
+      toInboxItem(insertInbox.get(input.item, input.source ?? "operator", now().toISOString()) as InboxRow),
+
+    pendingInbox: (limit) =>
+      (limit === undefined
+        ? (pendingInboxAll.all() as InboxRow[])
+        : (pendingInboxLimited.all(limit) as InboxRow[])
+      ).map(toInboxItem),
+
+    consumeInbox: (ids) => consumeInbox(ids),
+
+    advanceLife: (step) => {
+      db.transaction(() => {
+        consumeInbox(step.consumed ?? [])
+        saveLife(step.life)
+      })()
+      return step.life
+    },
+
+    drives: () => {
+      const rows = readDriveRows.all() as DriveRow[]
+      if (rows.length === 0) return null
+      return {
+        levels: Object.fromEntries(rows.map((row) => [row.name, row.level])),
+        updatedAt: rows[0]!.updated_at,
+      }
+    },
+
+    writeDrives: (levels) => {
+      const at = now().toISOString()
+      db.transaction(() => {
+        clearDrives.run()
+        for (const [name, level] of Object.entries(levels)) saveDrive.run(name, level, at)
+      })()
+      return { levels: { ...levels }, updatedAt: at }
     },
 
     close: () => db.close(),
