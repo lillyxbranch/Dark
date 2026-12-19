@@ -6,7 +6,7 @@ import type { TickPorts } from "../src/brain/ports"
 import { chatSense, perceivedText, startSenses, type PerceivedInput } from "../src/brain/senses"
 import { runTick } from "../src/brain/tick"
 import { makeMemory } from "../src/memory/memory"
-import { makeChat } from "../src/world/chat"
+import { makeLoopbackBus } from "../src/world/chat"
 import { makeComputer } from "../src/world/computer"
 import { fixedClock, fixedWorld, scriptedModel } from "./support/ports"
 
@@ -19,13 +19,13 @@ describe("perception: from the world into a tick", () => {
       Effect.scoped(
         Effect.gen(function* () {
           const computer = yield* makeComputer()
-          const chat = yield* makeChat()
+          const bus = yield* makeLoopbackBus()
           const inbox = yield* makeInbox<PerceivedInput>()
-          yield* startSenses([chatSense(chat.incoming, computer)], inbox)
+          yield* startSenses([chatSense(bus.incoming, computer)], inbox)
 
           yield* computer.setPower(true)
           yield* computer.discover("chat")
-          yield* chat.say({ from: "Nova", text: "are you awake?" })
+          yield* bus.send({ from: "Nova", text: "are you awake?" })
           const input = yield* inbox.take()
 
           const model = scriptedModel({ calls: [{ id: "call-1", name: "rest", input: {} }] })

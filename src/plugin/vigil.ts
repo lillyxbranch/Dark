@@ -2,15 +2,18 @@ import { Plugin, Tool } from "@opencode/plugin/effect"
 import { Cause, Deferred, type Duration, Effect, Ref, Schema, type Scope, Stream } from "effect"
 import { basename, join } from "node:path"
 import { heartbeat } from "../brain/heartbeat"
+import { makeInbox } from "../brain/inbox"
 import { momentAt } from "../brain/moment"
 import { TickError, type Clock, type Model, type ToolExecute, type World } from "../brain/ports"
+import { chatSense, perceivedText, startSenses, type PerceivedInput } from "../brain/senses"
 import { lostBeats, tickOnce, wake, WORLD_BEAT } from "../brain/survival"
 import { defaultTickLimits, runTick, type TickLimits } from "../brain/tick"
+import { MAX_INBOX } from "../brain/working-memory"
 import { REST_TOOL_NAME, restTool } from "../brain/tools"
 import { toolJsonSchema, type WorldTime } from "../computer/app"
 import { fileAmazonWorld, makeAmazonApp } from "../computer/apps/amazon"
 import { makeCalculatorApp } from "../computer/apps/calculator"
-import { loopbackChat, makeChatApp } from "../computer/apps/chat"
+import { makeChatApp } from "../computer/apps/chat"
 import { inMemoryNotes, makeNotesApp } from "../computer/apps/notes"
 import { makeComputer } from "../computer/computer"
 import { defaultLimitRules, makeLimits } from "../computer/limits"
@@ -23,6 +26,7 @@ import { bunCron, scheduleSleep, sleepJobs, type Cron } from "../sleep/schedule"
 import { bootstrap } from "../self/identity"
 import { makeSelfModel, selfRevisedEvent } from "../self/self-model"
 import { SELF_TOOL_NAME, selfTool } from "../self/tool"
+import { makeLoopbackBus } from "../world/chat"
 
 /** The one plugin a Vigil boots with. */
 export const VIGIL_PLUGIN_ID = "vigil"
@@ -139,14 +143,17 @@ export const makeVigilPlugin = (log: EventLog, options: VigilPluginOptions = {})
         const roomId = options.roomId ?? basename(ctx.location.directory)
         const worldDir = options.worldDir ?? join(ctx.location.directory, "world")
         const appLimits = makeLimits(defaultLimitRules)
-        const chatBus = loopbackChat()
+        // The bus is both halves of the chat: the app speaks on it, the chat
+        // sense hears it. v0.1 loops back inside this room; another transport
+        // (a shared chat server) swaps in here without touching either half.
+        const bus = yield* makeLoopbackBus()
         const parts = inMemoryParts()
         const notes = inMemoryNotes()
         const computer = makeComputer({
           apps: [
             makeCalculatorApp(),
             makeNotesApp({ store: notes }),
-            makeChatApp({ bus: chatBus, from: "Vigil", limits: appLimits }),
+            makeChatApp({ bus, from: "Vigil", limits: appLimits }),
             makeAmazonApp({
               world: fileAmazonWorld({
                 ordersDir: join(worldDir, "orders", roomId),
@@ -160,6 +167,20 @@ export const makeVigilPlugin = (log: EventLog, options: VigilPluginOptions = {})
           onCall: (record) =>
             log.emit({ type: "computer.call", source: "vigil", data: { ...record } }),
         })
+
+        // What the room hears: the chat sense follows the same computer state
+        // the apps do - nothing is heard from an app that is off or unknown.
+        const inbox = yield* makeInbox<PerceivedInput>()
+        yield* startSenses(
+          [
+            chatSense(bus.incoming, {
+              appAvailable: (app) =>
+                Effect.sync(() => computer.power() && computer.discovered().includes(app)),
+              notificationsEnabled: () => Effect.sync(() => computer.notifications()),
+            }),
+          ],
+          inbox,
+        )
 
         // Waking reconciles my age: the time I was down is existed, not lived,
         // and whatever waited in my inbox is still in front of me.
@@ -368,36 +389,47 @@ export const makeVigilPlugin = (log: EventLog, options: VigilPluginOptions = {})
             }),
         }
 
-        const tick = Effect.gen(function* () {
-          const lived = yield* tickOnce({
-            memory,
-            clock,
-            life: currentLife(),
-            tick: (input) =>
-              runTick(input, { model, memory, world, clock, self }, options.limits ?? defaultTickLimits),
-          })
-          return lived.outcome
-        }).pipe(
-          Effect.tap((outcome) =>
-            Effect.sync(() =>
+        const tick = (inputs: readonly PerceivedInput[]) =>
+          Effect.gen(function* () {
+            yield* Effect.sync(() => {
+              for (const input of inputs) {
+                log.emit({ type: "vigil.input", source: "vigil", data: { sense: input.sense, text: input.text } })
+              }
+            })
+            // What the senses perceived joins the durable inbox before it is
+            // lived: a failed tick leaves it waiting for the next one.
+            yield* Effect.sync(() => {
+              for (const input of inputs) memory.enqueueInbox({ item: perceivedText(input), source: input.sense })
+            })
+            const lived = yield* tickOnce({
+              memory,
+              clock,
+              life: currentLife(),
+              tick: (input) =>
+                runTick(input, { model, memory, world, clock, self }, options.limits ?? defaultTickLimits),
+            })
+            yield* Effect.sync(() =>
               log.emit({
                 type: "vigil.tick",
                 source: "vigil",
                 data: {
-                  toolCalls: outcome.toolCalls,
-                  drives: outcome.drives,
-                  episode: outcome.episode?.id ?? null,
-                  note: outcome.note?.id ?? null,
-                  thread: outcome.thread?.id ?? null,
+                  toolCalls: lived.outcome.toolCalls,
+                  drives: lived.outcome.drives,
+                  episode: lived.outcome.episode?.id ?? null,
+                  note: lived.outcome.note?.id ?? null,
+                  thread: lived.outcome.thread?.id ?? null,
                 },
               }),
-            ),
-          ),
-        )
+            )
+          })
 
         yield* heartbeat({
           interval: options.interval ?? HEARTBEAT_INTERVAL,
-          tick: () => tick,
+          inbox,
+          // Working memory carries at most this many inputs; the rest stay in
+          // the inbox and wake the next tick immediately.
+          maxInputsPerTick: MAX_INBOX,
+          tick,
           onError: (cause) =>
             Effect.sync(() =>
               log.emit({

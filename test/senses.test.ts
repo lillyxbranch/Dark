@@ -9,9 +9,11 @@ import {
   type PerceivedInput,
   type Sense,
 } from "../src/brain/senses"
-import { makeChat } from "../src/world/chat"
+import { makeLoopbackBus } from "../src/world/chat"
 import { makeComputer } from "../src/world/computer"
 import { makeOrderStatusFeed } from "../src/world/orders"
+import { makeChatApp } from "../src/computer/apps/chat"
+import { makeLimits } from "../src/computer/limits"
 
 const run = <A, E>(effect: Effect.Effect<A, E>): Promise<A> => Effect.runPromise(effect)
 
@@ -27,13 +29,13 @@ describe("senses: what reaches my inbox", () => {
       Effect.scoped(
         Effect.gen(function* () {
           const computer = yield* makeComputer()
-          const chat = yield* makeChat()
+          const bus = yield* makeLoopbackBus()
           const inbox = yield* makeInbox<PerceivedInput>()
-          yield* startSenses([chatSense(chat.incoming, computer)], inbox)
+          yield* startSenses([chatSense(bus.incoming, computer)], inbox)
 
           yield* computer.setPower(true)
           yield* computer.discover("chat")
-          yield* chat.say(MESSAGE)
+          yield* bus.send(MESSAGE)
           return yield* inbox.take()
         }),
       ),
@@ -41,6 +43,32 @@ describe("senses: what reaches my inbox", () => {
 
     expect(result).toEqual({ sense: "chat", text: "Nova: are you awake?" })
     expect(perceivedText(result)).toBe("Nova: are you awake?")
+  })
+
+  test("what the chat app says reaches me as perceived input - the bus is both halves", async () => {
+    const result = await run(
+      Effect.scoped(
+        Effect.gen(function* () {
+          const computer = yield* makeComputer()
+          const bus = yield* makeLoopbackBus()
+          const chat = makeChatApp({ bus, from: "Vigil", limits: makeLimits({}) })
+          const inbox = yield* makeInbox<PerceivedInput>()
+          yield* startSenses([chatSense(bus.incoming, computer)], inbox)
+
+          yield* computer.setPower(true)
+          yield* computer.discover("chat")
+          const send = chat.tools.find((tool) => tool.name === "chat.send")
+          if (send === undefined) throw new Error("chat.send is missing")
+          yield* send.handler(
+            { text: "hello, other rooms" },
+            { at: { beat: 1, day: "2026-12-19", wall: "2026-12-19T12:00:00.000Z" } },
+          )
+          return yield* inbox.take()
+        }),
+      ),
+    )
+
+    expect(result).toEqual({ sense: "chat", text: "Vigil: hello, other rooms" })
   })
 
   test("the computer starts off, so chat is not heard until powered and discovered", async () => {
@@ -87,15 +115,15 @@ describe("senses: what reaches my inbox", () => {
       Effect.scoped(
         Effect.gen(function* () {
           const computer = yield* makeComputer()
-          const chat = yield* makeChat()
+          const bus = yield* makeLoopbackBus()
           const inbox = yield* makeInbox<PerceivedInput>()
-          yield* startSenses([chatSense(chat.incoming, computer)], inbox)
+          yield* startSenses([chatSense(bus.incoming, computer)], inbox)
 
           yield* computer.setPower(true)
           yield* computer.discover("chat")
-          yield* chat.say({ from: "Nova", text: "one" })
-          yield* chat.say({ from: "Nova", text: "two" })
-          yield* chat.say({ from: "Nova", text: "three" })
+          yield* bus.send({ from: "Nova", text: "one" })
+          yield* bus.send({ from: "Nova", text: "two" })
+          yield* bus.send({ from: "Nova", text: "three" })
           // Taking waits for the sense, so the order is the order of arrival.
           return [yield* inbox.take(), yield* inbox.take(), yield* inbox.take()]
         }),
