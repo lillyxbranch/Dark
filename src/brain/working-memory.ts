@@ -1,4 +1,5 @@
 import type { DayPage, RecallHit, Thread } from "../memory/memory"
+import type { Computer } from "../computer/computer"
 import { DRIVE_NAMES, type DriveLevels, type IdentityCard } from "../self/identity"
 import { lostTime, type Moment } from "./moment"
 import type { MemoryPort } from "./ports"
@@ -17,6 +18,8 @@ export interface WorkingMemory {
   readonly dayPage: DayPage | null
   readonly recalls: readonly RecallHit[]
   readonly inbox: readonly string[]
+  /** The computer section, rendered from what has been discovered; absent in a world without one. */
+  readonly computer?: string
 }
 
 export interface AssembleInput {
@@ -27,6 +30,8 @@ export interface AssembleInput {
   readonly inbox?: readonly string[]
   /** What to search memory with; inbox text is cued automatically. */
   readonly cues?: readonly string[]
+  /** The room's computer, if it has one. */
+  readonly computer?: Computer
 }
 
 /**
@@ -49,6 +54,16 @@ export const assembleWorkingMemory = (input: AssembleInput): WorkingMemory => {
     dayPage: input.memory.dayPage(input.moment.day),
     recalls: [...recalled.values()].slice(0, MAX_RECALLS),
     inbox: (input.inbox ?? []).slice(0, MAX_INBOX),
+    ...(input.computer === undefined
+      ? {}
+      : {
+          computer: input.computer.prompt({
+            beat: input.moment.localBeat,
+            worldBeat: input.moment.worldBeat,
+            day: input.moment.day,
+            wall: input.moment.wall,
+          }),
+        }),
   }
 }
 
@@ -74,6 +89,9 @@ export const renderWorkingMemory = (working: WorkingMemory): string => {
     "## My world",
     working.identity.world.description,
     ...working.identity.world.facts.map((fact) => `- ${fact}`),
+  ]
+  if (working.computer !== undefined) lines.push("", working.computer)
+  lines.push(
     "",
     "## This moment",
     `World beat ${moment.worldBeat}, local beat ${moment.localBeat}. It is ${moment.day}.`,
@@ -87,7 +105,7 @@ export const renderWorkingMemory = (working: WorkingMemory): string => {
     "",
     "## Today",
     working.dayPage?.page ?? "No page for today yet.",
-  ]
+  )
 
   if (working.recalls.length > 0) {
     lines.push("", "## What comes to mind", ...working.recalls.map((hit) => `- ${hit.text}`))

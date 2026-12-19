@@ -1,11 +1,19 @@
 import { Plugin, Tool } from "@opencode/plugin/effect"
 import { Cause, Deferred, type Duration, Effect, Ref, Schema, type Scope, Stream } from "effect"
-import { join } from "node:path"
+import { basename, join } from "node:path"
 import { heartbeat } from "../brain/heartbeat"
 import { momentAt } from "../brain/moment"
 import { TickError, type Clock, type Model, type ToolExecute, type World } from "../brain/ports"
 import { defaultTickLimits, runTick, type TickLimits } from "../brain/tick"
 import { REST_TOOL_NAME, restTool } from "../brain/tools"
+import { toolJsonSchema, type WorldTime } from "../computer/app"
+import { fileAmazonWorld, makeAmazonApp } from "../computer/apps/amazon"
+import { makeCalculatorApp } from "../computer/apps/calculator"
+import { loopbackChat, makeChatApp } from "../computer/apps/chat"
+import { inMemoryNotes, makeNotesApp } from "../computer/apps/notes"
+import { makeComputer } from "../computer/computer"
+import { defaultLimitRules, makeLimits } from "../computer/limits"
+import { inMemoryParts } from "../computer/parts"
 import type { EventLog } from "../logging/event-log"
 import { makeMemory, type Memory } from "../memory/memory"
 import { pinVigilModel } from "../models/model"
@@ -24,6 +32,10 @@ export interface VigilPluginOptions {
   /** Fixed heartbeat interval in v0.1; the adaptive one arrives later. */
   readonly interval?: Duration.Input
   readonly limits?: TickLimits
+  /** This room's name in the world; defaults to the directory's name. */
+  readonly roomId?: string
+  /** Where the world volume lives; defaults to `world/` in the room directory. */
+  readonly worldDir?: string
 }
 
 /**
@@ -97,12 +109,53 @@ export const makeVigilPlugin = (log: EventLog, options: VigilPluginOptions = {})
 
         // One room, one local clock: every tick advances it by one beat.
         const beats = yield* Ref.make(0)
+        const currentAt = yield* Ref.make<WorldTime>({
+          beat: 0,
+          worldBeat: 0,
+          day: new Date().toISOString().slice(0, 10),
+          wall: new Date().toISOString(),
+        })
+
+        // The computer is the whole external world: the room's only hands.
+        const roomId = options.roomId ?? basename(ctx.location.directory)
+        const worldDir = options.worldDir ?? join(ctx.location.directory, "world")
+        const appLimits = makeLimits(defaultLimitRules)
+        const chatBus = loopbackChat()
+        const parts = inMemoryParts()
+        const notes = inMemoryNotes()
+        const computer = makeComputer({
+          apps: [
+            makeCalculatorApp(),
+            makeNotesApp({ store: notes }),
+            makeChatApp({ bus: chatBus, from: "Vigil", limits: appLimits }),
+            makeAmazonApp({
+              world: fileAmazonWorld({
+                ordersDir: join(worldDir, "orders", roomId),
+                inventoryDir: join(worldDir, "inventory", roomId),
+              }),
+              room: roomId,
+              parts,
+              limits: appLimits,
+            }),
+          ],
+          onCall: (record) =>
+            log.emit({ type: "computer.call", source: "vigil", data: { ...record } }),
+        })
+
         const world: World = {
+          computer,
           moment: () =>
             Effect.gen(function* () {
               const beat = yield* Ref.updateAndGet(beats, (count) => count + 1)
               const now = yield* clock.now()
-              return momentAt({ worldBeat: beat, localBeat: beat, wall: now })
+              const moment = momentAt({ worldBeat: beat, localBeat: beat, wall: now })
+              yield* Ref.set(currentAt, {
+                beat: moment.localBeat,
+                worldBeat: moment.worldBeat,
+                day: moment.day,
+                wall: moment.wall,
+              })
+              return moment
             }),
         }
 
@@ -157,6 +210,40 @@ export const makeVigilPlugin = (log: EventLog, options: VigilPluginOptions = {})
                 return { content: outcome.content ?? "You rest." }
               }),
           })
+        })
+
+        // The computer's apps, as they are discovered. The transform reads the
+        // computer's current state, so a reload after powering on registers the
+        // newly revealed tools - and nothing exists before then.
+        yield* ctx.tool.transform((editor) => {
+          for (const definition of computer.tools()) {
+            editor.add({
+              name: definition.name,
+              description: definition.description,
+              input: toolJsonSchema(definition.fields),
+              execute: (input, tool) =>
+                Effect.gen(function* () {
+                  const at = yield* Ref.get(currentAt)
+                  const revision = computer.revision()
+                  const result = yield* computer
+                    .invoke(
+                      { id: tool.id, name: definition.name, input },
+                      {
+                        at,
+                        ...(tool.cancel === undefined ? {} : { cancel: tool.cancel }),
+                        ...(tool.progress === undefined ? {} : { progress: tool.progress }),
+                      },
+                    )
+                    .pipe(Effect.mapError((error) => new Tool.Error({ message: error.message })))
+                  // Discovery changed the tool set: let the host rebuild it before the next call.
+                  if (computer.revision() !== revision) yield* ctx.tool.reload()
+                  if (result.isError === true) {
+                    return yield* new Tool.Error({ message: result.content })
+                  }
+                  return { content: result.content }
+                }),
+            })
+          }
         })
 
         // The execution of the turn in flight: its events say when it started and settled.

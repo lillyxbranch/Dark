@@ -1,4 +1,6 @@
 import { Deferred, Effect, Ref } from "effect"
+import type { Computer } from "../computer/computer"
+import type { WorldTime } from "../computer/app"
 import {
   TickError,
   type RestInput,
@@ -53,12 +55,24 @@ export const parseRestInput = (input: unknown): RestInput => {
  * not merely advised. Rest can win once; a second rest is refused. When the cap
  * is crossed the turn is aborted with a `TickError` instead of being allowed to
  * speculate forever.
+ *
+ * Beyond rest, the tools are exactly the computer's registered tools: what has
+ * been discovered by this beat, no more.
  */
-export const makeTickTools = (maxToolCalls: number): Effect.Effect<TickTools> =>
+export const makeTickTools = (
+  maxToolCalls: number,
+  computer?: Computer,
+  at: WorldTime = { beat: 0, day: "1970-01-01", wall: new Date(0).toISOString() },
+): Effect.Effect<TickTools> =>
   Effect.gen(function* () {
     const rest = yield* Deferred.make<RestInput>()
     const aborted = yield* Deferred.make<TickError>()
     const calls = yield* Ref.make(0)
+
+    const specs: ToolSpec[] = [
+      restTool,
+      ...(computer?.tools() ?? []).map((tool) => ({ name: tool.name, description: tool.description })),
+    ]
 
     const execute: ToolExecute = (call: ToolCall) =>
       Effect.gen(function* () {
@@ -72,10 +86,21 @@ export const makeTickTools = (maxToolCalls: number): Effect.Effect<TickTools> =>
           return yield* error
         }
         if (call.name !== REST_TOOL_NAME) {
-          return yield* new TickError({
-            reason: "unknown-tool",
-            message: `There is no tool named "${call.name}".`,
-          })
+          if (computer === undefined || !computer.tools().some((tool) => tool.name === call.name)) {
+            return yield* new TickError({
+              reason: "unknown-tool",
+              message: `There is no tool named "${call.name}".`,
+            })
+          }
+          return yield* computer
+            .invoke(call, { at, ...(call.cancel === undefined ? {} : { cancel: call.cancel }) })
+            .pipe(
+              Effect.mapError((error) =>
+                error.reason === "cancelled"
+                  ? new TickError({ reason: "cancelled", message: error.message })
+                  : new TickError({ reason: "unknown-tool", message: error.message }),
+              ),
+            )
         }
         if (yield* Deferred.isDone(rest)) {
           return { content: "You have already rested this turn.", isError: true } satisfies ToolOutcome
@@ -84,5 +109,5 @@ export const makeTickTools = (maxToolCalls: number): Effect.Effect<TickTools> =>
         return { content: "You rest." } satisfies ToolOutcome
       })
 
-    return { specs: [restTool], execute, rest, aborted, calls: Ref.get(calls) }
+    return { specs, execute, rest, aborted, calls: Ref.get(calls) }
   })

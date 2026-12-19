@@ -67,8 +67,14 @@ export const runTick = (
       memory: ports.memory,
       inbox: input.inbox ?? [],
       cues: input.cues ?? [],
+      computer: ports.world.computer,
     })
-    const tools = yield* makeTickTools(limits.maxToolCalls)
+    const tools = yield* makeTickTools(limits.maxToolCalls, ports.world.computer, {
+      beat: moment.localBeat,
+      worldBeat: moment.worldBeat,
+      day: moment.day,
+      wall: moment.wall,
+    })
 
     yield* ports.model.turn({ context: renderWorkingMemory(working), prompt: wakePrompt(), tools }).pipe(
       Effect.timeout(limits.timeout),
