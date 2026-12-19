@@ -1,6 +1,7 @@
 import { Plugin, Tool } from "@opencode/plugin/effect"
 import { Cause, Deferred, type Duration, Effect, Ref, Schema, type Scope, Stream } from "effect"
 import { basename, join } from "node:path"
+import { GOALS_TOOL_NAME, goalsTool } from "../brain/goals"
 import { heartbeat } from "../brain/heartbeat"
 import { momentAt } from "../brain/moment"
 import { TickError, type Clock, type Model, type ToolExecute, type World } from "../brain/ports"
@@ -16,7 +17,7 @@ import { makeComputer } from "../computer/computer"
 import { defaultLimitRules, makeLimits } from "../computer/limits"
 import { inMemoryParts } from "../computer/parts"
 import type { EventLog } from "../logging/event-log"
-import { makeMemory, type Memory } from "../memory/memory"
+import { makeMemory, type Memory, type Thread } from "../memory/memory"
 import { pinVigilModel, SAVANT } from "../models/model"
 import { sleepModelFrom } from "../sleep/model"
 import { bunCron, scheduleSleep, sleepJobs, type Cron } from "../sleep/schedule"
@@ -72,6 +73,13 @@ const SelfInputSchema = Schema.Struct({
   action: Schema.optional(Schema.Literals(["read", "history", "revise"])),
   version: Schema.optional(Schema.Number),
   text: Schema.optional(Schema.String),
+})
+
+/** The arguments the goals tool accepts. */
+const GoalsInputSchema = Schema.Struct({
+  action: Schema.optional(Schema.Literals(["list", "add", "complete", "abandon"])),
+  title: Schema.optional(Schema.String),
+  summary: Schema.optional(Schema.String),
 })
 
 /**
@@ -182,6 +190,10 @@ export const makeVigilPlugin = (log: EventLog, options: VigilPluginOptions = {})
         // The mind is the one source of truth for my age; wake has just saved it.
         const currentLife = () => memory.life() ?? reconciled.life
 
+        // What I was in the middle of: attention carries the focus from tick to
+        // tick, and a restart resumes the freshest open loop instead of amnesia.
+        const focus = yield* Ref.make<Thread | null>(memory.openLoops()[0] ?? null)
+
         const world: World = {
           computer,
           moment: () =>
@@ -254,6 +266,12 @@ export const makeVigilPlugin = (log: EventLog, options: VigilPluginOptions = {})
             description: restTool.description,
             input: RestInputSchema,
             execute: throughTurn(REST_TOOL_NAME, "You rest."),
+          })
+          editor.add({
+            name: GOALS_TOOL_NAME,
+            description: goalsTool.description,
+            input: GoalsInputSchema,
+            execute: throughTurn(GOALS_TOOL_NAME, "Done."),
           })
           editor.add({
             name: SELF_TOOL_NAME,
@@ -374,8 +392,17 @@ export const makeVigilPlugin = (log: EventLog, options: VigilPluginOptions = {})
             clock,
             life: currentLife(),
             tick: (input) =>
-              runTick(input, { model, memory, world, clock, self }, options.limits ?? defaultTickLimits),
+              Ref.get(focus).pipe(
+                Effect.flatMap((current) =>
+                  runTick(
+                    { ...input, focus: current },
+                    { model, memory, world, clock, self },
+                    options.limits ?? defaultTickLimits,
+                  ),
+                ),
+              ),
           })
+          yield* Ref.set(focus, lived.outcome.focus)
           return lived.outcome
         }).pipe(
           Effect.tap((outcome) =>
@@ -389,6 +416,7 @@ export const makeVigilPlugin = (log: EventLog, options: VigilPluginOptions = {})
                   episode: outcome.episode?.id ?? null,
                   note: outcome.note?.id ?? null,
                   thread: outcome.thread?.id ?? null,
+                  focus: outcome.focus?.id ?? null,
                 },
               }),
             ),

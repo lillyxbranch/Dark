@@ -2,6 +2,7 @@ import { Deferred, Duration, Effect } from "effect"
 import type { Episode, Note, Thread } from "../memory/memory"
 import { identityCard, type DriveLevels, type IdentityCard } from "../self/identity"
 import { makeSelfTool } from "../self/tool"
+import { attend, nextFocus } from "./attention"
 import { drift, normalizeLevels, satisfactionOf, satisfy, valenceOf } from "./drives"
 import { makeGoalsTool } from "./goals"
 import { TickError, type RestInput, type TickPorts } from "./ports"
@@ -30,6 +31,11 @@ export interface TickInput {
   readonly drives?: DriveLevels
   readonly identity?: IdentityCard
   /**
+   * The goal I was attending to when I last rested. Attention carries it into
+   * this tick unless something more alive or a salient input takes over.
+   */
+  readonly focus?: Thread | null
+  /**
    * What identifies this tick's work. A retried tick keeps its key, so the
    * episode it already wrote is found instead of written a second time.
    */
@@ -42,6 +48,8 @@ export interface TickOutcome {
   readonly episode: Episode | null
   readonly note: Note | null
   readonly thread: Thread | null
+  /** The goal carried into the next tick: rest's, or the one still attended. */
+  readonly focus: Thread | null
   readonly toolCalls: number
   /** The drive levels after this tick's living, already persisted. */
   readonly drives: DriveLevels
@@ -61,7 +69,10 @@ export const wakePrompt = (first = false): string =>
 
 /** Focus is the thread I am attending to: resume the matching loop or open one. */
 const persistFocus = (memory: TickPorts["memory"], focus: string, summary: string): Thread => {
-  const existing = memory.openLoops().find((thread) => thread.title === focus)
+  const wanted = focus.trim().toLowerCase()
+  const existing = memory
+    .openLoops()
+    .find((thread) => thread.id === focus || thread.title.trim().toLowerCase() === wanted)
   if (existing !== undefined) {
     return memory.updateThread(existing.id, summary.length > 0 ? { summary } : {}) ?? existing
   }
@@ -87,8 +98,9 @@ export const runTick = (
     const identity = input.identity ?? identityCard
     const self = ports.self
     const now = yield* ports.clock.now()
+    const goals = ports.memory.openLoops()
     // The first tick of a life: nothing has been lived yet and no goal exists.
-    const first = moment.livedTicks === 0 && ports.memory.openLoops().length === 0
+    const first = moment.livedTicks === 0 && goals.length === 0
 
     // How I feel on waking: what I left behind, aged by the time I was away.
     const persisted = input.drives === undefined ? ports.memory.drives() : null
@@ -99,6 +111,16 @@ export const runTick = (
     const elapsed = persisted === null ? 0 : now.getTime() - Date.parse(persisted.updatedAt)
     const felt = drift(remembered, elapsed)
 
+    // What claims me this tick: the goal I carry, unless it is gone, something
+    // more alive exists and I carry nothing, or a salient input cuts in.
+    const attention = attend({
+      goals,
+      drives: felt,
+      at: now,
+      carried: input.focus ?? null,
+      inbox: input.inbox ?? [],
+    })
+
     const working = assembleWorkingMemory({
       identity,
       drives: felt,
@@ -108,6 +130,7 @@ export const runTick = (
       inbox: input.inbox ?? [],
       cues: input.cues ?? [],
       computer: ports.world.computer,
+      attention,
     })
     const tools = yield* makeTickTools({
       maxToolCalls: limits.maxToolCalls,
@@ -156,7 +179,7 @@ export const runTick = (
         recalled: working.recalls.length,
         journaled: rest.journal !== undefined,
         noted: rest.note !== undefined,
-        focused: rest.focus !== undefined,
+        focused: attention.focus !== null || rest.focus !== undefined,
       }),
     )
 
@@ -180,9 +203,19 @@ export const runTick = (
         : ports.memory.writeNote({ kind: "reflection", subject: SELF_NOTE_SUBJECT, text: rest.note })
     const thread = rest.focus === undefined ? null : persistFocus(ports.memory, rest.focus, rest.journal ?? "")
 
+    // What carries into the next tick. An interruption only holds attention for
+    // its tick, so after one I hand back what I had been carrying, not what cut in.
+    const focus = nextFocus({
+      attended: attention.interruption === null ? attention.focus : attention.carried,
+      restFocus: thread,
+      goals: ports.memory.openLoops(),
+      drives,
+      at: now,
+    })
+
     // Persist how I feel now - even on a quiet tick - so the next tick (or the
     // next life) wakes from here instead of re-living old time.
     ports.memory.writeDrives(drives)
 
-    return { rest, episode, note, thread, toolCalls, drives }
+    return { rest, episode, note, thread, focus, toolCalls, drives }
   })

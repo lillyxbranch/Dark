@@ -1,7 +1,6 @@
 import { Effect } from "effect"
 import type { Thread } from "../memory/memory"
-import type { ToolOutcome, ToolSpec } from "./ports"
-import type { MemoryPort } from "./ports"
+import type { MemoryPort, ToolOutcome, ToolSpec } from "./ports"
 import type { TickTool } from "./tools"
 
 /**

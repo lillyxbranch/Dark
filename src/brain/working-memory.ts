@@ -2,6 +2,7 @@ import type { DayPage, RecallHit, Thread } from "../memory/memory"
 import type { Computer } from "../computer/computer"
 import { DRIVE_NAMES, type DriveLevels, type DriveName, type IdentityCard } from "../self/identity"
 import type { SelfVersion } from "../self/self-model"
+import type { Attention } from "./attention"
 import { feelDrive } from "./drives"
 import { lostTime, type Moment } from "./moment"
 import type { MemoryPort } from "./ports"
@@ -22,6 +23,8 @@ export interface WorkingMemory {
   readonly dayPage: DayPage | null
   readonly recalls: readonly RecallHit[]
   readonly inbox: readonly string[]
+  /** What I am attending to, and every goal ranked by how alive it is. */
+  readonly attention: Attention | null
   /** The computer section, rendered from what has been discovered; absent in a world without one. */
   readonly computer?: string
 }
@@ -38,6 +41,8 @@ export interface AssembleInput {
   readonly cues?: readonly string[]
   /** The room's computer, if it has one. */
   readonly computer?: Computer
+  /** Attention's settlement for this tick: focus, ranked goals and any interruption. */
+  readonly attention?: Attention
 }
 
 /**
@@ -61,6 +66,7 @@ export const assembleWorkingMemory = (input: AssembleInput): WorkingMemory => {
     dayPage: input.memory.dayPage(input.moment.day),
     recalls: [...recalled.values()].slice(0, MAX_RECALLS),
     inbox: (input.inbox ?? []).slice(0, MAX_INBOX),
+    attention: input.attention ?? null,
     ...(input.computer === undefined
       ? {}
       : {
@@ -81,6 +87,26 @@ const driveLine = (drives: DriveLevels): string =>
 const loudestDrive = (drives: DriveLevels): DriveName =>
   DRIVE_NAMES.reduce((loudest, name) => (drives[name] > drives[loudest] ? name : loudest), DRIVE_NAMES[0])
 
+/** The attending lines: what cut in, and what holds me now. */
+const attentionLines = (attention: Attention | null): readonly string[] => {
+  if (attention === null) return ["Nothing yet."]
+  const lines: string[] = []
+  if (attention.interruption !== null) {
+    lines.push(`"${attention.interruption.input}" cut in.`)
+    if (attention.interruption.goal === null) lines.push("It is not about anything I carry.")
+  }
+  if (attention.focus !== null) {
+    lines.push(
+      attention.focus.summary.length > 0
+        ? `${attention.focus.title} - ${attention.focus.summary}`
+        : attention.focus.title,
+    )
+  } else if (attention.interruption === null) {
+    lines.push("Nothing yet.")
+  }
+  return lines
+}
+
 /**
  * Working memory as it is injected before a model call: first person, lived
  * experience, no mention of sessions, context or tokens.
@@ -88,12 +114,17 @@ const loudestDrive = (drives: DriveLevels): DriveName =>
 export const renderWorkingMemory = (working: WorkingMemory): string => {
   const { moment } = working
   const lost = lostTime(moment)
+  const scoreOf = (id: string): number | undefined =>
+    working.attention?.ranked.find((goal) => goal.thread.id === id)?.score
   const openLoops =
     working.threads.length === 0
       ? ["Nothing is open."]
-      : working.threads.map(
-          (thread) => `- ${thread.title}${thread.summary.length > 0 ? ` - ${thread.summary}` : ""}`,
-        )
+      : working.threads.map((thread) => {
+          const score = scoreOf(thread.id)
+          return `- ${thread.title}${score === undefined ? "" : ` (${score.toFixed(2)})`}${
+            thread.summary.length > 0 ? ` - ${thread.summary}` : ""
+          }`
+        })
   const lines: string[] = [
     `I am ${working.identity.name} - ${working.identity.nature}.`,
     ...(working.selfModel === null ? [] : ["", "## Who I am", working.selfModel.text]),
@@ -112,6 +143,9 @@ export const renderWorkingMemory = (working: WorkingMemory): string => {
     "## How I feel right now",
     driveLine(working.drives),
     `What pulls at me most: ${loudestDrive(working.drives)}.`,
+    "",
+    "## What I am attending to",
+    ...attentionLines(working.attention),
     "",
     "## Open loops",
     ...openLoops,
