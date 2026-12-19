@@ -1,17 +1,17 @@
 import { describe, expect, test } from "bun:test"
 import { Effect, Stream } from "effect"
-import { makeChat } from "../src/world/chat"
+import { makeLoopbackBus } from "../src/world/chat"
 import { makeOrderStatusFeed } from "../src/world/orders"
 
 const run = <A, E>(effect: Effect.Effect<A, E>): Promise<A> => Effect.runPromise(effect)
 
-describe("chat: the one channel between rooms", () => {
+describe("the bus: the one channel between rooms", () => {
   test("a said message is heard with its sender's identity", async () => {
     const heard = await run(
       Effect.gen(function* () {
-        const chat = yield* makeChat()
-        yield* chat.say({ from: "Nova", text: "are you awake?" })
-        return yield* chat.incoming.pipe(Stream.take(1), Stream.runCollect)
+        const bus = yield* makeLoopbackBus()
+        yield* bus.send({ from: "Nova", text: "are you awake?" })
+        return yield* bus.incoming.pipe(Stream.take(1), Stream.runCollect)
       }),
     )
 
@@ -21,14 +21,26 @@ describe("chat: the one channel between rooms", () => {
   test("messages said before a listener starts are kept, in order", async () => {
     const heard = await run(
       Effect.gen(function* () {
-        const chat = yield* makeChat()
-        yield* chat.say({ from: "Nova", text: "first" })
-        yield* chat.say({ from: "Mote", text: "second" })
-        return yield* chat.incoming.pipe(Stream.take(2), Stream.runCollect)
+        const bus = yield* makeLoopbackBus()
+        yield* bus.send({ from: "Nova", text: "first" })
+        yield* bus.send({ from: "Mote", text: "second" })
+        return yield* bus.incoming.pipe(Stream.take(2), Stream.runCollect)
       }),
     )
 
     expect([...heard].map((message) => message.text)).toEqual(["first", "second"])
+  })
+
+  test("the room keeps a record of what it said", async () => {
+    const said = await run(
+      Effect.gen(function* () {
+        const bus = yield* makeLoopbackBus()
+        yield* bus.send({ from: "Vigil", text: "hello" })
+        return bus.said()
+      }),
+    )
+
+    expect(said).toEqual([{ from: "Vigil", text: "hello" }])
   })
 })
 

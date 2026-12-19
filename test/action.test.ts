@@ -9,12 +9,13 @@ import { runTick } from "../src/brain/tick"
 import type { App, CallRecord } from "../src/computer/app"
 import { fileAmazonWorld, makeAmazonApp } from "../src/computer/apps/amazon"
 import { makeCalculatorApp } from "../src/computer/apps/calculator"
-import { loopbackChat, makeChatApp } from "../src/computer/apps/chat"
+import { makeChatApp } from "../src/computer/apps/chat"
 import { inMemoryNotes, makeNotesApp } from "../src/computer/apps/notes"
 import { makeComputer } from "../src/computer/computer"
 import { makeLimits } from "../src/computer/limits"
 import { inMemoryParts } from "../src/computer/parts"
 import { makeMemory } from "../src/memory/memory"
+import { makeLoopbackBus, type LoopbackBus } from "../src/world/chat"
 import { fixedClock, scriptedModel } from "./support/ports"
 
 const NOW = new Date("2026-12-19T12:00:00.000Z")
@@ -30,7 +31,7 @@ interface Room {
   readonly ports: TickPorts
   readonly calls: CallRecord[]
   readonly notes: ReturnType<typeof inMemoryNotes>
-  readonly chat: ReturnType<typeof loopbackChat>
+  readonly chat: LoopbackBus
   readonly ordersDir: string
 }
 
@@ -44,7 +45,7 @@ const room = (extraApps: readonly App[] = []): Room => {
 
   const calls: CallRecord[] = []
   const notes = inMemoryNotes()
-  const chat = loopbackChat()
+  const chat = Effect.runSync(makeLoopbackBus())
   const limits = makeLimits({
     "amazon.request": { perDay: 3, cooldownBeats: 10, label: "orders" },
     "chat.send": { perDay: 10, label: "messages" },
@@ -101,7 +102,7 @@ describe("action: the computer as Vigil's hands inside a tick", () => {
     expect(outcome.toolCalls).toBe(7)
     expect(outcome.episode?.summary).toBe("I used my hands today.")
     expect(lived.notes.get("lamp")).toBe("the lamp hums")
-    expect(lived.chat.messages().map((message) => message.text)).toEqual(["hello from room-07"])
+    expect(lived.chat.said().map((message) => message.text)).toEqual(["hello from room-07"])
     expect(lived.calls.map((record) => record.name)).toEqual([
       "computer.power",
       "calculator.compute",

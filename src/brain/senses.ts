@@ -1,6 +1,6 @@
 import { Effect, Stream, type Scope } from "effect"
 import type { Computer } from "../world/computer"
-import type { ChatMessage } from "../world/chat"
+import type { BusMessage } from "../world/chat"
 import type { OrderStatusChange } from "../world/orders"
 import type { Inbox } from "./inbox"
 
@@ -13,6 +13,12 @@ import type { Inbox } from "./inbox"
  */
 
 export type SenseName = "chat" | "order-status"
+
+/** What a sense may ask the computer: can I hear this app right now? */
+export interface ComputerAvailability {
+  readonly appAvailable: Computer["appAvailable"]
+  readonly notificationsEnabled: Computer["notificationsEnabled"]
+}
 
 /** One thing one sense perceived, ready for the inbox. */
 export interface PerceivedInput {
@@ -29,7 +35,7 @@ export interface Sense {
 /** How a perceived input is lived: as text, not as harness metadata. */
 export const perceivedText = (input: PerceivedInput): string => input.text
 
-export const chatInput = (message: ChatMessage): PerceivedInput => ({
+export const chatInput = (message: BusMessage): PerceivedInput => ({
   sense: "chat",
   text: `${message.from}: ${message.text}`,
 })
@@ -42,9 +48,9 @@ export const orderStatusInput = (change: OrderStatusChange): PerceivedInput => (
 /**
  * Chat from other Vigils. I hear it only through a working chat app: the
  * computer on and the app discovered - messages arriving before that are not
- * perceived at all.
+ * perceived at all. The messages are the same bus the chat app speaks on.
  */
-export const chatSense = (messages: Stream.Stream<ChatMessage>, computer: Computer): Sense => ({
+export const chatSense = (messages: Stream.Stream<BusMessage>, computer: ComputerAvailability): Sense => ({
   name: "chat",
   inputs: messages.pipe(
     Stream.filterEffect(() => computer.appAvailable("chat")),
@@ -58,7 +64,7 @@ export const chatSense = (messages: Stream.Stream<ChatMessage>, computer: Comput
  */
 export const orderStatusSense = (
   changes: Stream.Stream<OrderStatusChange>,
-  computer: Computer,
+  computer: ComputerAvailability,
 ): Sense => ({
   name: "order-status",
   inputs: changes.pipe(
