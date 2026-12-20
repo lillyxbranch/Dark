@@ -10,6 +10,9 @@ import {
 } from "./rows"
 import type { DriveState, InboxInput, InboxItem, LifeRecord, LifeStep, PartState } from "../types"
 
+/** Escape LIKE's wildcards so a prefix matches itself, literally. */
+const escapeLike = (text: string): string => text.replace(/[\\%_]/g, "\\$&")
+
 export const makeStateStore = (db: Database, now: () => Date) => {
   const getLife = db.prepare(`SELECT * FROM life WHERE id = 1`)
   const putLife = db.prepare(`
@@ -29,10 +32,14 @@ export const makeStateStore = (db: Database, now: () => Date) => {
   const clearDrives = db.prepare(`DELETE FROM drives`)
   const saveDrive = db.prepare(`INSERT INTO drives (name, level, updated_at) VALUES (?, ?, ?)`)
   const readStateRow = db.prepare(`SELECT value FROM harness_state WHERE key = ?`)
+  const readStateRowsByPrefix = db.prepare(
+    `SELECT key, value FROM harness_state WHERE key LIKE ? ESCAPE '\\' ORDER BY key`,
+  )
   const saveStateRow = db.prepare(`
     INSERT INTO harness_state (key, value, updated_at) VALUES (?, ?, ?)
     ON CONFLICT(key) DO UPDATE SET value = excluded.value, updated_at = excluded.updated_at
   `)
+  const deleteStateRow = db.prepare(`DELETE FROM harness_state WHERE key = ?`)
   const readCounterRow = db.prepare(`SELECT value FROM counters WHERE key = ?`)
   const saveCounterRow = db.prepare(`
     INSERT INTO counters (key, value, updated_at) VALUES (?, ?, ?)
@@ -122,6 +129,13 @@ export const makeStateStore = (db: Database, now: () => Date) => {
 
     writeState: (key: string, value: string): void => {
       saveStateRow.run(key, value, now().toISOString())
+    },
+
+    readStates: (prefix: string): readonly { readonly key: string; readonly value: string }[] =>
+      readStateRowsByPrefix.all(`${escapeLike(prefix)}%`) as { key: string; value: string }[],
+
+    deleteState: (key: string): void => {
+      deleteStateRow.run(key)
     },
 
     readCounter: (key: string): string | null =>

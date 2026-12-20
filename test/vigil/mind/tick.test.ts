@@ -85,18 +85,17 @@ describe("tick: one bounded natural turn of Vigil's life", () => {
 
   test("across two steps a changing day page changes the user message, never the system prefix", async () => {
     const mem = memory()
-    mem.writeDayPage({ day: DAY, page: "Morning: the lamp was quiet." })
+    mem.writeEpisode({ summary: "the lamp was quiet", ts: `${DAY}T08:00:00.000Z` })
     const morning = scriptedModel({ text: "One." })
     await Effect.runPromise(runTick({}, ports(morning, mem)))
 
-    mem.writeDayPage({ day: DAY, page: "Afternoon: the lamp hummed." })
+    mem.writeEpisode({ summary: "the lamp hummed", ts: `${DAY}T09:00:00.000Z` })
     const afternoon = scriptedModel({ text: "Two." })
     await Effect.runPromise(runTick({}, ports(afternoon, mem)))
 
     expect(afternoon.turns[0]?.context).toBe(morning.turns[0]?.context)
-    expect(morning.turns[0]?.prompt).toContain("Morning: the lamp was quiet.")
-    expect(afternoon.turns[0]?.prompt).toContain("Afternoon: the lamp hummed.")
-    expect(afternoon.turns[0]?.prompt).not.toContain("Morning: the lamp was quiet.")
+    expect(morning.turns[0]?.prompt).toContain("the lamp was quiet")
+    expect(afternoon.turns[0]?.prompt).toContain("the lamp hummed")
   })
 
   test("the effort the turn is asked for follows what holds me", async () => {

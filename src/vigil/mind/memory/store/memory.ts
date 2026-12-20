@@ -115,26 +115,38 @@ export const makeMemory = (options: MemoryOptions = {}): Memory => {
   `)
   const touchThread = db.prepare(`UPDATE threads SET last_touched = ? WHERE id = ? RETURNING *`)
   const openThreads = db.prepare(`SELECT * FROM threads WHERE status = 'open' ORDER BY last_touched DESC, id DESC`)
-  // Writing an episode counts it into its day, creating the day on first sight.
+  // Writing an episode counts it into its day and extends the day's running
+  // digest - both in the same transaction, so the page never misses an episode
+  // and a reader never sees half of one. A day already written up is final.
   const bumpDay = db.prepare(`
     INSERT INTO days (day, episode_count) VALUES (?, 1)
     ON CONFLICT(day) DO UPDATE SET episode_count = episode_count + 1
   `)
+  const digestDay = db.prepare(`
+    UPDATE days
+    SET page = CASE WHEN page IS NULL OR page = '' THEN ? ELSE page || char(10) || ? END
+    WHERE day = ? AND consolidated_at IS NULL
+  `)
+  // The day's final page: written once, and only from the episodes it saw.
+  // `through` is the last episode id the model read; if the day has grown past
+  // it, the write is refused rather than closing over an episode it never saw.
   const writeDay = db.prepare(`
     INSERT INTO days (day, page, episode_count, consolidated_at)
     VALUES (?, ?, (SELECT COUNT(*) FROM episodes WHERE day = ?), ?)
     ON CONFLICT(day) DO UPDATE SET page = excluded.page,
       episode_count = excluded.episode_count, consolidated_at = excluded.consolidated_at
+    WHERE days.consolidated_at IS NULL
+      AND (? < 0 OR (SELECT COALESCE(MAX(id), 0) FROM episodes WHERE day = excluded.day) = ?)
   `)
   const getDay = db.prepare(`SELECT * FROM days WHERE day = ?`)
   const pendingDaysStmt = db.prepare(`
     SELECT day FROM days d
-    WHERE d.page IS NULL
-       OR d.consolidated_at < (SELECT MAX(e.ts) FROM episodes e WHERE e.day = d.day)
+    WHERE d.consolidated_at IS NULL
+      AND EXISTS (SELECT 1 FROM episodes e WHERE e.day = d.day)
     ORDER BY d.day
   `)
   const episodesOfDayStmt = db.prepare(`SELECT * FROM episodes WHERE day = ? ORDER BY id`)
-  const allDayPagesStmt = db.prepare(`SELECT * FROM days WHERE page IS NOT NULL ORDER BY day`)
+  const allDayPagesStmt = db.prepare(`SELECT * FROM days WHERE consolidated_at IS NOT NULL ORDER BY day`)
   const undistilledStmt = db.prepare(`SELECT * FROM episodes WHERE distilled_at IS NULL ORDER BY id LIMIT ?`)
   const markDistilledStmt = db.prepare(
     `UPDATE episodes SET distilled_at = ? WHERE id = ? AND distilled_at IS NULL`,
@@ -213,6 +225,7 @@ export const makeMemory = (options: MemoryOptions = {}): Memory => {
           input.workKey ?? null,
         ) as { id: number }
         bumpDay.run(day)
+        digestDay.run(`- ${input.summary}`, `- ${input.summary}`, day)
         return row
       })()
       return toEpisode(getEpisode.get(inserted.id) as EpisodeRow)
@@ -322,7 +335,9 @@ export const makeMemory = (options: MemoryOptions = {}): Memory => {
 
     writeDayPage: (input) => {
       const at = now().toISOString()
-      writeDay.run(input.day, input.page, input.day, at)
+      const through = input.through === undefined ? null : parseMemoryId(input.through)
+      const rowId = through !== null && through.type === "episode" ? through.rowId : -1
+      writeDay.run(input.day, input.page, input.day, at, rowId, rowId)
       return toDayPage(getDay.get(input.day) as DayRow)
     },
 
