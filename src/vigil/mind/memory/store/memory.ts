@@ -18,7 +18,7 @@ import { closeMemoryDatabase, openMemoryDatabase } from "./schema"
 import { makeStateStore } from "./state"
 import { BEATS_PER_DAY } from "../../rhythm/moment"
 import { clamp } from "../../../../shared/text"
-import type { MaintenanceReport, Memory, MemoryOptions } from "../types"
+import type { MaintenanceReport, Memory, MemoryOptions, Note } from "../types"
 
 export * from "../types"
 export { parseMemoryId, toFtsFallbackQuery, toFtsQuery }
@@ -73,6 +73,9 @@ export const makeMemory = (options: MemoryOptions = {}): Memory => {
     const value = typeof source === "function" ? source() : source
     return Number.isFinite(value) ? Math.max(0, Math.floor(value)) : null
   }
+  // Every note read goes through here: a damaged row is reported and reads
+  // as empty, so one bad row can never take a read down with it.
+  const note = (row: NoteRow): Note => toNote(row, options.onCorrupt)
 
   const insertEpisode = db.prepare(`
     INSERT INTO episodes (ts, day, kind, summary, detail, embedding, importance, valence, strength, last_access, local_beat, last_access_beat, work_key)
@@ -373,7 +376,7 @@ export const makeMemory = (options: MemoryOptions = {}): Memory => {
       const at = now().toISOString()
       const beat = localBeat()
       const current = findCurrentNote.get(input.kind, input.subject) as NoteRow | null
-      if (current !== null && current.text === input.text) return toNote(current)
+      if (current !== null && current.text === input.text) return note(current)
 
       const strength = clamp(input.strength ?? 0.5, 0, 1)
       const embedding = input.embedding ?? embed?.(input.text)
@@ -396,11 +399,11 @@ export const makeMemory = (options: MemoryOptions = {}): Memory => {
         if (current !== null) insertLink.run(`note:${current.id}`, `note:${inserted.id}`, "supersedes", at)
         return inserted.id
       })()
-      return toNote(getNote.get(id) as NoteRow)
+      return note(getNote.get(id) as NoteRow)
     },
 
     rememberAbout: (entity) => {
-      const notes = (notesBySubject.all(entity) as NoteRow[]).map(toNote)
+      const notes = (notesBySubject.all(entity) as NoteRow[]).map(note)
       const match = toFtsQuery(entity)
       // The keyword search returns ids and rank only; the full episode is read by id.
       const episodes =
@@ -444,7 +447,7 @@ export const makeMemory = (options: MemoryOptions = {}): Memory => {
       const existing = getNote.get(parsed.rowId) as NoteRow | null
       if (existing === null) return null
       const spacing = spacingFactor(beat, existing.last_access_beat, existing.access_count)
-      return toNote(touchNote.get(at, beat, spacing, parsed.rowId) as NoteRow)
+      return note(touchNote.get(at, beat, spacing, parsed.rowId) as NoteRow)
     },
 
     openThread: (input) => {
@@ -523,12 +526,12 @@ export const makeMemory = (options: MemoryOptions = {}): Memory => {
       const parsed = parseMemoryId(id)
       if (parsed === null || parsed.type !== "note") return null
       const row = archiveStmt.get(now().toISOString(), parsed.rowId) as NoteRow | null
-      if (row !== null) return toNote(row)
+      if (row !== null) return note(row)
       const existing = getNote.get(parsed.rowId) as NoteRow | null
-      return existing === null ? null : toNote(existing)
+      return existing === null ? null : note(existing)
     },
 
-    currentNotes: () => (currentNotesStmt.all() as NoteRow[]).map(toNote),
+    currentNotes: () => (currentNotesStmt.all() as NoteRow[]).map(note),
 
     currentNoteVectors: () =>
       (currentNoteVectorsStmt.all() as { id: number; embedding: Uint8Array }[]).map((row) => ({
@@ -537,7 +540,7 @@ export const makeMemory = (options: MemoryOptions = {}): Memory => {
       })),
 
     recentNotes: (limit) =>
-      limit <= 0 ? [] : (recentNotesStmt.all(limit) as NoteRow[]).map(toNote),
+      limit <= 0 ? [] : (recentNotesStmt.all(limit) as NoteRow[]).map(note),
 
     unlinkedNotePairs: (noteLimit) =>
       noteLimit <= 0
@@ -550,7 +553,7 @@ export const makeMemory = (options: MemoryOptions = {}): Memory => {
     contradictions: (limit = 3) => {
       if (limit <= 0) return []
       const rows = activeContradictionsStmt.all() as { from_id: string; to_id: string }[]
-      const active: { from: ReturnType<typeof toNote>; to: ReturnType<typeof toNote> }[] = []
+      const active: { from: Note; to: Note }[] = []
       for (const row of rows) {
         if (active.length >= limit) break
         const fromId = parseMemoryId(row.from_id)
@@ -568,7 +571,7 @@ export const makeMemory = (options: MemoryOptions = {}): Memory => {
         ) {
           continue
         }
-        active.push({ from: toNote(from), to: toNote(to) })
+        active.push({ from: note(from), to: note(to) })
       }
       return active
     },

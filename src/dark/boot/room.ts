@@ -99,6 +99,13 @@ export const roomLife = (
           // record is its clock. Read lazily - the record is reconciled
           // later, when startLife wakes.
           localBeat: (): number => memory.life()?.livedTicks ?? 0,
+          // A damaged row reads as empty; the operator gets the raw remains.
+          onCorrupt: (id, raw) =>
+            log.emit({
+              type: "memory.corrupt",
+              source: "vigil",
+              data: { id, raw: raw.slice(0, 200) },
+            }),
         }),
       ),
       (mind) => Effect.sync(() => mind.close()),
