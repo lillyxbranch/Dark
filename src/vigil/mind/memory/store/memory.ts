@@ -2,6 +2,7 @@ import { encodeEmbedding } from "../retrieval/embedding"
 import { makeRecallStore } from "../retrieval/recall"
 import {
   type DayRow,
+  type EpisodeHitRow,
   type EpisodeRow,
   type NoteRow,
   type ThreadRow,
@@ -39,8 +40,10 @@ export const makeMemory = (options: MemoryOptions = {}): Memory => {
   `)
   const episodeByWork = db.prepare(`SELECT * FROM episodes WHERE work_key = ?`)
   const getEpisode = db.prepare(`SELECT * FROM episodes WHERE id = ?`)
+  // Keyword recall reads only what it ranks on - never `detail`.
   const searchEpisodes = db.prepare(`
-    SELECT e.* FROM episodes_fts f JOIN episodes e ON e.id = f.rowid
+    SELECT e.id, e.summary, e.gist, e.importance, e.access_count, e.last_access, e.local_beat, e.last_access_beat
+    FROM episodes_fts f JOIN episodes e ON e.id = f.rowid
     WHERE episodes_fts MATCH ?
     ORDER BY bm25(episodes_fts)
     LIMIT ?
@@ -57,7 +60,8 @@ export const makeMemory = (options: MemoryOptions = {}): Memory => {
   const closeNote = db.prepare(`UPDATE notes SET valid_to = ?, updated = ? WHERE id = ?`)
   const insertLink = db.prepare(`INSERT OR IGNORE INTO links (from_id, to_id, rel, created) VALUES (?, ?, ?, ?)`)
   const searchNotes = db.prepare(`
-    SELECT n.* FROM notes_fts f JOIN notes n ON n.id = f.rowid
+    SELECT n.id, n.text, n.strength, n.access_count, n.last_access, n.local_beat, n.last_access_beat
+    FROM notes_fts f JOIN notes n ON n.id = f.rowid
     WHERE notes_fts MATCH ? AND n.valid_to IS NULL AND n.archived_at IS NULL
     ORDER BY bm25(notes_fts)
     LIMIT ?
@@ -229,7 +233,14 @@ export const makeMemory = (options: MemoryOptions = {}): Memory => {
     rememberAbout: (entity) => {
       const notes = (notesBySubject.all(entity) as NoteRow[]).map(toNote)
       const match = toFtsQuery(entity)
-      const episodes = match === null ? [] : (searchEpisodes.all(match, 10) as EpisodeRow[]).map(toEpisode)
+      // The keyword search returns ids and rank only; the full episode is read by id.
+      const episodes =
+        match === null
+          ? []
+          : (searchEpisodes.all(match, 10) as EpisodeHitRow[])
+              .map((hit) => getEpisode.get(hit.id) as EpisodeRow | null)
+              .filter((row): row is EpisodeRow => row !== null)
+              .map(toEpisode)
       const links = (linksAboutSubject.all(entity, entity) as { from_id: string; to_id: string; rel: string }[]).map(
         (row) => ({ from: row.from_id, to: row.to_id, rel: row.rel }),
       )

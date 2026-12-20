@@ -1,5 +1,8 @@
 import type { Database, Statement } from "bun:sqlite"
-import { cosineSimilarity, decodeEmbedding } from "./embedding"
+import { BEATS_PER_DAY } from "../../rhythm/moment"
+import { type EmbeddableRow, type EpisodeHitRow, type NoteHitRow, toFtsQuery } from "../store/rows"
+import type { FadingMemory, MemoryId, RecallHit } from "../types"
+import { cosineSimilarityBlob } from "./embedding"
 import { recallPool } from "./pool"
 import {
   ageInDays,
@@ -9,13 +12,15 @@ import {
   rerankScore,
   retention,
   stabilityDays,
+  STABILITY_BASE_DAYS,
   wallAgeInDays,
 } from "./ranking"
-import { type EpisodeRow, type NoteRow, toFtsQuery } from "../store/rows"
-import type { FadingMemory, MemoryId, RecallHit } from "../types"
 
 /** How many rows each retrieval method contributes before reranking. */
 const CANDIDATE_LIMIT = 50
+
+/** How many cue embeddings are kept: a deterministic cue is embedded once each. */
+const CUE_CACHE_LIMIT = 64
 
 interface Candidate {
   readonly id: MemoryId
@@ -40,6 +45,89 @@ export interface RecallStoreDeps {
   readonly searchNotes: Statement
 }
 
+interface VectorMatch {
+  readonly id: number
+  readonly similarity: number
+}
+
+/** Whether `a` outranks `b`: closer first, then the smaller id. */
+const outranks = (a: VectorMatch, b: VectorMatch): boolean =>
+  a.similarity > b.similarity || (a.similarity === b.similarity && a.id < b.id)
+
+/**
+ * The best `limit` rows by cosine similarity to the query.
+ *
+ * Embeddings are compared where they are stored - no BLOB is decoded - and
+ * only the matches that can still make the cut are kept, never every row.
+ */
+const topMatches = (statement: Statement, query: readonly number[], limit: number): readonly number[] => {
+  const best: VectorMatch[] = []
+  for (const row of statement.iterate() as IterableIterator<EmbeddableRow>) {
+    if (row.embedding === null) continue
+    const match = { id: row.id, similarity: cosineSimilarityBlob(query, row.embedding) }
+    if (match.similarity <= 0) continue
+    const worst = best[best.length - 1]
+    if (worst !== undefined && best.length === limit && !outranks(match, worst)) continue
+    let at = best.length
+    while (at > 0 && outranks(match, best[at - 1] as VectorMatch)) at -= 1
+    best.splice(at, 0, match)
+    if (best.length > limit) best.pop()
+  }
+  return best.map((match) => match.id)
+}
+
+/**
+ * The fading scan, ordered and limited by SQLite.
+ *
+ * Retention is `exp(-age / stability)`, strictly decreasing, so the most faded
+ * memory sorts by `age / stability` descending. `age_days` mirrors `ageOf`:
+ * local beats when both ends carry one, wall-clock days otherwise. The
+ * denominator mirrors `stabilityDays`, with its constants interpolated so they
+ * cannot drift from ranking.ts.
+ */
+const FADING_SQL = `
+  SELECT type, id, text, importance, access_count, age_days, compressed, archived
+  FROM (
+    SELECT 'episode' AS type, e.id AS id,
+           COALESCE(e.gist, e.summary) AS text,
+           MIN(1.0, MAX(0.0, e.importance / 10.0)) AS importance,
+           e.access_count AS access_count,
+           CASE
+             WHEN ?1 IS NOT NULL AND COALESCE(e.last_access_beat, e.local_beat) IS NOT NULL
+               THEN MAX(0.0, (?1 - COALESCE(e.last_access_beat, e.local_beat)) * 1.0 / ${BEATS_PER_DAY})
+             ELSE MAX(0.0, julianday(?2) - julianday(e.last_access))
+           END AS age_days,
+           e.compressed_at IS NOT NULL AS compressed,
+           0 AS archived
+    FROM episodes e
+    UNION ALL
+    SELECT 'note', n.id, n.text,
+           MIN(1.0, MAX(0.0, n.strength)),
+           n.access_count,
+           CASE
+             WHEN ?1 IS NOT NULL AND COALESCE(n.last_access_beat, n.local_beat) IS NOT NULL
+               THEN MAX(0.0, (?1 - COALESCE(n.last_access_beat, n.local_beat)) * 1.0 / ${BEATS_PER_DAY})
+             ELSE MAX(0.0, julianday(?2) - julianday(n.last_access))
+           END,
+           0, n.archived_at IS NOT NULL
+    FROM notes n WHERE n.valid_to IS NULL
+  )
+  ORDER BY age_days / ((0.5 + importance) * ${STABILITY_BASE_DAYS} * (1 + MAX(0, access_count))) DESC,
+           importance DESC, type || ':' || id ASC
+  LIMIT ?3
+`
+
+interface FadingRow {
+  readonly type: "episode" | "note"
+  readonly id: number
+  readonly text: string
+  readonly importance: number
+  readonly access_count: number
+  readonly age_days: number
+  readonly compressed: number
+  readonly archived: number
+}
+
 export const makeRecallStore = (deps: RecallStoreDeps) => {
   const { db, now, embed, searchEpisodes, searchNotes } = deps
   const beatNow = (): number | null => deps.localBeat?.() ?? null
@@ -49,12 +137,54 @@ export const makeRecallStore = (deps: RecallStoreDeps) => {
    */
   const ageOf = (lastAccess: string, lastAccessBeat: number | null, at: Date, beat: number | null): number =>
     lastAccessBeat !== null && beat !== null ? ageInDays(lastAccessBeat, beat) : wallAgeInDays(lastAccess, at)
-  const allEpisodesStmt = db.prepare(`SELECT * FROM episodes ORDER BY id`)
-  const liveNotesStmt = db.prepare(`SELECT * FROM notes WHERE valid_to IS NULL ORDER BY id`)
-  const embeddableEpisodes = db.prepare(`SELECT * FROM episodes WHERE embedding IS NOT NULL`)
+
+  // Only what the scan needs: the id and the bytes it compares in place.
+  const embeddableEpisodes = db.prepare(`SELECT id, embedding FROM episodes WHERE embedding IS NOT NULL`)
   const embeddableNotes = db.prepare(
-    `SELECT * FROM notes WHERE embedding IS NOT NULL AND valid_to IS NULL AND archived_at IS NULL`,
+    `SELECT id, embedding FROM notes WHERE embedding IS NOT NULL AND valid_to IS NULL AND archived_at IS NULL`,
   )
+  // What a vector match shows: the columns it ranks and recalls by, never detail.
+  const episodeById = db.prepare(`
+    SELECT id, summary, gist, importance, access_count, last_access, local_beat, last_access_beat
+    FROM episodes WHERE id = ?
+  `)
+  const noteById = db.prepare(`
+    SELECT id, text, strength, access_count, last_access, local_beat, last_access_beat
+    FROM notes WHERE id = ?
+  `)
+  const fadingStmt = db.prepare(FADING_SQL)
+
+  const cueEmbeddings = new Map<string, readonly number[]>()
+  /** Embed a cue once; the same text always embeds the same way. */
+  const embedCue = (cue: string): readonly number[] | undefined => {
+    if (embed === undefined) return undefined
+    const known = cueEmbeddings.get(cue)
+    if (known !== undefined) return known
+    const vector = embed(cue)
+    if (cueEmbeddings.size >= CUE_CACHE_LIMIT) {
+      const oldest = cueEmbeddings.keys().next().value
+      if (oldest !== undefined) cueEmbeddings.delete(oldest)
+    }
+    cueEmbeddings.set(cue, vector)
+    return vector
+  }
+
+  const episodeCandidate = (row: EpisodeHitRow): Omit<Candidate, "id" | "fused"> => ({
+    type: "episode",
+    text: row.gist ?? row.summary,
+    lastAccess: row.last_access,
+    lastAccessBeat: row.last_access_beat ?? row.local_beat,
+    importance01: importanceFactor(row.importance / 10),
+    accessCount: row.access_count,
+  })
+  const noteCandidate = (row: NoteHitRow): Omit<Candidate, "id" | "fused"> => ({
+    type: "note",
+    text: row.text,
+    lastAccess: row.last_access,
+    lastAccessBeat: row.last_access_beat ?? row.local_beat,
+    importance01: importanceFactor(row.strength),
+    accessCount: row.access_count,
+  })
 
   /** Gather every candidate any retrieval method found, fused with RRF. */
   const gatherCandidates = (query: string): Candidate[] => {
@@ -67,71 +197,23 @@ export const makeRecallStore = (deps: RecallStoreDeps) => {
 
     const match = toFtsQuery(query)
     if (match !== null) {
-      const episodeHits = searchEpisodes.all(match, CANDIDATE_LIMIT) as EpisodeRow[]
-      episodeHits.forEach((row, index) =>
-        add(`episode:${row.id}`, index + 1, () => ({
-          type: "episode",
-          text: row.gist ?? row.summary,
-          lastAccess: row.last_access,
-          lastAccessBeat: row.last_access_beat ?? row.local_beat,
-          importance01: importanceFactor(row.importance / 10),
-          accessCount: row.access_count,
-        })),
-      )
+      const episodeHits = searchEpisodes.all(match, CANDIDATE_LIMIT) as EpisodeHitRow[]
+      episodeHits.forEach((row, index) => add(`episode:${row.id}`, index + 1, () => episodeCandidate(row)))
 
-      const noteHits = searchNotes.all(match, CANDIDATE_LIMIT) as NoteRow[]
-      noteHits.forEach((row, index) =>
-        add(`note:${row.id}`, index + 1, () => ({
-          type: "note",
-          text: row.text,
-          lastAccess: row.last_access,
-          lastAccessBeat: row.last_access_beat ?? row.local_beat,
-          importance01: importanceFactor(row.strength),
-          accessCount: row.access_count,
-        })),
-      )
+      const noteHits = searchNotes.all(match, CANDIDATE_LIMIT) as NoteHitRow[]
+      noteHits.forEach((row, index) => add(`note:${row.id}`, index + 1, () => noteCandidate(row)))
     }
 
-    // Vector easiness: no ANN index in v0.1, so rank every embedded memory.
-    const queryEmbedding = embed?.(query)
+    // Vector easiness: no ANN index in v0.1, so rank every embedded memory -
+    // but read each embedding where it lives and describe only the survivors.
+    const queryEmbedding = embedCue(query)
     if (queryEmbedding !== undefined) {
-      const fuseVectors = <Row extends { readonly embedding: Uint8Array | null }>(
-        rows: readonly Row[],
-        describe: (row: Row) => { readonly id: MemoryId; readonly make: () => Omit<Candidate, "id" | "fused"> },
-      ): void => {
-        rows
-          .map((row) => ({
-            ...describe(row),
-            similarity: cosineSimilarity(queryEmbedding, decodeEmbedding(row.embedding as Uint8Array)),
-          }))
-          .filter((entry) => entry.similarity > 0)
-          .sort((a, b) => b.similarity - a.similarity || a.id.localeCompare(b.id))
-          .slice(0, CANDIDATE_LIMIT)
-          .forEach((entry, index) => add(entry.id, index + 1, entry.make))
-      }
-
-      fuseVectors(embeddableEpisodes.all() as EpisodeRow[], (row) => ({
-        id: `episode:${row.id}`,
-        make: () => ({
-          type: "episode",
-          text: row.gist ?? row.summary,
-          lastAccess: row.last_access,
-          lastAccessBeat: row.last_access_beat ?? row.local_beat,
-          importance01: importanceFactor(row.importance / 10),
-          accessCount: row.access_count,
-        }),
-      }))
-      fuseVectors(embeddableNotes.all() as NoteRow[], (row) => ({
-        id: `note:${row.id}`,
-        make: () => ({
-          type: "note",
-          text: row.text,
-          lastAccess: row.last_access,
-          lastAccessBeat: row.last_access_beat ?? row.local_beat,
-          importance01: importanceFactor(row.strength),
-          accessCount: row.access_count,
-        }),
-      }))
+      topMatches(embeddableEpisodes, queryEmbedding, CANDIDATE_LIMIT).forEach((rowId, index) =>
+        add(`episode:${rowId}`, index + 1, () => episodeCandidate(episodeById.get(rowId) as EpisodeHitRow)),
+      )
+      topMatches(embeddableNotes, queryEmbedding, CANDIDATE_LIMIT).forEach((rowId, index) =>
+        add(`note:${rowId}`, index + 1, () => noteCandidate(noteById.get(rowId) as NoteHitRow)),
+      )
     }
 
     return [...candidates.values()]
@@ -180,57 +262,16 @@ export const makeRecallStore = (deps: RecallStoreDeps) => {
     fadingMemories: (limit: number): readonly FadingMemory[] => {
       if (limit <= 0) return []
       const at = now()
-      const beat = beatNow()
-      const fading = (
-        id: MemoryId,
-        type: "episode" | "note",
-        text: string,
-        importance01: number,
-        accessCount: number,
-        lastAccess: string,
-        lastAccessBeat: number | null,
-        compressed: boolean,
-        archived: boolean,
-      ): FadingMemory => ({
-        id,
-        type,
-        text,
-        importance: importance01,
-        retention: retention(ageOf(lastAccess, lastAccessBeat, at, beat), stabilityDays(importance01, accessCount)),
-        compressed,
-        archived,
-      })
-
-      return [
-        ...(allEpisodesStmt.all() as EpisodeRow[]).map((row) =>
-          fading(
-            `episode:${row.id}`,
-            "episode",
-            row.gist ?? row.summary,
-            importanceFactor(row.importance / 10),
-            row.access_count,
-            row.last_access,
-            row.last_access_beat ?? row.local_beat,
-            row.compressed_at !== null,
-            false,
-          ),
-        ),
-        ...(liveNotesStmt.all() as NoteRow[]).map((row) =>
-          fading(
-            `note:${row.id}`,
-            "note",
-            row.text,
-            importanceFactor(row.strength),
-            row.access_count,
-            row.last_access,
-            row.last_access_beat ?? row.local_beat,
-            false,
-            row.archived_at !== null,
-          ),
-        ),
-      ]
-        .sort((a, b) => a.retention - b.retention || b.importance - a.importance || a.id.localeCompare(b.id))
-        .slice(0, limit)
+      const rows = fadingStmt.all(beatNow(), at.toISOString(), limit) as FadingRow[]
+      return rows.map((row) => ({
+        id: `${row.type}:${row.id}`,
+        type: row.type,
+        text: row.text,
+        importance: row.importance,
+        retention: retention(row.age_days, stabilityDays(row.importance, row.access_count)),
+        compressed: row.compressed === 1,
+        archived: row.archived === 1,
+      }))
     },
   }
 }
