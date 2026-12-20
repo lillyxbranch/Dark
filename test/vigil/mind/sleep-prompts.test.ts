@@ -66,6 +66,30 @@ describe("sleep: parsing what the model hands back", () => {
     expect(parseReflection('{"reflection":"NONE"}')).toBeNull()
   })
 
+  test("extraction keeps the episode indices a note names, cleaned and deduped", () => {
+    const text = JSON.stringify({
+      notes: [
+        {
+          kind: "fact",
+          subject: "the lamp",
+          text: "The lamp is dim.",
+          sourceEpisodeIndices: [3, 7, 3, -2, 1.5, "x", 0],
+        },
+        { kind: "fact", subject: "the road", text: "The road is long." },
+      ],
+    })
+
+    expect(parseExtractedNotes(text)).toEqual([
+      { kind: "fact", subject: "the lamp", text: "The lamp is dim.", sourceEpisodeIndices: [3, 7, 0] },
+      { kind: "fact", subject: "the road", text: "The road is long." },
+    ])
+  })
+
+  test("the extraction contract asks for the episodes each note came from", () => {
+    const schema = JSON.stringify(extractionFormat.schema)
+    expect(schema).toContain("sourceEpisodeIndices")
+  })
+
   test("nothing to keep parses as nothing", () => {
     expect(parseExtractedNotes("[]")).toEqual([])
     expect(parseExtractedNotes("I found nothing durable.")).toEqual([])
