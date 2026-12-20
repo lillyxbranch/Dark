@@ -2,7 +2,11 @@ import { Effect } from "effect"
 import { mkdtempSync, rmSync } from "node:fs"
 import { tmpdir } from "node:os"
 import { join } from "node:path"
-import { makeSandboxHost, type PartHostLog } from "../../../vigil/body/parts/sandbox-host"
+import {
+  makeSandboxHost,
+  type PartHostLog,
+  type SandboxHostOptions,
+} from "../../../vigil/body/parts/sandbox-host"
 import { checkPartSource, type DeliveredManifest } from "../../../vigil/body/parts/loader"
 
 /** Hard wall-clock ceiling for verifying a newly generated part before delivery. */
@@ -15,12 +19,32 @@ export interface VerifyOptions {
   readonly timeoutMs?: number
   /**
    * Paths the verifying sandbox must not expose: the world volume and the
-   * room's mind. Verification has no business reading either.
+   * room's mind. `--data` can put the mind outside the world, so callers name
+   * both; verification has no business reading either.
    */
   readonly maskedPaths?: readonly string[]
   /** Internal technical logging (Dark's event log), never Vigil's eyes. */
   readonly onLog?: (event: PartHostLog) => void
 }
+
+/**
+ * The sandbox verification runs under: the same host profile as the room,
+ * with the given paths masked. Exported so the containment test can prove the
+ * masks at read time - a part really cannot read what was masked - instead of
+ * only asserting they were passed to the launcher.
+ */
+export const verifyHostOptions = (input: {
+  readonly inventoryDir: string
+  readonly timeoutMs?: number
+  readonly maskedPaths?: readonly string[]
+  readonly onLog?: (event: PartHostLog) => void
+}): SandboxHostOptions => ({
+  inventoryDir: input.inventoryDir,
+  loadTimeoutMs: input.timeoutMs ?? VERIFY_TIMEOUT_MS,
+  callTimeoutMs: input.timeoutMs ?? VERIFY_TIMEOUT_MS,
+  ...(input.maskedPaths === undefined ? {} : { maskedPaths: input.maskedPaths }),
+  ...(input.onLog === undefined ? {} : { onLog: input.onLog }),
+})
 
 /**
  * Verify generated part source before delivery:
@@ -45,13 +69,14 @@ export const verifyGeneratedSource = async (
   const timeoutMs = options.timeoutMs ?? VERIFY_TIMEOUT_MS
   const scratch = mkdtempSync(join(tmpdir(), "dark-amazon-verify-"))
   const host = await Effect.runPromise(
-    makeSandboxHost({
-      inventoryDir: scratch,
-      loadTimeoutMs: timeoutMs,
-      callTimeoutMs: timeoutMs,
-      ...(options.maskedPaths === undefined ? {} : { maskedPaths: options.maskedPaths }),
-      ...(options.onLog === undefined ? {} : { onLog: options.onLog }),
-    }),
+    makeSandboxHost(
+      verifyHostOptions({
+        inventoryDir: scratch,
+        timeoutMs,
+        ...(options.maskedPaths === undefined ? {} : { maskedPaths: options.maskedPaths }),
+        ...(options.onLog === undefined ? {} : { onLog: options.onLog }),
+      }),
+    ),
   )
   try {
     const outcome = await Effect.runPromise(
