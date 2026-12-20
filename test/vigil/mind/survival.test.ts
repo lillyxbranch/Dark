@@ -4,7 +4,7 @@ import { mkdtempSync, rmSync } from "node:fs"
 import { tmpdir } from "node:os"
 import { join } from "node:path"
 import { momentAt } from "../../../src/vigil/mind/rhythm/moment"
-import { TickError, type Model, type TickPorts, type ToolCall } from "../../../src/vigil/mind/tick/ports"
+import { TickError, type Clock, type Model, type TickPorts, type ToolCall } from "../../../src/vigil/mind/tick/ports"
 import { liveTick, lostAnnouncement, lostBeats, passBeat, reconcile, tickOnce, tickWork, wake } from "../../../src/vigil/mind/rhythm/survival"
 import { applyTickCommit, runTick } from "../../../src/vigil/mind/tick/tick"
 import { MAX_INBOX } from "../../../src/vigil/mind/tick/working-memory"
@@ -251,6 +251,84 @@ describe("survival: one heartbeat with bookkeeping", () => {
     expect(memory.pendingInbox().map((entry) => entry.item)).toEqual(["another knock"])
     expect(memory.life()?.livedTicks).toBe(101)
     expect(memory.life()?.worldBeats).toBe(122)
+  })
+
+  test("a retried tick under a fake clock drifts once for the whole gap and is felt from its start", async () => {
+    // The drives were last felt at the start; twenty minutes pass in two
+    // attempts - the first fails after ten, the retry runs ten more.
+    let at = NOW
+    const clock: Clock = { now: () => Effect.succeed(at) }
+    const memory = makeMemory({ now: () => at })
+    memory.writeDrives(initialDrives)
+    const failedAt = new Date(NOW.getTime() + 10 * 60_000)
+    const retryAt = new Date(NOW.getTime() + 20 * 60_000)
+    const retryEnd = new Date(retryAt.getTime() + 10 * 60_000)
+
+    await Effect.runPromise(
+      Effect.flip(
+        tickOnce({
+          memory,
+          clock,
+          life: life(),
+          tick: () =>
+            Effect.sync(() => {
+              at = failedAt
+            }).pipe(
+              Effect.andThen(
+                Effect.fail(new TickError({ reason: "model", message: "The model failed." })),
+              ),
+            ),
+        }),
+      ),
+    )
+    // The failed attempt kept nothing: the drives are still felt from the start.
+    expect(memory.drives()?.updatedAt).toBe(NOW.toISOString())
+
+    // The retry wakes ten minutes later and its own turn takes ten minutes.
+    at = retryAt
+    const slow: Model = {
+      turn: () =>
+        Effect.sync(() => {
+          at = retryEnd
+          return { text: "I answered it." }
+        }),
+    }
+    const retried = await Effect.runPromise(
+      tickOnce({
+        memory,
+        clock,
+        life: life(),
+        tick: (input) =>
+          runTick(input, {
+            model: slow,
+            memory,
+            world: fixedWorld(momentAt({ worldBeat: 120, localBeat: 100, wall: retryAt })),
+            clock,
+          }),
+      }),
+    )
+
+    // One control that never failed: drives felt at the start, the same tick run
+    // at the retry's wake. Equal drives mean the whole gap drifted exactly once
+    // and the relief was applied exactly once.
+    const control = makeMemory({ now: () => NOW })
+    control.writeDrives(initialDrives)
+    const lived = await Effect.runPromise(
+      runTick(
+        {},
+        {
+          model: scriptedModel({ text: "I answered it." }),
+          memory: control,
+          world: fixedWorld(momentAt({ worldBeat: 120, localBeat: 100, wall: retryAt })),
+          clock: fixedClock(retryAt),
+        },
+      ),
+    )
+    expect(retried.outcome.commit.drives).toEqual(lived.commit.drives)
+
+    // And the retry is felt from when it woke, not when it ended: the ten
+    // minutes of its own turn are still ahead of the next drift, never lost.
+    expect(memory.drives()?.updatedAt).toBe(retryAt.toISOString())
   })
 
   test("a commit that dies midway leaves nothing behind, and the retry lives the same work once", async () => {

@@ -355,8 +355,12 @@ export interface Memory {
   readonly advanceLife: (step: LifeStep) => LifeRecord
   /** The drives I last left behind, or null if I have never felt anything. */
   readonly drives: () => DriveState | null
-  /** Persist how I feel now; replaces the previous state. */
-  readonly writeDrives: (levels: Readonly<Record<string, number>>) => DriveState
+  /**
+   * Persist how I feel now; replaces the previous state. `feltAt` is when
+   * those levels were true (the tick's wake) - without it the write's own
+   * time is used, so a restart resumes where feeling stopped either way.
+   */
+  readonly writeDrives: (levels: Readonly<Record<string, number>>, feltAt?: string) => DriveState
   /** A small harness fact kept between lives (the breath), or null if never written. */
   readonly readState: (key: string) => string | null
   /** Keep a harness fact; writing the same key again replaces it. */

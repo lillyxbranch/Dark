@@ -266,7 +266,7 @@ export const applyTickCommit = (memory: CommitMemoryPort, commit: TickCommit): T
   // this beat's thought - or let go - and never enters notes, recall or links.
   memory.writeState(LINGER_STATE_KEY, commit.linger ?? "")
   const thread = commit.focus === null ? null : holdFocus(memory, commit.focus)
-  memory.writeDrives(commit.drives)
+  memory.writeDrives(commit.drives, commit.feltAt)
   return { episode, linger: commit.linger, thread }
 }
 
@@ -531,6 +531,7 @@ export const runTick = (
       openLoops: filing.openLoops,
       focus: thread,
       drives,
+      feltAt: ts,
       touched: usedRecalls,
     }
     const focus = nextFocus({

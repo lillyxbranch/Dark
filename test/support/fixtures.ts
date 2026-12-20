@@ -92,6 +92,7 @@ export const emptyCommit: TickCommit = {
   openLoops: { add: [], complete: [], abandon: [] },
   focus: null,
   drives: initialDrives,
+  feltAt: NOW.toISOString(),
   touched: [],
 }
 
