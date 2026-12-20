@@ -33,6 +33,23 @@ export const cosineSimilarity = (a: ArrayLike<number>, b: ArrayLike<number>): nu
   return dot / Math.sqrt(normA * normB)
 }
 
+/**
+ * A float32 view over a stored BLOB: the embedding is read where it lives
+ * instead of copied per query. Only unaligned bytes are copied, into a fresh
+ * aligned buffer.
+ */
+export const embeddingView = (blob: Uint8Array): Float32Array => {
+  const length = Math.floor(blob.byteLength / Float32Array.BYTES_PER_ELEMENT)
+  if (blob.byteOffset % Float32Array.BYTES_PER_ELEMENT === 0) {
+    return new Float32Array(blob.buffer, blob.byteOffset, length)
+  }
+  return new Float32Array(new Uint8Array(blob).buffer, 0, length)
+}
+
+/** Cosine similarity between a vector and a stored embedding, without decoding it. */
+export const cosineSimilarityBlob = (a: ArrayLike<number>, blob: Uint8Array): number =>
+  cosineSimilarity(a, embeddingView(blob))
+
 /** How many dimensions the local embedder produces. */
 export const LOCAL_EMBEDDING_DIMENSIONS = 256
 
