@@ -1,5 +1,6 @@
-import { Effect } from "effect"
-import { mkdirSync, renameSync, writeFileSync } from "node:fs"
+import { Deferred, Effect } from "effect"
+import { randomUUID } from "node:crypto"
+import { mkdirSync, readFileSync, renameSync, rmSync, writeFileSync } from "node:fs"
 import { join } from "node:path"
 import type { OrderEntry, OrderFile } from "../../../vigil/body/computer/apps/amazon"
 import { sourceHash, type DeliveredManifest } from "../../../vigil/body/parts/loader"
@@ -33,9 +34,15 @@ export type AmazonEvent =
 const TERMINAL: ReadonlySet<OrderStatusName> = new Set(["delivered", "rejected", "failed", "cancelled"])
 
 const writeJsonAtomic = (path: string, value: unknown): void => {
-  const tmp = `${path}.tmp`
-  writeFileSync(tmp, `${JSON.stringify(value, null, 2)}\n`)
-  renameSync(tmp, path)
+  // A unique temp name per write: concurrent writers to one path never share a temp file.
+  const tmp = `${path}.${process.pid}.${randomUUID()}.tmp`
+  try {
+    writeFileSync(tmp, `${JSON.stringify(value, null, 2)}\n`)
+    renameSync(tmp, path)
+  } catch (error) {
+    rmSync(tmp, { force: true })
+    throw error
+  }
 }
 
 const writeStatus = (
@@ -61,6 +68,16 @@ const writeStatus = (
   return file
 }
 
+/** Whether the room has asked to cancel this order since the entry was read. */
+const cancelRequested = (ordersDir: string, orderId: string): boolean => {
+  try {
+    JSON.parse(readFileSync(join(ordersDir, `${orderId}.cancel.json`), "utf8"))
+    return true
+  } catch {
+    return false
+  }
+}
+
 const partIdFor = (order: OrderFile): string => {
   const slug = order.name.toLowerCase().replace(/[^a-z0-9_-]+/g, "_").slice(0, 32)
   const suffix = order.id.replace(/^ord_/, "").slice(0, 8)
@@ -74,12 +91,40 @@ export interface ProcessResult {
 }
 
 /**
+ * Orders being processed right now in this process, one deferred per order.
+ * Two sweeps may race for the same order; the second one finds the slot taken.
+ */
+const inFlight = new Map<string, Deferred.Deferred<void>>()
+
+const tryAcquire = (orderId: string): Effect.Effect<Deferred.Deferred<void> | null> =>
+  Effect.sync(() => {
+    if (inFlight.has(orderId)) return null
+    const slot = Deferred.makeUnsafe<void>()
+    inFlight.set(orderId, slot)
+    return slot
+  })
+
+const release = (orderId: string, slot: Deferred.Deferred<void>): Effect.Effect<void> =>
+  Effect.sync(() => {
+    inFlight.delete(orderId)
+    Deferred.doneUnsafe(slot, Effect.void)
+  })
+
+/**
  * Process one Amazon order end-to-end:
- * cancellation check -> Snap admissibility gate -> Savant single-file codegen +
- * isolated subprocess verification (up to 2 self-repair retries) -> atomic
- * delivery to inventory + strictly diegetic `.status.json` updates.
+ * per-order lock -> cancellation check -> Snap admissibility gate -> Savant
+ * single-file codegen + isolated subprocess verification (up to 2 self-repair
+ * retries) -> atomic delivery to inventory + strictly diegetic `.status.json`
+ * updates. A concurrent call for the same order returns `skipped`.
  */
 export const processOrder = (entry: OrderEntry, deps: AmazonDeps): Effect.Effect<ProcessResult> =>
+  Effect.gen(function* () {
+    const slot = yield* tryAcquire(entry.order.id)
+    if (slot === null) return { orderId: entry.order.id, status: "skipped" }
+    return yield* processOrderUnlocked(entry, deps).pipe(Effect.ensuring(release(entry.order.id, slot)))
+  })
+
+const processOrderUnlocked = (entry: OrderEntry, deps: AmazonDeps): Effect.Effect<ProcessResult> =>
   Effect.gen(function* () {
     const now = deps.now ?? (() => new Date())
     const { order } = entry
@@ -155,6 +200,18 @@ export const processOrder = (entry: OrderEntry, deps: AmazonDeps): Effect.Effect
         }),
       )
       if (verification.ok) {
+        // The last moment: a cancel that arrived while we were generating wins over delivery.
+        if (cancelRequested(deps.ordersDir, order.id)) {
+          writeStatus(
+            deps.ordersDir,
+            order.id,
+            currentStatus,
+            { status: "cancelled", note: "Order cancelled." },
+            now().toISOString(),
+          )
+          deps.onEvent?.({ type: "amazon.cancelled", room: order.room, orderId: order.id })
+          return { orderId: order.id, status: "cancelled" }
+        }
         const partDir = join(deps.inventoryDir, partId)
         mkdirSync(partDir, { recursive: true })
         writeFileSync(join(partDir, "index.ts"), source, "utf8")

@@ -1,5 +1,6 @@
 import { Effect } from "effect"
-import { mkdirSync, readFileSync, renameSync, writeFileSync } from "node:fs"
+import { randomUUID } from "node:crypto"
+import { mkdirSync, readFileSync, renameSync, rmSync, writeFileSync } from "node:fs"
 import { join } from "node:path"
 import {
   booleanField,
@@ -112,9 +113,15 @@ const readJson = <A>(path: string): A | null => {
 
 /** Write one JSON file atomically: the reader never sees a half-written order. */
 const writeJsonAtomic = (path: string, value: unknown): void => {
-  const temporary = `${path}.tmp`
-  writeFileSync(temporary, `${JSON.stringify(value, null, 2)}\n`)
-  renameSync(temporary, path)
+  // A unique temp name per write: concurrent writers to one path never share a temp file.
+  const temporary = `${path}.${process.pid}.${randomUUID()}.tmp`
+  try {
+    writeFileSync(temporary, `${JSON.stringify(value, null, 2)}\n`)
+    renameSync(temporary, path)
+  } catch (error) {
+    rmSync(temporary, { force: true })
+    throw error
+  }
 }
 
 export interface FileAmazonWorldOptions {

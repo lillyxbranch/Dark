@@ -1,6 +1,6 @@
 import { afterEach, describe, expect, test } from "bun:test"
-import { Effect } from "effect"
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs"
+import { Deferred, Effect, Fiber } from "effect"
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync } from "node:fs"
 import { tmpdir } from "node:os"
 import { join } from "node:path"
 import { fileAmazonWorld, type OrderFile } from "../../src/vigil/body/computer/apps/amazon"
@@ -36,6 +36,19 @@ const makeOrder = (overrides: Partial<OrderFile> = {}): OrderFile => ({
   priority: "normal",
   ...overrides,
 })
+
+/** A verified prompt-section source, shaped exactly as the builder expects generation to return it. */
+const PROMPT_SECTION_SOURCE = [
+  "```ts",
+  'import { definePromptSection } from "dark/parts"',
+  "export default definePromptSection({",
+  '  name: "mood_clock",',
+  '  key: "mood-clock",',
+  "  order: 10,",
+  '  render: () => "The dark is quiet.",',
+  "})",
+  "```",
+].join("\n")
 
 describe("dark amazon service: Snap admissibility + Savant single-file codegen + isolated verification", () => {
   test("rejects inadmissible orders with a vague diegetic note while logging the real reason internally", async () => {
@@ -178,5 +191,121 @@ describe("dark amazon service: Snap admissibility + Savant single-file codegen +
     const activated = await Effect.runPromise(loader.activate(partId, "2026-12-20T00:00:00.000Z"))
     expect(activated.ok).toBe(true)
     expect(rendered).toEqual(["The dark is quiet."])
+  })
+
+  test("a cancel written during a slow generation stops delivery and marks the order cancelled", async () => {
+    const { ordersDir, inventoryDir, amazon } = scratchRoom()
+    const order = makeOrder({ id: "ord_slow_cancel" })
+    amazon.writeOrder(order)
+
+    const generating = Deferred.makeUnsafe<void>()
+    const finishGeneration = Deferred.makeUnsafe<void>()
+
+    const result = await Effect.runPromise(
+      Effect.gen(function* () {
+        const fiber = yield* processOrder(amazon.listOrders()[0]!, {
+          ordersDir,
+          inventoryDir,
+          generate: () =>
+            Effect.gen(function* () {
+              yield* Deferred.succeed(generating, undefined)
+              yield* Deferred.await(finishGeneration)
+              return PROMPT_SECTION_SOURCE
+            }),
+        }).pipe(Effect.forkChild)
+        yield* Deferred.await(generating)
+        yield* Effect.sync(() => amazon.writeCancel({ order_id: order.id, requested_at: order.requested_at }))
+        yield* Deferred.succeed(finishGeneration, undefined)
+        return yield* Fiber.join(fiber)
+      }),
+    )
+
+    expect(result.status).toBe("cancelled")
+    expect(amazon.listInventory()).toEqual([])
+    expect(amazon.listOrders()[0]?.status?.status).toBe("cancelled")
+  })
+
+  test("two concurrent processOrder calls for one order run one and skip the other", async () => {
+    const { ordersDir, inventoryDir, amazon } = scratchRoom()
+    const order = makeOrder({ id: "ord_double" })
+    amazon.writeOrder(order)
+
+    const generating = Deferred.makeUnsafe<void>()
+    const finishGeneration = Deferred.makeUnsafe<void>()
+    let generated = 0
+
+    const { first, second } = await Effect.runPromise(
+      Effect.gen(function* () {
+        const fiber = yield* processOrder(amazon.listOrders()[0]!, {
+          ordersDir,
+          inventoryDir,
+          generate: () =>
+            Effect.gen(function* () {
+              generated += 1
+              yield* Deferred.succeed(generating, undefined)
+              yield* Deferred.await(finishGeneration)
+              return PROMPT_SECTION_SOURCE
+            }),
+        }).pipe(Effect.forkChild)
+        yield* Deferred.await(generating)
+        const second = yield* processOrder(amazon.listOrders()[0]!, {
+          ordersDir,
+          inventoryDir,
+          generate: () =>
+            Effect.sync(() => {
+              generated += 1
+              return PROMPT_SECTION_SOURCE
+            }),
+        })
+        yield* Deferred.succeed(finishGeneration, undefined)
+        const first = yield* Fiber.join(fiber)
+        return { first, second }
+      }),
+    )
+
+    expect(second.status).toBe("skipped")
+    expect(first.status).toBe("delivered")
+    expect(generated).toBe(1)
+  })
+
+  test("parallel atomic writes to one path do not corrupt it", async () => {
+    const { ordersDir, inventoryDir } = scratchRoom()
+    const root = join(import.meta.dir, "../..")
+    const appModule = join(root, "src/vigil/body/computer/apps/amazon.ts")
+
+    const writer = (id: number): string => `
+import { fileAmazonWorld } from ${JSON.stringify(appModule)}
+const amazon = fileAmazonWorld({ ordersDir: ${JSON.stringify(ordersDir)}, inventoryDir: ${JSON.stringify(inventoryDir)} })
+const purpose = "p".repeat(32 * 1024) + "|writer=${id}|"
+for (let i = 0; i < 40; i++) {
+  amazon.writeOrder({
+    id: "ord_race",
+    room: "room-01",
+    requested_at: { world_beat: i, local_beat: i, wall: new Date().toISOString() },
+    kind: "prompt-section",
+    name: "race",
+    purpose: purpose + i,
+    priority: "normal",
+  })
+}
+`
+
+    const processes = [1, 2].map((id) =>
+      Bun.spawn([process.execPath, "-e", writer(id)], {
+        cwd: root,
+        stdout: "ignore",
+        stderr: "inherit",
+      }),
+    )
+    const exits = await Promise.all(processes.map((proc) => proc.exited))
+    expect(exits).toEqual([0, 0])
+
+    const written = JSON.parse(readFileSync(join(ordersDir, "ord_race.json"), "utf8")) as {
+      id: string
+      purpose: string
+    }
+    expect(written.id).toBe("ord_race")
+    expect(written.purpose).toMatch(/^p{32768}\|writer=[12]\|\d+$/)
+    expect(readdirSync(ordersDir).filter((name) => name.endsWith(".tmp"))).toEqual([])
   })
 })
