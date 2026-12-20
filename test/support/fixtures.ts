@@ -4,8 +4,9 @@ import { makeComputer, type Computer, type ComputerError } from "../../src/vigil
 import type { Embedder } from "../../src/vigil/mind/memory/types"
 import type { Inbox } from "../../src/vigil/mind/perception/inbox"
 import { momentAt, type Moment, type MomentInput } from "../../src/vigil/mind/rhythm/moment"
-import type { Model, TickPorts, TurnFiling } from "../../src/vigil/mind/tick/ports"
+import type { Model, TickCommit, TickPorts, TurnFiling } from "../../src/vigil/mind/tick/ports"
 import { makeMemory, type Memory, type MemoryOptions } from "../../src/vigil/mind/memory/store/memory"
+import { initialDrives } from "../../src/vigil/mind/identity/card"
 import { wordsOf } from "../../src/shared/text"
 import { fixedClock, fixedWorld } from "./ports"
 
@@ -81,6 +82,16 @@ export const emptyFiling: TurnFiling = {
   linger: null,
   openLoops: { add: [], complete: [], abandon: [] },
   focus: null,
+}
+
+/** A commit that leaves nothing new: for fake ticks that only exercise bookkeeping. */
+export const emptyCommit: TickCommit = {
+  episode: null,
+  note: null,
+  openLoops: { add: [], complete: [], abandon: [] },
+  focus: null,
+  drives: initialDrives,
+  touched: [],
 }
 
 /**

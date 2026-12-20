@@ -55,6 +55,38 @@ export interface NoteRow {
   readonly last_access_beat: number | null
 }
 
+/**
+ * The columns recall reads from an episode: everything it ranks on, never
+ * `detail` (the long field it never shows).
+ */
+export interface EpisodeHitRow {
+  readonly id: number
+  readonly summary: string
+  readonly gist: string | null
+  readonly importance: number
+  readonly access_count: number
+  readonly last_access: string
+  readonly local_beat: number | null
+  readonly last_access_beat: number | null
+}
+
+/** The columns recall reads from a note; its versioning metadata stays in SQL. */
+export interface NoteHitRow {
+  readonly id: number
+  readonly text: string
+  readonly strength: number
+  readonly access_count: number
+  readonly last_access: string
+  readonly local_beat: number | null
+  readonly last_access_beat: number | null
+}
+
+/** A row that can be vector-searched: its identity and its stored embedding. */
+export interface EmbeddableRow {
+  readonly id: number
+  readonly embedding: Uint8Array | null
+}
+
 export interface ThreadRow {
   readonly id: number
   readonly title: string

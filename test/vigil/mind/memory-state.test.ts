@@ -56,3 +56,38 @@ describe("memory: harness state", () => {
     }
   })
 })
+
+describe("memory: transactions", () => {
+  test("a step that throws keeps none of its writes, nested ones included", () => {
+    const memory = testMemory()
+
+    expect(() =>
+      memory.transaction(() => {
+        memory.writeNote({ kind: "fact", subject: "the lamp", text: "The lamp is lit." })
+        memory.transaction(() => {
+          memory.writeEpisode({ summary: "I lit the lamp." })
+          throw new Error("the lights went out")
+        })
+      }),
+    ).toThrow("the lights went out")
+
+    expect(memory.currentNotes()).toEqual([])
+    expect(memory.recentEpisodes()).toEqual([])
+    memory.close()
+  })
+
+  test("a step that returns keeps every write and hands back its value", () => {
+    const memory = testMemory()
+
+    const value = memory.transaction(() => {
+      memory.writeNote({ kind: "fact", subject: "the lamp", text: "The lamp is lit." })
+      memory.writeEpisode({ summary: "I lit the lamp." })
+      return "done"
+    })
+
+    expect(value).toBe("done")
+    expect(memory.currentNotes()).toHaveLength(1)
+    expect(memory.recentEpisodes()).toHaveLength(1)
+    memory.close()
+  })
+})

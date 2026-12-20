@@ -1,4 +1,4 @@
-import { type Cause, Effect } from "effect"
+import type { Effect } from "effect"
 import { decay, nightly, rehearse, weekly, type SleepPorts } from "./sleep"
 
 /**
@@ -30,7 +30,8 @@ export interface CronHandle {
 
 /** Where recurring jobs are placed: Bun.cron in life, a recorder in tests. */
 export interface Cron {
-  readonly schedule: (spec: string, run: () => Promise<void>) => CronHandle
+  /** Register a job. The callback only hands work off; it never runs it. */
+  readonly schedule: (spec: string, run: () => void) => CronHandle
 }
 
 /** The platform's in-process scheduler: no cron daemon, jobs die with the process. */
@@ -50,28 +51,20 @@ export const sleepJobs = (ports: SleepPorts): readonly SleepJob[] => [
 ]
 
 /**
- * Register every sleep job on the in-process cron.
+ * Register every sleep job on the in-process cron, handing each firing to the
+ * room's maintenance worker.
  *
- * A job that fails is reported and the process lives on: sleep is maintenance,
- * never a reason to die. Bun.cron never overlaps a job with itself, and the
- * handles are returned so the daemon can stop them on shutdown.
+ * The callback only enqueues: running a job - and surviving its failure - is
+ * the worker's work, never the cron's. Handles are returned so the daemon can
+ * stop the schedules on shutdown before the queue ends.
  */
 export const scheduleSleep = (
   jobs: readonly SleepJob[],
   cron: Cron,
-  onError?: (name: SleepJobName, cause: Cause.Cause<unknown>) => void,
+  enqueue: (job: SleepJob) => void,
 ): readonly CronHandle[] =>
   jobs.map((job) =>
-    cron.schedule(SLEEP_SCHEDULES[job.name], () =>
-      Effect.runPromise(
-        job.run.pipe(
-          Effect.asVoid,
-          Effect.catchCause((cause) =>
-            Effect.sync(() => {
-              onError?.(job.name, cause)
-            }),
-          ),
-        ),
-      ),
-    ),
+    cron.schedule(SLEEP_SCHEDULES[job.name], () => {
+      enqueue(job)
+    }),
   )

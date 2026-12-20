@@ -4,15 +4,16 @@ import { mkdtempSync, rmSync } from "node:fs"
 import { tmpdir } from "node:os"
 import { join } from "node:path"
 import { momentAt } from "../../../src/vigil/mind/rhythm/moment"
-import { TickError, type ToolCall } from "../../../src/vigil/mind/tick/ports"
+import { TickError, type Model, type TickPorts, type ToolCall } from "../../../src/vigil/mind/tick/ports"
 import { liveTick, lostBeats, passBeat, reconcile, tickOnce, tickWork, wake } from "../../../src/vigil/mind/rhythm/survival"
-import { runTick } from "../../../src/vigil/mind/tick/tick"
+import { applyTickCommit, runTick } from "../../../src/vigil/mind/tick/tick"
 import { MAX_INBOX } from "../../../src/vigil/mind/tick/working-memory"
 import type { LifeRecord } from "../../../src/vigil/mind/memory/store/memory"
-import { makeMemory } from "../../../src/vigil/mind/memory/store/memory"
+import { makeMemory, type Memory } from "../../../src/vigil/mind/memory/store/memory"
 import { initialDrives } from "../../../src/vigil/mind/identity/card"
 import { fixedClock, fixedWorld, scriptedModel } from "../../support/ports"
-import { DAY, NOW, emptyFiling, testMemory } from "../../support/fixtures"
+import { DAY, NOW, emptyCommit, emptyFiling, testMemory } from "../../support/fixtures"
+import { faultyMemory } from "../../support/faults"
 
 const life = (patch: Partial<LifeRecord> = {}): LifeRecord => ({
   bornAt: "2026-12-19T10:00:00.000Z",
@@ -189,9 +190,7 @@ describe("survival: one heartbeat with bookkeeping", () => {
             carried = input.inbox ?? []
             return {
               filing: emptyFiling,
-              episode: null,
-              note: null,
-              thread: null,
+              commit: emptyCommit,
               focus: null,
               toolCalls: 0,
               drives: initialDrives,
@@ -228,7 +227,7 @@ describe("survival: one heartbeat with bookkeeping", () => {
       }),
     )
 
-    expect(completed.outcome.episode?.summary).toBe("I answered it.")
+    expect(completed.written.episode?.summary).toBe("I answered it.")
     expect(completed.life.livedTicks).toBe(101)
     expect(completed.life.worldBeats).toBe(121)
     expect(memory.pendingInbox()).toEqual([])
@@ -251,6 +250,74 @@ describe("survival: one heartbeat with bookkeeping", () => {
     expect(memory.pendingInbox().map((entry) => entry.item)).toEqual(["another knock"])
     expect(memory.life()?.livedTicks).toBe(101)
     expect(memory.life()?.worldBeats).toBe(122)
+  })
+
+  test("a commit that dies midway leaves nothing behind, and the retry lives the same work once", async () => {
+    const memory = testMemory()
+    memory.enqueueInbox({ item: "a knock" })
+    const start = life({ worldBeats: 120, livedTicks: 100 })
+    const clock = fixedClock(NOW)
+    const world = fixedWorld(momentAt({ worldBeat: 120, localBeat: 5, wall: NOW }))
+    const ports = (model: Model, mem: Memory): TickPorts => ({ model, memory: mem, world, clock })
+
+    const faulty = faultyMemory(memory, ({ method }) => method === "writeDrives")
+    let modelRanInsideTransaction = false
+    const watched: Model = {
+      turn: () => {
+        if (faulty.injector.inTransaction) modelRanInsideTransaction = true
+        return Effect.succeed({ text: "I answered it." })
+      },
+    }
+
+    await expect(
+      Effect.runPromise(
+        tickOnce({
+          memory: faulty.memory,
+          clock,
+          life: start,
+          tick: (input) => runTick(input, ports(watched, faulty.memory)),
+        }),
+      ),
+    ).rejects.toThrow("injected fault")
+
+    // The half-applied commit rolled back whole: no episode, no drives, no consumed input, no lived tick.
+    expect(memory.dayPage(DAY)?.episodeCount ?? 0).toBe(0)
+    expect(memory.drives()).toBeNull()
+    expect(memory.pendingInbox().map((entry) => entry.item)).toEqual(["a knock"])
+    expect(memory.life()).toBeNull()
+    expect(modelRanInsideTransaction).toBe(false)
+    // Every write of the commit really was inside one transaction.
+    expect(faulty.injector.log.length).toBeGreaterThan(0)
+    expect(faulty.injector.log.every((write) => write.inTransaction)).toBe(true)
+
+    // The retry is the same work: it lives exactly once...
+    const retried = await Effect.runPromise(
+      tickOnce({
+        memory,
+        clock,
+        life: start,
+        tick: (input) => runTick(input, ports(scriptedModel({ text: "I answered it." }), memory)),
+      }),
+    )
+
+    // ...with one episode, drives advanced once, and the inbox consumed once.
+    const control = testMemory()
+    control.enqueueInbox({ item: "a knock" })
+    await Effect.runPromise(
+      tickOnce({
+        memory: control,
+        clock,
+        life: start,
+        tick: (input) => runTick(input, ports(scriptedModel({ text: "I answered it." }), control)),
+      }),
+    )
+
+    expect(memory.dayPage(DAY)?.episodeCount).toBe(1)
+    expect(retried.written.episode).not.toBeNull()
+    expect(memory.drives()?.levels).toEqual(control.drives()?.levels)
+    expect(memory.pendingInbox()).toEqual([])
+    expect(memory.life()?.livedTicks).toBe(101)
+    expect(control.life()?.livedTicks).toBe(101)
   })
 })
 
@@ -279,7 +346,8 @@ describe("survival: a kill and a restart", () => {
           },
         ),
       )
-      expect(crashed.episode).not.toBeNull()
+      // The commit landed, then the process died before the tick was checkpointed.
+      expect(applyTickCommit(first, crashed.commit).episode).not.toBeNull()
       first.close()
 
       // Second life, seventy minutes later. The gap is existed time, not lived time...
@@ -309,7 +377,7 @@ describe("survival: a kill and a restart", () => {
           },
         ),
       )
-      expect(retried.episode?.summary).toBe("I read the note.")
+      expect(applyTickCommit(second, retried.commit).episode?.summary).toBe("I read the note.")
       expect(second.dayPage(DAY)?.episodeCount).toBe(1)
       second.close()
     } finally {
