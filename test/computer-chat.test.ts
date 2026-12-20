@@ -69,6 +69,16 @@ describe("chat: the only way to another room", () => {
   test("help explains the chat", async () => {
     const bus = await Effect.runPromise(makeLoopbackBus())
     const chat = makeChatApp({ bus, from: "Vigil", limits: makeLimits({}) })
-    expect((await call(chat, "chat.help", {})).content).toContain("chat.send")
+    const help = (await call(chat, "chat.help", {})).content ?? ""
+    expect(help).toContain("chat.send")
+    expect(help).toContain("chat.history")
+  })
+
+  test("chat.history returns recent sent messages", async () => {
+    const bus = await Effect.runPromise(makeLoopbackBus())
+    const chat = makeChatApp({ bus, from: "Vigil", limits: makeLimits({ "chat.send": { perDay: 10 } }) })
+    await call(chat, "chat.send", { text: "hello room" })
+    const history = (await call(chat, "chat.history", { limit: 10 })).content ?? ""
+    expect(history).toContain("Vigil: hello room")
   })
 })

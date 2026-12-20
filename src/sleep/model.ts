@@ -1,4 +1,5 @@
 import { Effect } from "effect"
+import type { ReasoningEffort } from "../brain/ports"
 import type { DayPage, Episode, FadingMemory, NoteKind } from "../memory/memory"
 import {
   dayPagePrompt,
@@ -67,12 +68,16 @@ export const reflectionFormat: AnswerFormat = { name: "weekly_reflection", schem
  * model, tests pass a script.
  */
 export const sleepModelFrom = (
-  generate: (prompt: string, format?: AnswerFormat) => Effect.Effect<string, unknown>,
+  generate: (
+    prompt: string,
+    format?: AnswerFormat,
+    options?: { readonly effort?: ReasoningEffort },
+  ) => Effect.Effect<string, unknown>,
 ): SleepModel => ({
-  dayPage: (day) => generate(dayPagePrompt(day)),
+  dayPage: (day) => generate(dayPagePrompt(day), undefined, { effort: "high" }),
   extract: (episodes) =>
-    generate(extractPrompt(episodes), extractionFormat).pipe(Effect.map(parseExtractedNotes)),
-  gist: (memory) => generate(gistPrompt(memory)),
+    generate(extractPrompt(episodes), extractionFormat, { effort: "high" }).pipe(Effect.map(parseExtractedNotes)),
+  gist: (memory) => generate(gistPrompt(memory), undefined, { effort: "low" }),
   reflect: (pages) =>
-    generate(reflectPrompt(pages), reflectionFormat).pipe(Effect.map(parseReflection)),
+    generate(reflectPrompt(pages), reflectionFormat, { effort: "max" }).pipe(Effect.map(parseReflection)),
 })

@@ -109,7 +109,7 @@ describe("subconscious: judged by Snap", () => {
       }),
     )
 
-    expect(judged).toEqual({ importance: 7, source: "snap" })
+    expect(judged).toEqual({ importance: 7, source: "snap", valenceSource: "heuristic" })
   })
 
   test("what I heard before is part of the question, so novelty has a past", async () => {
@@ -146,6 +146,7 @@ describe("subconscious: Snap failing is only a weaker judgment", () => {
     expect(judged.episode).toEqual({
       importance: heuristicEpisodeImportance({ text: "I found the lamp." }),
       source: "heuristic",
+      valenceSource: "heuristic",
     })
   })
 
@@ -215,7 +216,11 @@ describe("subconscious: Snap failing is only a weaker judgment", () => {
       }),
     )
 
-    expect(judged).toEqual({ importance: heuristicEpisodeImportance(episode), source: "heuristic" })
+    expect(judged).toEqual({
+      importance: heuristicEpisodeImportance(episode),
+      source: "heuristic",
+      valenceSource: "heuristic",
+    })
   })
 
   test("answers outside the scale are clamped, not trusted", async () => {
@@ -233,5 +238,115 @@ describe("subconscious: Snap failing is only a weaker judgment", () => {
     )
 
     expect(judgment).toEqual({ interrupt: true, novelty: 1, importance: 1, source: "snap" })
+  })
+
+  test("judgeEpisode reads both importance and valence from Snap in one call", async () => {
+    const decide = scriptedDecide([
+      { type: "score", name: "importance", score: 7, confidence: 0.9 },
+      { type: "score", name: "valence", score: 3, confidence: 0.85 },
+    ])
+
+    const judged = await Effect.runPromise(
+      Effect.gen(function* () {
+        const subconscious = yield* makeSubconscious(decide)
+        return yield* subconscious.judgeEpisode({ text: "I solved a hard puzzle." })
+      }),
+    )
+
+    expect(judged).toEqual({
+      importance: 8,
+      valence: 0.5,
+      source: "snap",
+      valenceSource: "snap",
+    })
+  })
+
+  test("judgeTick batches effort and thread relevance in a single Snap call", async () => {
+    let calls = 0
+    const decide = (request: Parameters<typeof scriptedDecide>[0] extends never ? never : any) => {
+      calls += 1
+      expect(request.questions.map((q: { name: string }) => q.name)).toEqual(["effort", "pace", "thread:thread:1", "thread:thread:2"])
+      return Effect.succeed([
+        { type: "choice" as const, name: "effort", choice: "low", confidence: 0.9 },
+        { type: "choice" as const, name: "pace", choice: "eager", confidence: 0.85 },
+        { type: "score" as const, name: "thread:thread:1", score: 4, confidence: 0.8 },
+        { type: "score" as const, name: "thread:thread:2", score: 1, confidence: 0.2 },
+      ])
+    }
+
+    const judged = await Effect.runPromise(
+      Effect.gen(function* () {
+        const subconscious = yield* makeSubconscious(decide)
+        return yield* subconscious.judgeTick({
+          drives: { survival: 0.2, energy: 0.2, curiosity: 0.8, coherence: 0.3, social: 0.1 },
+          inbox: [],
+          focus: null,
+          threads: [
+            { id: "thread:1", title: "Explore computer", summary: "Turn on and inspect apps" },
+            { id: "thread:2", title: "Tidy notes", summary: "Reorganize old notes" },
+          ],
+        })
+      }),
+    )
+
+    expect(calls).toBe(1)
+    expect(judged).toEqual({
+      effort: "low",
+      effortSource: "snap",
+      pace: "eager",
+      paceSource: "snap",
+      relevance: { "thread:1": 1 },
+      attentionSource: "mixed",
+    })
+  })
+
+  test("judgeSelfDrift flags contradicted self-models above threshold", async () => {
+    const decide = scriptedDecide([{ type: "predicate", name: "drift", probability: 0.82 }])
+    const verdict = await Effect.runPromise(
+      Effect.gen(function* () {
+        const subconscious = yield* makeSubconscious(decide)
+        return yield* subconscious.judgeSelfDrift({
+          selfModel: "I know that no apps answer on my computer.",
+          evidence: ["Opened calculator and computed 2 + 2 = 4."],
+        })
+      }),
+    )
+    expect(verdict).toEqual({ drifted: true, probability: 0.82, source: "snap" })
+  })
+
+  test("judgeLinks classifies candidate note pairs via Snap choice", async () => {
+    const decide = scriptedDecide([
+      { type: "choice", name: "pair:note:1:note:2", choice: "contradicts", confidence: 0.88 },
+      { type: "choice", name: "pair:note:1:note:3", choice: "unrelated", confidence: 0.9 },
+      { type: "choice", name: "pair:note:2:note:3", choice: "related", confidence: 0.3 },
+    ])
+
+    const verdicts = await Effect.runPromise(
+      Effect.gen(function* () {
+        const subconscious = yield* makeSubconscious(decide)
+        return yield* subconscious.judgeLinks([
+          {
+            key: "pair:note:1:note:2",
+            from: { id: "note:1", subject: "lamp", text: "The lamp is bright." },
+            to: { id: "note:2", subject: "lamp", text: "The lamp is completely dark." },
+          },
+          {
+            key: "pair:note:1:note:3",
+            from: { id: "note:1", subject: "lamp", text: "The lamp is bright." },
+            to: { id: "note:3", subject: "floor", text: "The lamp sits on the floor." },
+          },
+          {
+            key: "pair:note:2:note:3",
+            from: { id: "note:2", subject: "lamp", text: "The lamp is completely dark." },
+            to: { id: "note:3", subject: "floor", text: "The lamp sits on the floor." },
+          },
+        ])
+      }),
+    )
+
+    expect(verdicts).toEqual([
+      { key: "pair:note:1:note:2", relation: "contradicts", confidence: 0.88 },
+      { key: "pair:note:1:note:3", relation: "unrelated", confidence: 0.9 },
+    ])
   })
 })

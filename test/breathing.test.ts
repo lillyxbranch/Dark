@@ -1,5 +1,6 @@
 import { describe, expect, test } from "bun:test"
 import {
+  applyPace,
   arrive,
   decodeBreath,
   defaultBreathConfig,
@@ -19,7 +20,7 @@ const YESTERDAY = "2026-12-18"
 describe("breathing: the rhythm of the heartbeat", () => {
   test("the first breath is the base interval", () => {
     expect(firstBreath(TODAY).intervalMs).toBe(defaultBreathConfig.baseMs)
-    expect(firstBreath(TODAY).intervalMs).toBe(60_000)
+    expect(firstBreath(TODAY).intervalMs).toBe(20_000)
     expect(firstBreath(TODAY).idleBeats).toBe(0)
   })
 
@@ -34,11 +35,18 @@ describe("breathing: the rhythm of the heartbeat", () => {
     expect(idle(firstBreath(TODAY)).intervalMs).toBeGreaterThan(defaultBreathConfig.baseMs)
   })
 
-  test("idling slows toward five minutes and never past it", () => {
+  test("idling slows toward the ceiling and never past it", () => {
     let breath = firstBreath(TODAY)
     for (let beat = 0; beat < 100; beat++) breath = idle(breath)
-    expect(breath.intervalMs).toBe(300_000)
+    expect(breath.intervalMs).toBe(60_000)
     expect(breath.idleBeats).toBe(100)
+  })
+
+  test("applyPace maps eager/steady/quiet within [floorMs, ceilingMs]", () => {
+    const start = firstBreath(TODAY)
+    expect(applyPace(start, "eager").intervalMs).toBe(8_000)
+    expect(applyPace(start, "steady").intervalMs).toBe(20_000)
+    expect(applyPace(start, "quiet").intervalMs).toBe(50_000)
   })
 
   test("input after a long idle snaps back to the floor", () => {

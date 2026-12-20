@@ -1,10 +1,10 @@
 import { expect, test } from "bun:test"
-import { existsSync, mkdtempSync, rmSync } from "node:fs"
-import { tmpdir } from "node:os"
+import { existsSync, mkdirSync, mkdtempSync, rmSync } from "node:fs"
 import { join } from "node:path"
 import { startProcess } from "./support/room-process"
 
 const ROOT = join(import.meta.dir, "..")
+const SCRATCH_ROOT = join(ROOT, ".scratch")
 
 /**
  * The deployment artifact: one self-contained executable. It is compiled for
@@ -14,7 +14,8 @@ const ROOT = join(import.meta.dir, "..")
 test(
   "bun build --compile produces a single binary that runs a room and stops gracefully",
   async () => {
-    const scratch = mkdtempSync(join(tmpdir(), "dark-binary-"))
+    mkdirSync(SCRATCH_ROOT, { recursive: true })
+    const scratch = mkdtempSync(join(SCRATCH_ROOT, "dark-binary-"))
     const binary = join(scratch, "vigil")
     try {
       const build = Bun.spawn({

@@ -1,8 +1,7 @@
 import { Deferred, Effect, Ref } from "effect"
 import type { Computer } from "../computer/computer"
 import { toolJsonSchema, type WorldTime } from "../computer/app"
-import { asNumber, asRecord, asText } from "../shared/read"
-import { clamp } from "../shared/text"
+import { asRecord, asText } from "../shared/read"
 import {
   TickError,
   type RestInput,
@@ -33,8 +32,6 @@ export const restTool: ToolSpec = {
     },
     { name: "note", type: "string", description: "A note to my future self: what to remember.", required: true },
     { name: "focus", type: "string", description: "What I will attend to next.", required: true },
-    { name: "importance", type: "number", description: "1..10, how much this episode mattered." },
-    { name: "valence", type: "number", description: "-1..1, how this felt." },
   ]),
 }
 
@@ -64,14 +61,10 @@ export const parseRestInput = (input: unknown): RestInput => {
   const journal = asText(record.journal)
   const note = asText(record.note)
   const focus = asText(record.focus)
-  const importance = asNumber(record.importance)
-  const valence = asNumber(record.valence)
   return {
     ...(journal === undefined ? {} : { journal }),
     ...(note === undefined ? {} : { note }),
     ...(focus === undefined ? {} : { focus }),
-    ...(importance === undefined ? {} : { importance: clamp(importance, 1, 10) }),
-    ...(valence === undefined ? {} : { valence: clamp(valence, -1, 1) }),
   }
 }
 

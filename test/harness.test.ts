@@ -81,10 +81,10 @@ test(
     // Closing the scope ran the finalizers: the room said goodbye.
     expect(types).toContain("vigil.shutdown")
 
-    // The operator's note was lived as an input, and the room is a routine beat:
-    // nothing held it yet, so it asked the model for little reasoning.
+    // The operator's note was lived as an input, and the first beat of a life
+    // asks the model for high reasoning while it invents its own goals.
     expect(model.turns[0]?.context).toContain("the lamp arrived")
-    expect(model.turns[0]?.reasoningEffort).toBe("low")
+    expect(model.turns[0]?.reasoningEffort).toBe("high")
 
     // The tick lived: one episode, the focus persisted, the breath saved.
     expect(memory.unconsolidatedDays()).toHaveLength(1)

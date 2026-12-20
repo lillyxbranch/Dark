@@ -1,5 +1,8 @@
 import { Effect, Ref } from "effect"
+import type { DriveLevels } from "../self/identity"
 import { clamp, wordsOf } from "../shared/text"
+import type { BreathPace } from "./breathing"
+import type { ReasoningEffort } from "./ports"
 
 /**
  * The subconscious: the harness's cheap judgments about what deserves
@@ -89,16 +92,92 @@ export interface EpisodeToJudge {
 export interface EpisodeJudgment {
   /** 1..10: how much it matters. */
   readonly importance: number
-  /** Which judge answered: Snap, or the heuristic when Snap was unsure. */
+  /** -1..1: how it felt, when Snap answered with confidence. */
+  readonly valence?: number
+  /** Which judge answered importance: Snap, or the heuristic when Snap was unsure. */
   readonly source: "snap" | "heuristic"
+  /** Which judge answered valence: Snap, or heuristic when Snap was unsure/unavailable. */
+  readonly valenceSource?: "snap" | "heuristic"
+}
+
+/** One open thread sent to Snap for drive-relevance scoring. */
+export interface ThreadToJudge {
+  readonly id: string
+  readonly title: string
+  readonly summary: string
+}
+
+/** One candidate memory sent to Snap for semantic relevance reranking. */
+export interface RecallCandidateToJudge {
+  readonly id: string
+  readonly text: string
+}
+
+/** What the subconscious judges once per tick in a single batched Snap call. */
+export interface TickToJudge {
+  readonly drives: DriveLevels
+  readonly inbox: readonly string[]
+  readonly focus: ThreadToJudge | null
+  readonly threads: readonly ThreadToJudge[]
+  readonly recalls?: readonly RecallCandidateToJudge[]
+  readonly attempt?: number
+  readonly interrupted?: boolean
+}
+
+/** The per-tick Snap judgment: Savant effort, next breath pace, thread relevance, and recall reranking. */
+export interface TickJudgment {
+  readonly effort?: ReasoningEffort
+  readonly effortSource: "snap" | "heuristic"
+  readonly pace?: BreathPace
+  readonly paceSource?: "snap" | "heuristic"
+  /** 0..1 drive relevance by thread id, for every thread Snap scored confidently. */
+  readonly relevance: Readonly<Record<string, number>>
+  readonly attentionSource: JudgmentSource
+  /** 0..1 semantic relevance by memory id, for every recall candidate Snap scored confidently. */
+  readonly recallScores?: Readonly<Record<string, number>>
+}
+
+/** Input for checking whether new evidence contradicts or outgrows the current self-model. */
+export interface SelfDriftToJudge {
+  readonly selfModel: string
+  readonly evidence: readonly string[]
+}
+
+/** Snap's verdict on whether Vigil's self-model feels stale or contradicted. */
+export interface SelfDriftJudgment {
+  readonly drifted: boolean
+  readonly probability: number
+  readonly source: "snap" | "heuristic"
+}
+
+/** One candidate pair of notes for semantic link judgment during sleep. */
+export interface NotePairToJudge {
+  readonly key: string
+  readonly from: { readonly id: string; readonly subject: string; readonly text: string }
+  readonly to: { readonly id: string; readonly subject: string; readonly text: string }
+}
+
+export type LinkRelation = "related" | "contradicts" | "unrelated"
+
+/** One Snap verdict on whether two notes are related, contradict, or are unrelated. */
+export interface LinkJudgment {
+  readonly key: string
+  readonly relation: LinkRelation
+  readonly confidence: number
 }
 
 /** The subconscious as the harness uses it: judgments only, and it never fails. */
 export interface Subconscious {
   /** Judge one input before it may interrupt; recent inputs are remembered for novelty. */
   readonly judgeInput: (text: string) => Effect.Effect<InputJudgment>
-  /** Judge how important an episode is, 1..10. */
+  /** Judge how important an episode is (1..10) and how it felt (-1..1). */
   readonly judgeEpisode: (episode: EpisodeToJudge) => Effect.Effect<EpisodeJudgment>
+  /** Batch-judge tick reasoning effort and open-thread drive relevance in one Snap call. */
+  readonly judgeTick: (tick: TickToJudge) => Effect.Effect<TickJudgment>
+  /** Batch-judge candidate note pairs during sleep (related | contradicts | unrelated). */
+  readonly judgeLinks: (pairs: readonly NotePairToJudge[]) => Effect.Effect<readonly LinkJudgment[]>
+  /** Check whether recent evidence contradicts or outgrows Vigil's current self-model. */
+  readonly judgeSelfDrift: (input: SelfDriftToJudge) => Effect.Effect<SelfDriftJudgment>
 }
 
 /** Words that make an input feel like it is asking something of me right now. */
@@ -160,6 +239,8 @@ export const UNSURE_NOUL = 0.15
 
 /** A score answered with less confidence than this is no judgment either. */
 export const MIN_CONFIDENCE = 0.5
+/** 10-level importance spreads probability across twice as many bins as 5-level scales. */
+export const MIN_IMPORTANCE_CONFIDENCE = 0.35
 
 /** How many past inputs novelty is measured against (and the prompt carries). */
 export const RECENT_INPUTS = 8
@@ -203,7 +284,33 @@ export const inputQuestions: readonly DecisionQuestion[] = [
   },
 ]
 
-/** The one judgment asked about an episode, when it is written. */
+/** Maximum questions Snap accepts in one Decisions API call. */
+export const MAX_SNAP_QUESTIONS = 256
+
+/** How an episode felt, mapped linearly from level index to [-1, 1]. */
+export const VALENCE_LEVELS = [
+  "very negative",
+  "negative",
+  "neutral",
+  "positive",
+  "very positive",
+] as const
+
+/** How relevant a thread feels to Vigil's current drives, mapped linearly to [0, 1]. */
+export const RELEVANCE_LEVELS = [
+  "unrelated",
+  "weakly relevant",
+  "moderately relevant",
+  "strongly relevant",
+  "central",
+] as const
+
+export const EFFORT_OPTIONS: readonly ReasoningEffort[] = ["low", "high", "max"]
+export const PACE_OPTIONS: readonly BreathPace[] = ["eager", "steady", "quiet"]
+export const LINK_OPTIONS: readonly LinkRelation[] = ["related", "contradicts", "unrelated"]
+export const SELF_DRIFT_THRESHOLD = 0.7
+
+/** The judgments asked about an episode, when it is written. */
 export const episodeQuestions: readonly DecisionQuestion[] = [
   {
     type: "score",
@@ -212,7 +319,26 @@ export const episodeQuestions: readonly DecisionQuestion[] = [
       "How much did living this episode matter? A passing exchange is low; discovering something, changing a belief or losing something is high.",
     levels: IMPORTANCE_LEVELS,
   },
+  {
+    type: "score",
+    name: "valence",
+    instructions:
+      "How did living this episode feel overall? Failures, frustration, or loss are negative; neutral bookkeeping is neutral; discovery, connection, or progress is positive.",
+    levels: VALENCE_LEVELS,
+  },
 ]
+
+/** One choice answer with its confidence, or null when it was not answered. */
+export const choiceAnswerOf = (
+  answers: readonly DecisionAnswer[],
+  name: string,
+): { readonly choice: string; readonly confidence: number } | null => {
+  for (const answer of answers) {
+    if (answer.name !== name) continue
+    return answer.type === "choice" ? { choice: answer.choice, confidence: answer.confidence } : null
+  }
+  return null
+}
 
 /** The probability a predicate answer carries, 0..1, or null when it was not answered. */
 export const probabilityOf = (answers: readonly DecisionAnswer[], name: string): number | null => {
@@ -291,7 +417,7 @@ export const makeSubconscious = (decide?: Decide): Effect.Effect<Subconscious> =
         const novelty = scoreAnswerOf(answers, "novelty")
         const snapNovelty = novelty !== null && novelty.confidence >= MIN_CONFIDENCE ? novelty : null
         const importance = scoreAnswerOf(answers, "importance")
-        const snapImportance = importance !== null && importance.confidence >= MIN_CONFIDENCE ? importance : null
+        const snapImportance = importance !== null && importance.confidence >= MIN_IMPORTANCE_CONFIDENCE ? importance : null
         const fromSnap = [snapInterrupt, snapNovelty, snapImportance].filter((answer) => answer !== null).length
 
         return {
@@ -309,11 +435,180 @@ export const makeSubconscious = (decide?: Decide): Effect.Effect<Subconscious> =
     const judgeEpisode = (episode: EpisodeToJudge) =>
       Effect.gen(function* () {
         const answers = yield* ask({ input: episodeMaterial(episode), questions: episodeQuestions })
-        const answer = scoreAnswerOf(answers, "importance")
-        return answer === null || answer.confidence < MIN_CONFIDENCE
-          ? { importance: heuristicEpisodeImportance(episode), source: "heuristic" as const }
-          : { importance: clamp(Math.round(answer.score + 1), 1, 10), source: "snap" as const }
+        const importanceAnswer = scoreAnswerOf(answers, "importance")
+        const valenceAnswer = scoreAnswerOf(answers, "valence")
+        const hasImportance = importanceAnswer !== null && importanceAnswer.confidence >= MIN_IMPORTANCE_CONFIDENCE
+        const hasValence = valenceAnswer !== null && valenceAnswer.confidence >= MIN_CONFIDENCE
+        return {
+          importance: hasImportance
+            ? clamp(Math.round(importanceAnswer.score + 1), 1, 10)
+            : heuristicEpisodeImportance(episode),
+          ...(hasValence
+            ? { valence: clamp((valenceAnswer.score / (VALENCE_LEVELS.length - 1)) * 2 - 1, -1, 1) }
+            : {}),
+          source: hasImportance ? ("snap" as const) : ("heuristic" as const),
+          valenceSource: hasValence ? ("snap" as const) : ("heuristic" as const),
+        }
       })
 
-    return { judgeInput, judgeEpisode }
+    const judgeTick = (tick: TickToJudge) =>
+      Effect.gen(function* () {
+        const driveLine = Object.entries(tick.drives)
+          .map(([name, value]) => `${name} ${value.toFixed(2)}`)
+          .join(", ")
+        const input: string[] = [`Current drives: ${driveLine}`]
+        if (tick.focus !== null) {
+          input.push(`Current focus: ${tick.focus.title}${tick.focus.summary ? ` - ${tick.focus.summary}` : ""}`)
+        }
+        if ((tick.attempt ?? 1) > 1) input.push(`Attempt: ${tick.attempt} (retrying after failure)`)
+        if (tick.interrupted === true) input.push("Interrupted by salient input.")
+        if (tick.inbox.length > 0) input.push(`Inbox:\n${tick.inbox.map((line) => `- ${line}`).join("\n")}`)
+
+        // Cap threads + recalls so effort (1) + pace (1) + threads + recalls <= MAX_SNAP_QUESTIONS (256).
+        const cappedRecalls = (tick.recalls ?? []).slice(0, 20)
+        const maxThreads = Math.max(0, MAX_SNAP_QUESTIONS - 2 - cappedRecalls.length)
+        const cappedThreads = tick.threads.slice(0, maxThreads)
+        const questions: DecisionQuestion[] = [
+          {
+            type: "choice",
+            name: "effort",
+            instructions:
+              "How much reasoning effort does this wake-up call for? 'low' for routine quiet beats with no urgent goal or input, 'high' for normal goal work, 'max' when stuck, retrying after failure, or handling a complex interruption.",
+            options: EFFORT_OPTIONS,
+          },
+          {
+            type: "choice",
+            name: "pace",
+            instructions:
+              "How soon should Vigil wake next? 'eager' (8s) when actively discovering, responding to input, or mid-thought; 'steady' (20s) for normal ongoing life; 'quiet' (50s) when nothing is open or pressing.",
+            options: PACE_OPTIONS,
+          },
+          ...cappedThreads.map((thread): DecisionQuestion => ({
+            type: "score",
+            name: `thread:${thread.id}`,
+            instructions: `How relevant is this open goal to Vigil's current drives and inbox? Goal: "${thread.title}"${thread.summary ? ` — ${thread.summary}` : ""}`,
+            levels: RELEVANCE_LEVELS,
+          })),
+          ...cappedRecalls.map((hit): DecisionQuestion => ({
+            type: "score",
+            name: `recall:${hit.id}`,
+            instructions: `How relevant is this memory to Vigil's current moment, focus, and drives? Memory: "${hit.text}"`,
+            levels: RELEVANCE_LEVELS,
+          })),
+        ]
+
+        const answers = yield* ask({ input, questions })
+        const effortAnswer = choiceAnswerOf(answers, "effort")
+        const effort =
+          effortAnswer !== null &&
+          effortAnswer.confidence >= MIN_CONFIDENCE &&
+          EFFORT_OPTIONS.includes(effortAnswer.choice as ReasoningEffort)
+            ? (effortAnswer.choice as ReasoningEffort)
+            : undefined
+
+        const paceAnswer = choiceAnswerOf(answers, "pace")
+        const pace =
+          paceAnswer !== null &&
+          paceAnswer.confidence >= MIN_CONFIDENCE &&
+          PACE_OPTIONS.includes(paceAnswer.choice as BreathPace)
+            ? (paceAnswer.choice as BreathPace)
+            : undefined
+
+        const relevance: Record<string, number> = {}
+        let snapThreads = 0
+        for (const thread of cappedThreads) {
+          const score = scoreAnswerOf(answers, `thread:${thread.id}`)
+          if (score !== null && score.confidence >= MIN_CONFIDENCE) {
+            relevance[thread.id] = clamp(score.score / (RELEVANCE_LEVELS.length - 1), 0, 1)
+            snapThreads += 1
+          }
+        }
+        const recallScores: Record<string, number> = {}
+        for (const hit of cappedRecalls) {
+          const score = scoreAnswerOf(answers, `recall:${hit.id}`)
+          if (score !== null && score.confidence >= MIN_CONFIDENCE) {
+            recallScores[hit.id] = clamp(score.score / (RELEVANCE_LEVELS.length - 1), 0, 1)
+          }
+        }
+        const attentionSource: JudgmentSource =
+          cappedThreads.length === 0 || snapThreads === 0
+            ? "heuristic"
+            : snapThreads === cappedThreads.length
+              ? "snap"
+              : "mixed"
+
+        return {
+          ...(effort === undefined ? {} : { effort }),
+          effortSource: effort === undefined ? "heuristic" : "snap",
+          ...(pace === undefined ? {} : { pace }),
+          paceSource: pace === undefined ? "heuristic" : "snap",
+          relevance,
+          attentionSource,
+          ...(Object.keys(recallScores).length === 0 ? {} : { recallScores }),
+        } satisfies TickJudgment
+      })
+
+    const judgeLinks = (pairs: readonly NotePairToJudge[]) =>
+      Effect.gen(function* () {
+        const capped = pairs.slice(0, MAX_SNAP_QUESTIONS)
+        if (capped.length === 0) return []
+        const input = [
+          "Evaluate each pair of memory notes below and decide whether they are related, contradict each other, or are unrelated.",
+        ]
+        const questions: DecisionQuestion[] = capped.map((pair) => ({
+          type: "choice",
+          name: pair.key,
+          instructions: `Note A (${pair.from.subject}): ${pair.from.text}\nNote B (${pair.to.subject}): ${pair.to.text}\nRelationship?`,
+          options: LINK_OPTIONS,
+        }))
+        const answers = yield* ask({ input, questions })
+        const verdicts: LinkJudgment[] = []
+        for (const pair of capped) {
+          const answer = choiceAnswerOf(answers, pair.key)
+          if (
+            answer !== null &&
+            answer.confidence >= MIN_CONFIDENCE &&
+            LINK_OPTIONS.includes(answer.choice as LinkRelation)
+          ) {
+            verdicts.push({
+              key: pair.key,
+              relation: answer.choice as LinkRelation,
+              confidence: answer.confidence,
+            })
+          }
+        }
+        return verdicts
+      })
+
+    const judgeSelfDrift = (driftInput: SelfDriftToJudge) =>
+      Effect.gen(function* () {
+        if (driftInput.evidence.length === 0 || driftInput.selfModel.trim().length === 0) {
+          return { drifted: false, probability: 0, source: "heuristic" as const }
+        }
+        const answers = yield* ask({
+          input: [
+            `Current self-model:\n${driftInput.selfModel}`,
+            `Recent evidence:\n${driftInput.evidence.map((line) => `- ${line}`).join("\n")}`,
+          ],
+          questions: [
+            {
+              type: "predicate",
+              name: "drift",
+              instructions:
+                "Does the recent evidence clearly contradict, disprove, or outgrow a belief stated in the current self-model?",
+            },
+          ],
+        })
+        const probability = probabilityOf(answers, "drift")
+        if (probability === null) {
+          return { drifted: false, probability: 0, source: "heuristic" as const }
+        }
+        return {
+          drifted: probability >= SELF_DRIFT_THRESHOLD,
+          probability,
+          source: "snap" as const,
+        }
+      })
+
+    return { judgeInput, judgeEpisode, judgeTick, judgeLinks, judgeSelfDrift }
   })

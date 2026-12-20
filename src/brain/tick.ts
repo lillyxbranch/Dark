@@ -8,7 +8,9 @@ import { makeGoalsTool } from "./goals"
 import { makeJournalTool } from "./journal"
 import { TickError, type ReasoningEffort, type RestInput, type TickPorts, type TokenUsage } from "./ports"
 import { SELF_NOTE_SUBJECT, makeTickTools } from "./tools"
-import { assembleWorkingMemory, renderWorkingMemory, type WorkingSection } from "./working-memory"
+import { perceptionText, type Perception } from "./senses"
+import { MAX_RECALLS, assembleWorkingMemory, renderWorkingMemory, type WorkingSection } from "./working-memory"
+import type { BreathPace } from "./breathing"
 
 export interface TickLimits {
   /** Tool calls one turn may make, rest included. */
@@ -20,8 +22,8 @@ export interface TickLimits {
 export const defaultTickLimits: TickLimits = { maxToolCalls: 10, timeout: "10 minutes" }
 
 export interface TickInput {
-  /** Perceived inputs that woke this tick, in order. */
-  readonly inbox?: readonly string[]
+  /** Perceived inputs that woke this tick, preserving which organ sensed each. */
+  readonly inbox?: readonly Perception[]
   /** Extra recall cues besides the inbox. */
   readonly cues?: readonly string[]
   /**
@@ -41,6 +43,8 @@ export interface TickInput {
    * this tick unless something more alive or a salient input takes over.
    */
   readonly focus?: Thread | null
+  /** How many consecutive beats the current focus has been held. */
+  readonly focusStreak?: number
   /**
    * What identifies this tick's work. A retried tick keeps its key, so the
    * episode it already wrote is found instead of written a second time.
@@ -68,6 +72,16 @@ export interface TickOutcome {
   readonly drives: DriveLevels
   /** What the turn spent in tokens, when the model could measure it. */
   readonly usage?: TokenUsage
+  /** The Savant reasoning effort chosen for this tick. */
+  readonly effort?: ReasoningEffort
+  /** Who chose the tick's effort (`snap` or `heuristic`). */
+  readonly effortSource?: "snap" | "heuristic"
+  /** The next heartbeat pace chosen by Snap (`eager`, `steady`, `quiet`). */
+  readonly pace?: BreathPace
+  /** Who scored open-thread drive relevance (`snap`, `heuristic`, or `mixed`). */
+  readonly attentionSource?: "snap" | "heuristic" | "mixed"
+  /** Who supplied the episode's valence (`rest`, `snap`, or `heuristic`). */
+  readonly valenceSource?: "rest" | "snap" | "heuristic"
 }
 
 /**
@@ -82,8 +96,10 @@ export const reasoningEffortFor = (input: {
   readonly focus: Thread | null
   readonly interrupted?: boolean
   readonly attempt?: number
+  readonly first?: boolean
 }): ReasoningEffort => {
   if ((input.attempt ?? 1) > 1 || input.interrupted === true) return "max"
+  if (input.first === true) return "high"
   return input.focus === null ? "low" : "high"
 }
 
@@ -162,6 +178,43 @@ export const runTick = (
     const elapsed = persisted === null ? 0 : now.getTime() - Date.parse(persisted.updatedAt)
     const felt = drift(remembered, elapsed)
 
+    // Gather top recall candidates once so the single batched judgeTick Snap
+    // call can rerank them alongside effort, pace, and thread relevance.
+    const inboxLines = (input.inbox ?? []).map(perceptionText)
+    const candidateQuery = [
+      ...inboxLines,
+      ...(input.cues ?? []),
+      ...(input.focus ? [`${input.focus.title} ${input.focus.summary}`.trim()] : []),
+    ]
+      .filter((s) => s.length > 0)
+      .join(" ")
+    const recallCandidates =
+      candidateQuery.length > 0 && ports.subconscious?.judgeTick !== undefined
+        ? ports.memory.recall(candidateQuery, 20)
+        : []
+
+    // Single batched Snap judgment per tick (optional): drive relevance for
+    // open threads + Savant reasoning effort + next pace + recall reranking.
+    const carriedGoal =
+      input.focus === undefined || input.focus === null
+        ? null
+        : (goals.find((goal) => goal.id === input.focus?.id) ?? null)
+    const tickJudgment =
+      ports.subconscious?.judgeTick !== undefined
+        ? yield* ports.subconscious
+            .judgeTick({
+              drives: felt,
+              inbox: inboxLines,
+              focus: carriedGoal === null ? null : { id: carriedGoal.id, title: carriedGoal.title, summary: carriedGoal.summary },
+              threads: goals.map((goal) => ({ id: goal.id, title: goal.title, summary: goal.summary })),
+              ...(recallCandidates.length === 0
+                ? {}
+                : { recalls: recallCandidates.map((hit) => ({ id: hit.id, text: hit.text })) }),
+              ...(input.attempt === undefined ? {} : { attempt: input.attempt }),
+            })
+            .pipe(Effect.catchCause(() => Effect.succeed(undefined)))
+        : undefined
+
     // What claims me this tick: the goal I carry, unless it is gone, something
     // more alive exists and I carry nothing, or a salient input cuts in.
     const attention = attend({
@@ -169,10 +222,30 @@ export const runTick = (
       drives: felt,
       at: now,
       carried: input.focus ?? null,
-      inbox: input.inbox ?? [],
+      inbox: inboxLines,
+      ...(tickJudgment === undefined ? {} : { relevanceOverrides: tickJudgment.relevance }),
     })
 
-    const working = assembleWorkingMemory({
+    const heuristicEffort = reasoningEffortFor({
+      focus: attention.focus,
+      interrupted: attention.interruption !== null,
+      first,
+      ...(input.attempt === undefined ? {} : { attempt: input.attempt }),
+    })
+    // A retry or interruption always escalates to max regardless of Snap.
+    const effort: ReasoningEffort =
+      (input.attempt ?? 1) > 1 || attention.interruption !== null
+        ? "max"
+        : (tickJudgment?.effort ?? heuristicEffort)
+    const effortSource: "snap" | "heuristic" =
+      (input.attempt ?? 1) > 1 || attention.interruption !== null
+        ? "heuristic"
+        : tickJudgment?.effort !== undefined
+          ? "snap"
+          : "heuristic"
+    const attentionSource = tickJudgment?.attentionSource ?? "heuristic"
+
+    const assembledWorking = assembleWorkingMemory({
       identity,
       drives: felt,
       moment,
@@ -182,8 +255,19 @@ export const runTick = (
       cues: input.cues ?? [],
       computer: ports.world.computer,
       attention,
+      ...(input.focusStreak === undefined ? {} : { focusStreak: input.focusStreak }),
       ...(input.sections === undefined ? {} : { sections: input.sections }),
     })
+    const recallScores = tickJudgment?.recallScores
+    const working =
+      recallScores !== undefined && recallCandidates.length > 0
+        ? {
+            ...assembledWorking,
+            recalls: [...recallCandidates]
+              .sort((a, b) => (recallScores[b.id] ?? 0) - (recallScores[a.id] ?? 0) || b.score - a.score)
+              .slice(0, MAX_RECALLS),
+          }
+        : assembledWorking
     const tools = yield* makeTickTools({
       maxToolCalls: limits.maxToolCalls,
       extras: [makeGoalsTool(ports.memory), makeJournalTool(ports.memory), ...(self === undefined ? [] : [makeSelfTool(self)])],
@@ -210,11 +294,7 @@ export const runTick = (
         trimmedContext: renderWorkingMemory({ ...working, recalls: [] }),
         prompt: wakePrompt(first),
         tools,
-        reasoningEffort: reasoningEffortFor({
-          focus: attention.focus,
-          interrupted: attention.interruption !== null,
-          ...(input.attempt === undefined ? {} : { attempt: input.attempt }),
-        }),
+        reasoningEffort: effort,
       })
       .pipe(
         Effect.timeout(limits.timeout),
@@ -260,15 +340,27 @@ export const runTick = (
     )
 
     const ts = now.toISOString()
-    // How much the episode matters: what rest said, else the subconscious's
-    // judgment of the telling. A failed judgment is no judgment, never a failed tick.
-    const judgedImportance =
-      rest.journal !== undefined && rest.importance === undefined && ports.subconscious !== undefined
-        ? yield* ports.subconscious.judgeEpisode({ text: rest.journal, context: input.inbox ?? [] }).pipe(
+    // How much the episode matters and how it felt: what rest said, else the
+    // subconscious's judgment of the telling. A failed judgment is no judgment,
+    // never a failed tick.
+    const judgedEpisode =
+      rest.journal !== undefined &&
+      (rest.importance === undefined || rest.valence === undefined) &&
+      ports.subconscious !== undefined
+        ? yield* ports.subconscious.judgeEpisode({ text: rest.journal, context: inboxLines }).pipe(
             Effect.catchCause(() => Effect.succeed(undefined)),
           )
         : undefined
-    const importance = rest.importance ?? judgedImportance?.importance
+    const importance = rest.importance ?? judgedEpisode?.importance
+    const valence = rest.valence ?? judgedEpisode?.valence ?? valenceOf(felt, drives)
+    const valenceSource: "rest" | "snap" | "heuristic" | undefined =
+      rest.journal === undefined
+        ? undefined
+        : rest.valence !== undefined
+          ? "rest"
+          : judgedEpisode?.valence !== undefined
+            ? "snap"
+            : "heuristic"
     const episode =
       rest.journal === undefined
         ? null
@@ -280,8 +372,8 @@ export const runTick = (
             day: moment.day,
             ...(importance === undefined ? {} : { importance }),
             // Every episode carries how it felt: spoken if the model said so,
-            // otherwise measured from what it did to my needs.
-            valence: rest.valence ?? valenceOf(felt, drives),
+            // Snap if confident, otherwise measured from what it did to my needs.
+            valence,
             ...(input.workKey === undefined ? {} : { workKey: input.workKey }),
           })
     const note =
@@ -312,6 +404,11 @@ export const runTick = (
       focus,
       toolCalls,
       drives,
+      effort,
+      effortSource,
+      ...(tickJudgment?.pace === undefined ? {} : { pace: tickJudgment.pace }),
+      attentionSource,
+      ...(valenceSource === undefined ? {} : { valenceSource }),
       ...(report.usage === undefined ? {} : { usage: report.usage }),
     }
   })

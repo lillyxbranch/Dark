@@ -118,8 +118,39 @@ describe("event log", () => {
     )
     expect(summary).toContain("calls 9")
     expect(summary).toContain("tokens 13188/1012")
-    expect(summary).toContain("episode episode:2")
+    expect(summary).toContain("episode:2")
     expect(summary).toContain("focus thread:4")
+    expect(summary).toContain("need 0.42")
+  })
+
+  test("distinguishes breath remaining energy and shows tick start", () => {
+    const breath = summarize(
+      event("vigil.breath", { intervalMs: 202500, idleBeats: 3, spent: 57926, energy: 0.94, day: "2026-12-19" }),
+    )
+    expect(breath).toContain("next in 203s")
+    expect(breath).toContain("left 0.94")
+
+    const start = summarize(event("vigil.tick.start", { beat: 5, inputs: 0, focus: "thread:8", attempt: 1 }))
+    expect(start).toBe("beat 5 · inputs 0 · focus thread:8")
+
+    const imp = renderTail(
+      event("vigil.importance", {
+        text: "Second beat.",
+        importance: 7,
+        judgedBy: "snap",
+        valence: 0.5026630524080247,
+        valenceSource: "snap",
+      }),
+      { color: false, columns: 200 },
+    )
+    expect(imp).toContain("7/10 (snap) · valence +0.50 (snap)")
+    expect(imp).toContain("Second beat.")
+
+    const open = renderTail(
+      event("computer.call", { name: "computer.open", input: { app: "notes" }, ok: true, content: "notes opens." }),
+      { color: false, columns: 200 },
+    )
+    expect(open).toContain("computer.open(notes)")
   })
 
   test("shows a computer call with its content under it", () => {

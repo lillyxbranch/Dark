@@ -82,3 +82,13 @@ export const localEmbedding = (text: string, dimensions = LOCAL_EMBEDDING_DIMENS
   const norm = Math.sqrt(vector.reduce((sum, value) => sum + value * value, 0))
   return norm === 0 ? vector : vector.map((value) => value / norm)
 }
+
+/**
+ * Default pluggable embedder descriptor using the local FNV-1a n-gram hasher.
+ * Swap this out via `MemoryOptions.embedder` when semantic embeddings are wired in.
+ */
+export const localEmbedder = {
+  id: `local-fnv1a-${LOCAL_EMBEDDING_DIMENSIONS}`,
+  dimensions: LOCAL_EMBEDDING_DIMENSIONS,
+  embed: (text: string): readonly number[] => localEmbedding(text, LOCAL_EMBEDDING_DIMENSIONS),
+} as const

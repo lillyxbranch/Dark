@@ -1,12 +1,14 @@
 import { Effect } from "effect"
+import type { LinkJudgment, NotePairToJudge } from "../brain/subconscious"
 import type { Link, Memory, Note } from "../memory/memory"
 import { termsOf } from "../shared/text"
 import type { SleepModel } from "./model"
 
-/** What one sleep job runs against: the mind, and the model work of sleep. */
+/** What one sleep job runs against: the mind, the model work of sleep, and optional Snap link judgment. */
 export interface SleepPorts {
   readonly memory: Memory
   readonly model: SleepModel
+  readonly judgeLinks?: (pairs: readonly NotePairToJudge[]) => Effect.Effect<readonly LinkJudgment[]>
 }
 
 /** How many episodes one night distills: sleep is bounded, the backlog waits. */
@@ -17,9 +19,13 @@ export const LINK_SCAN_LIMIT = 200
 
 /** The relation auto-linking writes between notes that belong together. */
 export const RELATED_LINK = "related"
+/** The relation auto-linking writes between notes that disagree. */
+export const CONTRADICTS_LINK = "contradicts"
 
-/** Two notes are related when they share at least this many meaningful terms. */
+/** Two notes are related when they share at least this many meaningful terms (heuristic fallback). */
 export const MIN_SHARED_TERMS = 2
+/** Maximum candidate pairs sent to Snap in a single nightly call. */
+export const MAX_LINK_PAIRS = 256
 
 /** The meaningful words two texts share, sorted - how related they read. */
 export const sharedTerms = (a: string, b: string): readonly string[] => {
@@ -49,11 +55,80 @@ export const autoLink = (memory: Memory): readonly Link[] => {
   return made
 }
 
+/** Summary of how auto-linking connected notes during a night. */
+export interface AutoLinkReport {
+  readonly links: readonly Link[]
+  readonly related: number
+  readonly contradicts: number
+  readonly source: "snap" | "heuristic"
+}
+
+/**
+ * Link notes using Snap when available (prefiltered by >= 1 shared meaningful
+ * term, capped at 256 pairs), classifying each pair as `related`, `contradicts`,
+ * or `unrelated`. Falls back to the deterministic `sharedTerms >= 2` heuristic
+ * when Snap is absent or returns no confident verdicts.
+ */
+export const autoLinkWithSnap = (
+  memory: Memory,
+  judgeLinks?: (pairs: readonly NotePairToJudge[]) => Effect.Effect<readonly LinkJudgment[]>,
+): Effect.Effect<AutoLinkReport> =>
+  Effect.gen(function* () {
+    if (judgeLinks === undefined) {
+      const links = autoLink(memory)
+      return { links, related: links.length, contradicts: 0, source: "heuristic" }
+    }
+
+    const notes = memory.currentNotes().slice(0, LINK_SCAN_LIMIT)
+    const candidates: NotePairToJudge[] = []
+    for (let left = 0; left < notes.length && candidates.length < MAX_LINK_PAIRS; left++) {
+      for (let right = left + 1; right < notes.length && candidates.length < MAX_LINK_PAIRS; right++) {
+        const from = notes[left]
+        const to = notes[right]
+        if (from === undefined || to === undefined) continue
+        if (sharedTerms(`${from.subject} ${from.text}`, `${to.subject} ${to.text}`).length < 1) continue
+        candidates.push({
+          key: `pair:${from.id}:${to.id}`,
+          from: { id: from.id, subject: from.subject, text: from.text },
+          to: { id: to.id, subject: to.subject, text: to.text },
+        })
+      }
+    }
+
+    if (candidates.length === 0) {
+      return { links: [], related: 0, contradicts: 0, source: "snap" }
+    }
+
+    const verdicts = yield* judgeLinks(candidates).pipe(Effect.catchCause(() => Effect.succeed([])))
+    if (verdicts.length === 0) {
+      const links = autoLink(memory)
+      return { links, related: links.length, contradicts: 0, source: "heuristic" }
+    }
+
+    const byKey = new Map(candidates.map((pair) => [pair.key, pair]))
+    const links: Link[] = []
+    let related = 0
+    let contradicts = 0
+    for (const verdict of verdicts) {
+      const pair = byKey.get(verdict.key)
+      if (pair === undefined || verdict.relation === "unrelated") continue
+      if (verdict.relation === "related") related += 1
+      else contradicts += 1
+      links.push(memory.link(pair.from.id, pair.to.id, verdict.relation))
+    }
+    return { links, related, contradicts, source: "snap" }
+  })
+
 /** What the night did: days written up, notes distilled, links made. */
 export interface NightlyReport {
   readonly days: readonly string[]
   readonly notes: readonly string[]
   readonly links: number
+  readonly linkSummary?: {
+    readonly related: number
+    readonly contradicts: number
+    readonly source: "snap" | "heuristic"
+  }
 }
 
 /**
@@ -96,7 +171,17 @@ export const nightly = (ports: SleepPorts): Effect.Effect<NightlyReport, unknown
       ports.memory.markDistilled(sourceIds)
     }
 
-    return { days, notes, links: autoLink(ports.memory).length }
+    const linkReport = yield* autoLinkWithSnap(ports.memory, ports.judgeLinks)
+    return {
+      days,
+      notes,
+      links: linkReport.links.length,
+      linkSummary: {
+        related: linkReport.related,
+        contradicts: linkReport.contradicts,
+        source: linkReport.source,
+      },
+    }
   })
 
 /** Retention below which a memory is worn enough to be compressed or archived. */
@@ -169,7 +254,13 @@ export const rehearse = (ports: SleepPorts): Effect.Effect<RehearsalReport> => {
     .filter((memory) => memory.importance >= REHEARSAL_IMPORTANCE && memory.retention < REHEARSAL_BELOW)
     .sort((a, b) => b.importance - a.importance || a.retention - b.retention || a.id.localeCompare(b.id))
     .slice(0, REHEARSAL_LIMIT)
-  for (const memory of chosen) ports.memory.touch(memory.id)
+  for (const memory of chosen) {
+    ports.memory.touch(memory.id)
+    ports.memory.enqueueInbox({
+      source: "memory",
+      item: `Something half-forgotten came back to me: ${memory.text}`,
+    })
+  }
   return Effect.succeed({ rehearsed: chosen.map((memory) => memory.id) })
 }
 
@@ -222,6 +313,11 @@ export const weekly = (ports: SleepPorts): Effect.Effect<WeeklyReport, unknown> 
 
     const text = yield* ports.model.reflect(pages)
     if (text === null || text.trim().length === 0) return { reflection: null, merged }
-    const note = ports.memory.writeNote({ kind: "reflection", subject, text: text.trim() })
+    const cleaned = text.trim()
+    const note = ports.memory.writeNote({ kind: "reflection", subject, text: cleaned })
+    ports.memory.enqueueInbox({
+      source: "reflection",
+      item: `A thought from looking back over my week: ${cleaned}`,
+    })
     return { reflection: note.id, merged }
   })

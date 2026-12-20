@@ -5,7 +5,7 @@ import { join } from "node:path"
 import { startLife } from "../harness/life"
 import { makeEventLog } from "../logging/event-log"
 import { fileSink, stderrSink } from "../logging/sinks"
-import { localEmbedding } from "../memory/embedding"
+import { localEmbedder } from "../memory/embedding"
 import { makeMemory } from "../memory/memory"
 import type { RoomLayout } from "./room"
 
@@ -59,7 +59,7 @@ export const roomMain = (room: RoomLayout, operatorNotes: readonly string[] = []
             filename: room.database,
             // Vector recall always runs in the room: the local embedder is
             // deterministic and offline.
-            embed: localEmbedding,
+            embedder: localEmbedder,
           }),
         ),
         (mind) => Effect.sync(() => mind.close()),

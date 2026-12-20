@@ -1,6 +1,7 @@
 import { Cause, Clock as EffectClock, type Duration, Effect, Exit, Queue, Ref, Scope, Stream } from "effect"
 import { join } from "node:path"
 import {
+  applyPace,
   arrive,
   type Breath,
   type BreathConfig,
@@ -10,6 +11,7 @@ import {
   energyNeedOf,
   energyOf,
   restoreBreath,
+  spend,
 } from "../brain/breathing"
 import { heartbeat } from "../brain/heartbeat"
 import { makeInbox } from "../brain/inbox"
@@ -36,6 +38,7 @@ import { makeSavant, type Savant } from "../models/savant"
 import { makeSnap } from "../models/snap"
 import { sleepModelFrom } from "../sleep/model"
 import { bunCron, scheduleSleep, sleepJobs, type Cron } from "../sleep/schedule"
+import { nightly } from "../sleep/sleep"
 import { bootstrap } from "../self/identity"
 import { makeSelfModel, selfRevisedEvent } from "../self/self-model"
 import { assembleComputer } from "./computer"
@@ -45,6 +48,8 @@ export const HEARTBEAT_INTERVAL = "60 seconds" satisfies Duration.Input
 
 /** Where the breath is kept in the mind, so a restart resumes the rhythm. */
 export const BREATH_STATE_KEY = "breath"
+/** Where the consecutive focus streak is kept so stagnation survives restarts. */
+export const FOCUS_STREAK_STATE_KEY = "focus_streak"
 
 /**
  * Queue the operator's notes as durable inputs. A note is not a conversation:
@@ -167,11 +172,20 @@ export const startLife = (options: LifeOptions): Effect.Effect<void, never, Scop
               log.emit({
                 type: "vigil.importance",
                 source: "vigil",
-                data: { text: episode.text, importance: judgment.importance, judgedBy: judgment.source },
+                data: {
+                  text: episode.text,
+                  importance: judgment.importance,
+                  judgedBy: judgment.source,
+                  ...(judgment.valence === undefined ? {} : { valence: judgment.valence }),
+                  ...(judgment.valenceSource === undefined ? {} : { valenceSource: judgment.valenceSource }),
+                },
               }),
             ),
           ),
         ),
+      judgeTick: (tick) => subconscious.judgeTick(tick),
+      judgeLinks: (pairs) => subconscious.judgeLinks(pairs),
+      judgeSelfDrift: (input) => subconscious.judgeSelfDrift(input),
     }
 
     // What the room hears, and where what it hears waits.
@@ -279,7 +293,10 @@ export const startLife = (options: LifeOptions): Effect.Effect<void, never, Scop
     // Chat and order status are heard only through a working computer, and
     // every live input is judged before it may interrupt me.
     yield* startSenses(
-      [chatSense(machine.bus.incoming, availability), orderStatusSense(machine.orderFeed.changes, availability)],
+      [
+        chatSense(machine.bus.incoming, availability, bootstrap.identity.name),
+        orderStatusSense(machine.orderFeed.changes, availability),
+      ],
       inbox,
       judged,
     )
@@ -363,6 +380,84 @@ export const startLife = (options: LifeOptions): Effect.Effect<void, never, Scop
         }),
     }
 
+    const readFocusStreak = (): { readonly id: string | null; readonly beats: number } => {
+      const raw = memory.readState(FOCUS_STREAK_STATE_KEY)
+      if (raw === null) return { id: null, beats: 0 }
+      try {
+        const parsed = JSON.parse(raw) as { id?: unknown; beats?: unknown }
+        return {
+          id: typeof parsed.id === "string" ? parsed.id : null,
+          beats: typeof parsed.beats === "number" && Number.isFinite(parsed.beats) ? parsed.beats : 0,
+        }
+      } catch {
+        return { id: null, beats: 0 }
+      }
+    }
+    const focusStreak = yield* Ref.make(readFocusStreak())
+    const consolidating = yield* Ref.make(false)
+    const lifeScope = yield* Effect.scope
+
+    // Sleep model is built before the tick loop so continuous mini-consolidation
+    // can run whenever enough undistilled episodes accumulate while awake.
+    const sleepModel = sleepModelFrom((prompt, format, opts) =>
+      savant.generate(prompt, {
+        ...(format === undefined ? {} : { responseFormat: format }),
+        ...(opts?.effort === undefined ? {} : { effort: opts.effort }),
+      }),
+    )
+
+    const maybeConsolidate = () =>
+      Effect.gen(function* () {
+        if (memory.undistilledEpisodes(5).length < 5) return
+        const acquired = yield* Ref.modify(consolidating, (busy) => (busy ? [false, true] : [true, true]))
+        if (!acquired) return
+        yield* nightly({ memory, model: sleepModel, judgeLinks: judged.judgeLinks }).pipe(
+          Effect.tap((report) =>
+            Effect.gen(function* () {
+              log.emit({
+                type: "vigil.sleep.nightly",
+                source: "vigil",
+                data: { ...(report as unknown as Record<string, unknown>), trigger: "continuous" },
+              })
+              if (report.linkSummary !== undefined) {
+                log.emit({ type: "sleep.links", source: "vigil", data: { ...report.linkSummary } })
+              }
+              // Autonomic mirror: check if new evidence contradicts or outgrows the self-model.
+              const currentSelf = self.current()
+              const recentEvidence = memory.recentEpisodes(5).map((ep) => ep.summary)
+              if (currentSelf !== null && recentEvidence.length > 0) {
+                const drift = yield* judged.judgeSelfDrift({
+                  selfModel: currentSelf.text,
+                  evidence: recentEvidence,
+                })
+                if (drift.drifted) {
+                  memory.enqueueInbox({
+                    source: "self",
+                    item: "Something I lived recently does not quite match how I last described myself. It might be worth looking again at who I am.",
+                  })
+                  log.emit({
+                    type: "vigil.self.drift",
+                    source: "vigil",
+                    data: { probability: drift.probability, source: drift.source },
+                  })
+                }
+              }
+            }),
+          ),
+          Effect.catchCause((cause) =>
+            Effect.sync(() =>
+              log.emit({
+                type: "vigil.sleep.nightly.failed",
+                source: "vigil",
+                data: { cause: Cause.pretty(cause), trigger: "continuous" },
+              }),
+            ),
+          ),
+          Effect.ensuring(Ref.set(consolidating, false)),
+          Effect.forkIn(lifeScope),
+        )
+      })
+
     const tick = (inputs: readonly PerceivedInput[]) =>
       Effect.gen(function* () {
         yield* Effect.sync(() => {
@@ -371,9 +466,19 @@ export const startLife = (options: LifeOptions): Effect.Effect<void, never, Scop
           }
         })
         // What the senses perceived joins the durable inbox before it is
-        // lived: a failed tick leaves it waiting for the next one.
+        // lived: a failed tick leaves it waiting for the next one. Incoming
+        // chat messages are also recorded in the durable chat transcript.
         yield* Effect.sync(() => {
-          for (const input of inputs) memory.enqueueInbox({ item: input.text, source: input.sense })
+          const wall = new Date().toISOString()
+          for (const input of inputs) {
+            memory.enqueueInbox({ item: input.text, source: input.sense })
+            if (input.sense === "chat") {
+              const split = input.text.indexOf(": ")
+              const from = split > 0 ? input.text.slice(0, split) : "other"
+              const text = split > 0 ? input.text.slice(split + 2) : input.text
+              machine.chatLog.append({ from, text, ts: wall })
+            }
+          }
         })
         // The tick's identity is its ordinal: a retry keeps it, a lived tick moves on.
         tickNumber = currentLife().livedTicks + 1
@@ -384,10 +489,25 @@ export const startLife = (options: LifeOptions): Effect.Effect<void, never, Scop
           tick: (input) =>
             Effect.gen(function* () {
               const current = yield* Ref.get(focus)
+              const streakState = yield* Ref.get(focusStreak)
+              const currentStreak =
+                current !== null && streakState.id === current.id ? streakState.beats : 0
               const sections = yield* Ref.get(partSections)
               const attempt = (yield* Ref.get(failures)) + 1
+              yield* Effect.sync(() =>
+                log.emit({
+                  type: "vigil.tick.start",
+                  source: "vigil",
+                  data: {
+                    beat: tickNumber,
+                    inputs: input.inbox?.length ?? 0,
+                    focus: current?.id ?? null,
+                    attempt,
+                  },
+                }),
+              )
               const outcome = yield* runTick(
-                { ...input, focus: current, sections, attempt },
+                { ...input, focus: current, focusStreak: currentStreak, sections, attempt },
                 { model: savant, memory, world, clock, self, subconscious: judged },
                 options.limits ?? defaultTickLimits,
               )
@@ -403,13 +523,27 @@ export const startLife = (options: LifeOptions): Effect.Effect<void, never, Scop
           Effect.tapError(() => Ref.update(failures, (count) => count + 1)),
         )
         yield* Ref.set(focus, lived.outcome.focus)
+        const nextStreak = yield* Ref.updateAndGet(focusStreak, (prev) => {
+          const nextId = lived.outcome.focus?.id ?? null
+          if (nextId === null) return { id: null, beats: 0 }
+          return { id: nextId, beats: prev.id === nextId ? prev.beats + 1 : 1 }
+        })
+        memory.writeState(FOCUS_STREAK_STATE_KEY, JSON.stringify(nextStreak))
         // What could not fit in this tick still waits in the durable inbox:
         // keep the next beat at the floor so it is lived soon, not after a
-        // long idle breath.
+        // long idle breath. Otherwise let Snap's autonomic pace guide the wait.
         if (memory.pendingInbox(1).length > 0) {
           yield* Ref.update(breath, (before) => arrive(before, breathConfig))
+        } else if (lived.outcome.pace !== undefined) {
+          const nextPace = lived.outcome.pace
+          yield* Ref.update(breath, (before) => applyPace(before, nextPace, breathConfig))
         }
-        const energy = energyNeedOf(yield* Ref.get(breath), breathConfig)
+        yield* maybeConsolidate()
+        const spentNow =
+          lived.outcome.usage === undefined
+            ? breathConfig.costPerTick
+            : lived.outcome.usage.input + lived.outcome.usage.output
+        const energy = energyNeedOf(spend(yield* Ref.get(breath), spentNow, localDay()), breathConfig)
         yield* Effect.sync(() =>
           log.emit({
             type: "vigil.tick",
@@ -422,6 +556,10 @@ export const startLife = (options: LifeOptions): Effect.Effect<void, never, Scop
               note: lived.outcome.note?.id ?? null,
               thread: lived.outcome.thread?.id ?? null,
               focus: lived.outcome.focus?.id ?? null,
+              effort: lived.outcome.effort,
+              effortSource: lived.outcome.effortSource,
+              attentionSource: lived.outcome.attentionSource,
+              ...(lived.outcome.valenceSource === undefined ? {} : { valenceSource: lived.outcome.valenceSource }),
               ...(lived.outcome.usage === undefined
                 ? {}
                 : { inputTokens: lived.outcome.usage.input, outputTokens: lived.outcome.usage.output }),
@@ -463,25 +601,29 @@ export const startLife = (options: LifeOptions): Effect.Effect<void, never, Scop
         }),
     }).pipe(Effect.forkScoped)
 
-    // Sleep: the subconscious on the in-process cron. One-shot generative
-    // calls with Savant (Snap is a decision model and stays reserved for
-    // judgments), never a second conversation; each job is idempotent, so a
-    // restart only means the next run picks up whatever was missed.
-    const sleepModel = sleepModelFrom((prompt, format) =>
-      savant.generate(prompt, format === undefined ? {} : { responseFormat: format }),
-    )
+    // Sleep: the subconscious on the in-process cron as a safety net alongside
+    // continuous mini-consolidation. Each job is idempotent, so a restart only
+    // means the next run picks up whatever was missed.
     const cronJobs = scheduleSleep(
-      sleepJobs({ memory, model: sleepModel }).map((job) => ({
+      sleepJobs({ memory, model: sleepModel, judgeLinks: judged.judgeLinks }).map((job) => ({
         name: job.name,
         run: job.run.pipe(
           Effect.tap((report) =>
-            Effect.sync(() =>
+            Effect.sync(() => {
+              const payload = report as Record<string, unknown>
               log.emit({
                 type: `vigil.sleep.${job.name}`,
                 source: "vigil",
-                data: { ...(report as Record<string, unknown>) },
-              }),
-            ),
+                data: { ...payload },
+              })
+              if (job.name === "nightly" && payload.linkSummary !== undefined) {
+                log.emit({
+                  type: "sleep.links",
+                  source: "vigil",
+                  data: { ...(payload.linkSummary as Record<string, unknown>) },
+                })
+              }
+            }),
           ),
         ),
       })),

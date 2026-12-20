@@ -197,6 +197,17 @@ describe("memory: hybrid recall", () => {
     expect(memory.recall("planet", 5).map((hit) => hit.id)).not.toContain(first.id)
   })
 
+  test("a named embedder descriptor takes precedence over bare embed", () => {
+    const memory = makeMemory({
+      embed: () => [0, 0],
+      embedder: { id: "toy-2d", dimensions: 2, embed },
+    })
+    memory.writeEpisode({ summary: "A cat slept on the keyboard" })
+
+    const hits = memory.recall("feline", 3)
+    expect(hits.map((hit) => hit.text)).toEqual(["A cat slept on the keyboard"])
+  })
+
   test("recall treats query syntax as text instead of failing", () => {
     const memory = makeMemory()
     memory.writeEpisode({ summary: "a quiet day" })

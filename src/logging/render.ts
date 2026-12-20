@@ -31,7 +31,7 @@ const terminalColumns = (): number | undefined => (process.stderr as { columns?:
 /** Paint `text` with a CSS color name when color is enabled (Bun's native ANSI support). */
 const paint = (text: string, color: string | undefined, enabled: boolean): string => {
   if (!enabled || !color) return text
-  const code = Bun.color(color, "ansi")
+  const code = Bun.color(color, "ansi") || Bun.color(color, "ansi-16")
   return code ? `${code}${text}${RESET}` : text
 }
 
@@ -146,34 +146,79 @@ const breathBlock = (event: VigilEvent): Block => {
   const interval = typeof data.intervalMs === "number" ? `${Math.round(data.intervalMs / 1000)}s` : "-"
   return {
     headline: [
-      `interval ${interval}`,
+      `next in ${interval}`,
       `idle ${number(data, "idleBeats")}`,
       `spent ${number(data, "spent")}`,
-      `energy ${number(data, "energy", 2)}`,
+      `left ${number(data, "energy", 2)}`,
+      ...(data.day === undefined ? [] : [`day ${String(data.day)}`]),
     ].join(" · "),
-    details: data.day === undefined ? [] : [`day       ${String(data.day)}`],
+    details: [],
+  }
+}
+
+const importanceBlock = (event: VigilEvent): Block => {
+  const data = event.data
+  const imp = `${number(data, "importance")}/10 (${String(data.judgedBy ?? "-")})`
+  const valence =
+    typeof data.valence === "number"
+      ? `${data.valence >= 0 ? "+" : ""}${data.valence.toFixed(2)}${
+          data.valenceSource === undefined ? "" : ` (${String(data.valenceSource)})`
+        }`
+      : undefined
+  const text = typeof data.text === "string" && data.text.trim().length > 0 ? oneLine(data.text, 120) : undefined
+  return {
+    headline: valence === undefined ? imp : `${imp} · valence ${valence}`,
+    details: text === undefined ? [] : [text],
+  }
+}
+
+const selfRevisedBlock = (event: VigilEvent): Block => {
+  const data = event.data
+  const text = typeof data.text === "string" && data.text.trim().length > 0 ? oneLine(data.text, 120) : undefined
+  return {
+    headline: `v${number(data, "version")}`,
+    details: text === undefined ? [] : [text],
+  }
+}
+
+const tickStartBlock = (event: VigilEvent): Block => {
+  const data = event.data
+  const attempt = typeof data.attempt === "number" && data.attempt > 1 ? ` · retry ${data.attempt}` : ""
+  return {
+    headline: `beat ${number(data, "beat")} · inputs ${number(data, "inputs")} · focus ${String(data.focus ?? "-")}${attempt}`,
+    details: [],
   }
 }
 
 const tickBlock = (event: VigilEvent): Block => {
   const data = event.data
   const drives = drivesLine(data.drives)
+  const effort =
+    data.effort === undefined
+      ? []
+      : [`effort ${String(data.effort)}${data.effortSource === undefined ? "" : ` (${String(data.effortSource)})`}`]
   return {
     headline: [
       `calls ${number(data, "toolCalls")}`,
       `tokens ${number(data, "inputTokens")}/${number(data, "outputTokens")}`,
-      `episode ${String(data.episode ?? "-")}`,
+      String(data.episode ?? "-"),
       `focus ${String(data.focus ?? "-")}`,
-      `energy ${number(data, "energy", 2)}`,
+      ...effort,
+      `need ${number(data, "energy", 2)}`,
     ].join(" · "),
     details: drives ? [`drives   ${drives}`] : [],
   }
 }
 
 const callBlock = (event: VigilEvent, color: boolean): Block => {
-  const call = event.data as { name?: unknown; ok?: unknown; content?: unknown }
+  const call = event.data as { name?: unknown; input?: unknown; ok?: unknown; content?: unknown }
+  const input = call.input && typeof call.input === "object" ? (call.input as { app?: unknown }) : undefined
+  const label =
+    call.name === "computer.open" && typeof input?.app === "string"
+      ? `computer.open(${input.app})`
+      : String(call.name ?? "call")
   return {
-    headline: `${String(call.name ?? "call")}  ${paint(`ok=${String(call.ok === true)}`, call.ok === true ? "green" : "red", color)}`,
+    headline: `${label}  ${paint(`ok=${String(call.ok === true)}`, call.ok === true ? "green" : "red", color)}`,
     details: call.content === undefined ? [] : [String(call.content)],
   }
 }
@@ -196,6 +241,12 @@ const blockFor = (event: VigilEvent, color: boolean): Block => {
       return wokeBlock(event)
     case "vigil.breath":
       return breathBlock(event)
+    case "vigil.importance":
+      return importanceBlock(event)
+    case "vigil.self.revised":
+      return selfRevisedBlock(event)
+    case "vigil.tick.start":
+      return tickStartBlock(event)
     case "vigil.tick":
       return tickBlock(event)
     case "computer.call":

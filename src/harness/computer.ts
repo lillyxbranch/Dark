@@ -2,9 +2,29 @@ import { Effect, type Scope } from "effect"
 import { join } from "node:path"
 import { fileAmazonWorld, makeAmazonApp, type AmazonWorld } from "../computer/apps/amazon"
 import { makeCalculatorApp } from "../computer/apps/calculator"
-import { makeChatApp } from "../computer/apps/chat"
-import { inMemoryNotes, makeNotesApp, type NotesStore } from "../computer/apps/notes"
-import { makeComputer, type Computer } from "../computer/computer"
+import { makeChatApp, storedChatLog, type ChatLog } from "../computer/apps/chat"
+import { makeNotesApp, storedNotes, type NotesStore } from "../computer/apps/notes"
+import { makeComputer, type Computer, type ComputerState } from "../computer/computer"
+
+export const COMPUTER_STATE_KEY = "computer"
+
+const readComputerState = (memory: Memory): Partial<ComputerState> | undefined => {
+  const raw = memory.readState(COMPUTER_STATE_KEY)
+  if (raw === null) return undefined
+  try {
+    const parsed = JSON.parse(raw) as Partial<ComputerState>
+    return {
+      ...(typeof parsed.powered === "boolean" ? { powered: parsed.powered } : {}),
+      ...(typeof parsed.access === "boolean" ? { access: parsed.access } : {}),
+      ...(typeof parsed.notifications === "boolean" ? { notifications: parsed.notifications } : {}),
+      ...(Array.isArray(parsed.discovered)
+        ? { discovered: parsed.discovered.filter((name): name is string => typeof name === "string") }
+        : {}),
+    }
+  } catch {
+    return undefined
+  }
+}
 import { defaultLimitRules, makeLimits, storedLimitCounters, type Limits } from "../computer/limits"
 import type { PartsBody } from "../computer/parts"
 import type { EventLog } from "../logging/event-log"
@@ -24,6 +44,7 @@ import { makeOrderStatusFeed, watchOrderStatus, type OrderStatusFeed } from "../
 export interface RoomComputer {
   readonly computer: Computer
   readonly bus: LoopbackBus
+  readonly chatLog: ChatLog
   readonly notes: NotesStore
   readonly amazonWorld: AmazonWorld
   readonly orderFeed: OrderStatusFeed
@@ -50,7 +71,8 @@ export const assembleComputer = (
     // sense hears it. v0.1 loops back inside this room; another transport
     // (a shared chat server) swaps in here without touching either half.
     const bus = yield* makeLoopbackBus()
-    const notes = inMemoryNotes()
+    const chatLog = storedChatLog(options.memory)
+    const notes = storedNotes(options.memory)
     const amazonWorld = fileAmazonWorld({
       ordersDir: join(options.worldDir, "orders", options.roomId),
       inventoryDir: join(options.worldDir, "inventory", options.roomId),
@@ -69,12 +91,14 @@ export const assembleComputer = (
       apps: [
         makeCalculatorApp(),
         makeNotesApp({ store: notes }),
-        makeChatApp({ bus, from: "Vigil", limits }),
+        makeChatApp({ bus, from: "Vigil", limits, log: chatLog }),
         makeAmazonApp({ world: amazonWorld, room: options.roomId, parts: options.parts, limits }),
       ],
+      initialState: readComputerState(options.memory),
+      onStateChange: (state) => options.memory.writeState(COMPUTER_STATE_KEY, JSON.stringify(state)),
       onCall: (record) =>
         options.log.emit({ type: "computer.call", source: "vigil", data: { ...record } }),
     })
 
-    return { computer, bus, notes, amazonWorld, orderFeed, limits }
+    return { computer, bus, chatLog, notes, amazonWorld, orderFeed, limits }
   })

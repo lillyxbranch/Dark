@@ -40,6 +40,40 @@ export const inMemoryNotes = (): NotesStore => {
   }
 }
 
+export const NOTES_STATE_KEY = "computer.notes"
+
+/** Durable notes store backed by the room's SQLite `harness_state` table. */
+export const storedNotes = (state: {
+  readonly readState: (key: string) => string | null
+  readonly writeState: (key: string, value: string) => void
+}): NotesStore => {
+  const load = (): Map<string, string> => {
+    const raw = state.readState(NOTES_STATE_KEY)
+    if (raw === null) return new Map()
+    try {
+      const parsed = JSON.parse(raw) as unknown
+      if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) return new Map()
+      const entries = Object.entries(parsed).filter((entry): entry is [string, string] => typeof entry[1] === "string")
+      return new Map(entries)
+    } catch {
+      return new Map()
+    }
+  }
+  const save = (notes: Map<string, string>): void => {
+    state.writeState(NOTES_STATE_KEY, JSON.stringify(Object.fromEntries(notes.entries())))
+  }
+  return {
+    get: (title) => load().get(title),
+    set: (title, text) => {
+      const notes = load()
+      notes.set(title, text)
+      save(notes)
+    },
+    titles: () => [...load().keys()],
+    totalLength: () => [...load().values()].reduce((total, text) => total + text.length, 0),
+  }
+}
+
 export interface NotesOptions {
   readonly store?: NotesStore
 }

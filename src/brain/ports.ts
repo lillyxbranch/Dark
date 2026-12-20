@@ -17,6 +17,8 @@ export type MemoryPort = Pick<
   | "openLoops"
   | "dayPage"
   | "episodesOfDay"
+  | "recentEpisodes"
+  | "contradictions"
   | "recall"
   | "touch"
   | "writeEpisode"
@@ -155,8 +157,8 @@ export interface Clock {
   readonly now: () => Effect.Effect<Date>
 }
 
-/** The part of the subconscious a tick uses: how much this episode is worth. */
-export type SubconsciousPort = Pick<Subconscious, "judgeEpisode">
+/** The part of the subconscious a tick uses: episode judgment and optional per-tick routing/attention. */
+export type SubconsciousPort = Pick<Subconscious, "judgeEpisode"> & Partial<Pick<Subconscious, "judgeTick">>
 
 /** The four things a tick runs against; tests replace every one of them. */
 export interface TickPorts {

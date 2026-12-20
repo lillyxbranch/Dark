@@ -14,7 +14,7 @@ export const DRIFT_PER_MINUTE: Readonly<Record<(typeof DRIVE_NAMES)[number], num
   energy: 0.02,
   curiosity: 0.05,
   coherence: 0.02,
-  social: 0.03,
+  social: 0.015,
 }
 
 const MS_PER_MINUTE = 60_000
@@ -111,8 +111,8 @@ export const RELIEF = {
   recalled: { curiosity: 0.05 },
   /** Attending a thread is exploring it. */
   focused: { curiosity: 0.05 },
-  /** Integrating an experience protects the mind. */
-  journaled: { coherence: 0.1 },
+  /** Integrating an experience protects the mind and gives solitary expression. */
+  journaled: { coherence: 0.1, social: 0.05 },
   /** Consolidating a belief protects the mind. */
   noted: { coherence: 0.05 },
 } as const satisfies Record<string, Satisfaction>

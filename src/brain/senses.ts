@@ -14,15 +14,69 @@ import type { InputJudgment, Subconscious } from "./subconscious"
  */
 
 /**
- * What a sense is called: the two the room ships with, or the name of the part
- * that brought a new one.
+ * What a sense is called: the two the room ships with, internal autonomic
+ * sources, or the name of the part that brought a new one.
  */
-export type SenseName = "chat" | "order-status" | (string & {})
+export type SenseName = "chat" | "order-status" | "memory" | "reflection" | "self" | "operator" | (string & {})
+
+/** One typed perception delivered to a tick, preserving which organ sensed it. */
+export interface Perception {
+  readonly source: SenseName
+  readonly text: string
+  readonly ts?: string
+}
 
 /** One thing one sense perceived, ready for the inbox. */
 export interface PerceivedInput {
   readonly sense: SenseName
   readonly text: string
+}
+
+/** Human-facing organ label for a sense source; `operator` stays unlabeled. */
+export const senseLabel = (source: SenseName): string | null => {
+  switch (source) {
+    case "operator":
+      return null
+    case "chat":
+      return "Chat"
+    case "order-status":
+      return "Order updates"
+    case "memory":
+      return "Memory"
+    case "reflection":
+      return "Reflection"
+    case "self":
+      return "Self"
+    default:
+      return source
+  }
+}
+
+/** Plain text of a perception (used for recall cues, attention, and Snap input). */
+export const perceptionText = (entry: Perception): string => {
+  const label = senseLabel(entry.source)
+  return label === null ? entry.text : `${label}: ${entry.text}`
+}
+
+/** Render perceptions grouped cleanly by organ for `## In front of me`. */
+export const renderPerceptions = (entries: readonly Perception[]): readonly string[] => {
+  const groups = new Map<string, string[]>()
+  const unlabelled: string[] = []
+  for (const entry of entries) {
+    const label = senseLabel(entry.source)
+    if (label === null) {
+      unlabelled.push(`- ${entry.text}`)
+      continue
+    }
+    const bucket = groups.get(label)
+    if (bucket === undefined) groups.set(label, [entry.text])
+    else bucket.push(entry.text)
+  }
+  const lines: string[] = [...unlabelled]
+  for (const [label, items] of groups) {
+    lines.push(`${label}:`, ...items.map((text) => `- ${text}`))
+  }
+  return lines
 }
 
 /** A running sense: a stream of perceived inputs. */
@@ -46,9 +100,14 @@ export const orderStatusInput = (change: OrderStatusChange): PerceivedInput => (
  * computer on and the app discovered - messages arriving before that are not
  * perceived at all. The messages are the same bus the chat app speaks on.
  */
-export const chatSense = (messages: Stream.Stream<BusMessage>, computer: ComputerAvailability): Sense => ({
+export const chatSense = (
+  messages: Stream.Stream<BusMessage>,
+  computer: ComputerAvailability,
+  selfName?: string,
+): Sense => ({
   name: "chat",
   inputs: messages.pipe(
+    Stream.filter((message) => selfName === undefined || message.from !== selfName),
     Stream.filterEffect(() => computer.appAvailable("chat")),
     Stream.map(chatInput),
   ),

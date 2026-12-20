@@ -56,10 +56,21 @@ export interface Computer {
   readonly detach: (name: string) => void
 }
 
+export interface ComputerState {
+  readonly powered: boolean
+  readonly access: boolean
+  readonly notifications: boolean
+  readonly discovered: readonly string[]
+}
+
 export interface ComputerOptions {
   /** The apps installed in this computer, toggles aside. */
   readonly apps?: readonly App[]
   readonly onCall?: (record: CallRecord) => void
+  /** Restore persisted machine state across boots. */
+  readonly initialState?: Partial<ComputerState>
+  /** Called whenever power, access, notifications, or discovered apps change. */
+  readonly onStateChange?: (state: ComputerState) => void
 }
 
 /**
@@ -83,11 +94,19 @@ export const availabilityOf = (computer: Computer): ComputerAvailability => ({
 export const makeComputer = (options: ComputerOptions = {}): Computer => {
   // Mutable: a part may bring an app into the body, or take it away, while I live.
   const apps: App[] = [...(options.apps ?? [])]
-  let powered = false
-  let access = true
-  let notifications = false
+  let powered = options.initialState?.powered ?? false
+  let access = options.initialState?.access ?? true
+  let notifications = options.initialState?.notifications ?? false
   let revision = 0
-  const discovered = new Set<string>()
+  const discovered = new Set<string>(options.initialState?.discovered ?? [])
+
+  const snapshot = (): ComputerState => ({
+    powered,
+    access,
+    notifications,
+    discovered: [...discovered],
+  })
+  const notifyState = (): void => options.onStateChange?.(snapshot())
 
   const powerTool: ToolDefinition = {
     name: "computer.power",
@@ -100,7 +119,14 @@ export const makeComputer = (options: ComputerOptions = {}): Computer => {
         if (on === powered) return refuse(powered ? "The computer is already on." : "The computer is already off.")
         powered = on
         revision += 1
-        return ok(on ? "The computer hums to life." : "The screen goes dark.")
+        notifyState()
+        if (!on) return ok("The screen goes dark.")
+        const icons = apps.map((app) => app.name)
+        return ok(
+          icons.length === 0
+            ? "The computer hums to life."
+            : `The computer hums to life. On the screen: ${icons.join(", ")}.`,
+        )
       }),
   }
 
@@ -123,6 +149,7 @@ export const makeComputer = (options: ComputerOptions = {}): Computer => {
         if (discovered.has(name)) return ok(`${name} is already open.`)
         discovered.add(name)
         revision += 1
+        notifyState()
         return ok(`${name} opens: ${app.summary}.`)
       }),
   }
@@ -137,6 +164,7 @@ export const makeComputer = (options: ComputerOptions = {}): Computer => {
         if (on === undefined) return refuse("Tell me whether to allow access: on is true or false.")
         if (on === access) return refuse(access ? "I already have access." : "I already denied myself access.")
         access = on
+        notifyState()
         return ok(access ? "I let myself use the computer." : "I stop myself from using the computer.")
       }),
   }
@@ -151,6 +179,7 @@ export const makeComputer = (options: ComputerOptions = {}): Computer => {
         if (on === undefined) return refuse("Tell me whether to want notifications: on is true or false.")
         if (on === notifications) return refuse(notifications ? "Notifications are already on." : "Notifications are already off.")
         notifications = on
+        notifyState()
         return ok(notifications ? "I will hear the computer now." : "I turn the computer's voice down.")
       }),
   }
@@ -170,15 +199,15 @@ export const makeComputer = (options: ComputerOptions = {}): Computer => {
     name: "computer.help",
     description: "What the computer can do.",
     handler: () =>
-      Effect.sync(() =>
-        ok(
-          describeApp({
-            name: "computer",
-            summary: "the machine in front of me",
-            tools: all().filter((tool) => tool.name.startsWith("computer.")),
-          }),
-        ),
-      ),
+      Effect.sync(() => {
+        const base = describeApp({
+          name: "computer",
+          summary: "the machine in front of me",
+          tools: all().filter((tool) => tool.name.startsWith("computer.")),
+        })
+        const icons = apps.map((app) => app.name)
+        return ok(icons.length === 0 ? base : `${base}\n\nApps on the screen: ${icons.join(", ")}.`)
+      }),
   }
 
   /** The `## Your computer` section: what is discovered right now, never a code constant. */
@@ -191,10 +220,14 @@ export const makeComputer = (options: ComputerOptions = {}): Computer => {
     lines.push("There is a computer in front of me. It is on.")
     lines.push(access ? "It is mine to use." : "My access to it is off.")
     const known = apps.filter((app) => discovered.has(app.name))
+    const unopened = apps.filter((app) => !discovered.has(app.name))
     if (known.length > 0) {
       lines.push("Its apps:", ...known.map((app) => `- ${app.name}: ${app.summary}`))
-    } else {
-      lines.push("Nothing is open yet.")
+    }
+    if (unopened.length > 0) {
+      lines.push(`Not yet opened: ${unopened.map((app) => app.name).join(", ")}.`)
+    } else if (known.length === 0) {
+      lines.push("Nothing is on the screen.")
     }
     lines.push(`Notifications are ${notifications ? "on" : "off"}.`)
     const capacity = known.flatMap((app) => (app.capacity === undefined ? [] : [app.capacity(at)]))

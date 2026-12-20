@@ -8,6 +8,23 @@ import { testMemory } from "./support/fixtures"
 const NOW = new Date("2026-12-19T23:00:00.000Z")
 
 describe("sleep: parsing what the model hands back", () => {
+  test("sleepModelFrom passes per-job reasoning effort to the generator", async () => {
+    const seen: (string | undefined)[] = []
+    const model = sleepModelFrom((_prompt, _format, opts) => {
+      seen.push(opts?.effort)
+      return Effect.succeed("ok")
+    })
+    const mind = testMemory({ now: () => NOW })
+    const ep = mind.writeEpisode({ summary: "A day.", ts: NOW.toISOString() })
+
+    await Effect.runPromise(model.dayPage({ day: "2026-12-19", episodes: [ep] }))
+    await Effect.runPromise(model.extract([ep]))
+    await Effect.runPromise(model.gist({ id: ep.id, type: "episode", text: ep.summary, importance: 0.5, retention: 0.2, compressed: false, archived: false }))
+    await Effect.runPromise(model.reflect([]))
+
+    expect(seen).toEqual(["high", "high", "low", "max"])
+  })
+
   test("extracted notes survive fences and junk, and malformed entries are dropped", () => {
     const text = [
       "Here is what I keep:",

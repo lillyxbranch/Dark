@@ -30,7 +30,7 @@ describe("tick: one bounded turn of Vigil's life", () => {
         {},
         ports(
           scriptedModel({
-            calls: [rest({ journal: "I found the lamp.", importance: 7, valence: 0.5 })],
+            calls: [rest({ journal: "I found the lamp." })],
           }),
           mem,
         ),
@@ -38,8 +38,7 @@ describe("tick: one bounded turn of Vigil's life", () => {
     )
 
     expect(outcome.episode?.summary).toBe("I found the lamp.")
-    expect(outcome.episode?.importance).toBe(7)
-    expect(outcome.episode?.valence).toBe(0.5)
+    expect(outcome.episode?.importance).toBe(5)
     expect(outcome.toolCalls).toBe(1)
     expect(episodes(mem)).toBe(1)
   })
@@ -177,7 +176,7 @@ describe("tick: one bounded turn of Vigil's life", () => {
     mem.openThread({ title: "watch the door" })
     const model = scriptedModel({ calls: [rest({})] })
 
-    await Effect.runPromise(runTick({ inbox: ["a knock"] }, ports(model, mem)))
+    await Effect.runPromise(runTick({ inbox: [{ source: "operator", text: "a knock" }] }, ports(model, mem)))
 
     const turn = model.turns[0]
     expect(turn?.context).toContain("watch the door")
@@ -254,7 +253,18 @@ describe("tick: one bounded turn of Vigil's life", () => {
   test("perceived inputs reach working memory in the order they arrived", async () => {
     const model = scriptedModel({ calls: [rest({})] })
 
-    await Effect.runPromise(runTick({ inbox: ["first", "second", "third"] }, ports(model)))
+    await Effect.runPromise(
+      runTick(
+        {
+          inbox: [
+            { source: "operator", text: "first" },
+            { source: "operator", text: "second" },
+            { source: "operator", text: "third" },
+          ],
+        },
+        ports(model),
+      ),
+    )
 
     const context = model.turns[0]?.context ?? ""
     expect(context.indexOf("first")).toBeGreaterThanOrEqual(0)
@@ -267,7 +277,7 @@ describe("tick: one bounded turn of Vigil's life", () => {
     const episode = mem.writeEpisode({ summary: "I found the lamp." })
     const before = mem.rememberAbout("lamp").episodes.find((entry) => entry.id === episode.id)?.accessCount ?? 0
 
-    await Effect.runPromise(runTick({ inbox: ["lamp"] }, ports(scriptedModel({ calls: [rest({})] }), mem)))
+    await Effect.runPromise(runTick({ inbox: [{ source: "operator", text: "lamp" }] }, ports(scriptedModel({ calls: [rest({})] }), mem)))
 
     const after = mem.rememberAbout("lamp").episodes.find((entry) => entry.id === episode.id)?.accessCount ?? 0
     expect(after).toBe(before + 1)
@@ -338,7 +348,7 @@ describe("tick: how important the episode was", () => {
     const asked: EpisodeToJudge[] = []
     const outcome = await Effect.runPromise(
       runTick(
-        { inbox: ["Nova: did you see the lamp?"] },
+        { inbox: [{ source: "chat", text: "Nova: did you see the lamp?" }] },
         {
           ...ports(scriptedModel({ calls: [rest({ journal: "I found the lamp." })] })),
           subconscious: {
@@ -353,38 +363,58 @@ describe("tick: how important the episode was", () => {
     )
 
     expect(outcome.episode?.importance).toBe(6)
-    expect(asked).toEqual([{ text: "I found the lamp.", context: ["Nova: did you see the lamp?"] }])
+    expect(asked).toEqual([{ text: "I found the lamp.", context: ["Chat: Nova: did you see the lamp?"] }])
   })
 
-  test("what rest says about importance wins over the judgment", async () => {
+  test("subconscious always scores importance when rest carries no scoring fields", async () => {
     const outcome = await Effect.runPromise(
       runTick(
         {},
         {
-          ...ports(scriptedModel({ calls: [rest({ journal: "I found the lamp.", importance: 3 })] })),
+          ...ports(scriptedModel({ calls: [rest({ journal: "I found the lamp." })] })),
           subconscious: judged(9),
         },
       ),
     )
 
-    expect(outcome.episode?.importance).toBe(3)
+    expect(outcome.episode?.importance).toBe(9)
   })
 
-  test("rest's own importance is never judged", async () => {
-    let asked = 0
-    await Effect.runPromise(
+  test("rest tool schema omits manual importance and valence fields", async () => {
+    const model = scriptedModel({ calls: [rest({ journal: "I found the lamp." })] })
+    await Effect.runPromise(runTick({}, ports(model)))
+    const restDef = model.turns[0]?.tools.specs.find((tool) => tool.name === "rest")
+    const props = (restDef?.parameters as { properties?: Record<string, unknown> })?.properties ?? {}
+    expect(props.importance).toBeUndefined()
+    expect(props.valence).toBeUndefined()
+  })
+
+  test("tick uses Snap judgeTick for effort and thread relevance when provided", async () => {
+    const model = scriptedModel({ calls: [rest({ journal: "Quiet check." })] })
+    const outcome = await Effect.runPromise(
       runTick(
         {},
         {
-          ...ports(scriptedModel({ calls: [rest({ importance: 4 })] })),
+          ...ports(model),
           subconscious: {
-            judgeEpisode: () => Effect.sync(() => { asked += 1; return { importance: 5, source: "snap" as const } }),
+            judgeEpisode: () => Effect.succeed({ importance: 6, valence: 0.5, source: "snap" as const, valenceSource: "snap" as const }),
+            judgeTick: () =>
+              Effect.succeed({
+                effort: "low" as const,
+                effortSource: "snap" as const,
+                relevance: {},
+                attentionSource: "heuristic" as const,
+              }),
           },
         },
       ),
     )
 
-    expect(asked).toBe(0)
+    expect(outcome.effort).toBe("low")
+    expect(outcome.effortSource).toBe("snap")
+    expect(outcome.valenceSource).toBe("snap")
+    expect(outcome.episode?.valence).toBe(0.5)
+    expect(model.turns[0]?.reasoningEffort).toBe("low")
   })
 
   test("a failing judgment still writes the episode", async () => {
@@ -424,7 +454,7 @@ describe("tick: how I feel", () => {
     const mem = memory()
     const outcome = await Effect.runPromise(
       runTick(
-        { inbox: ["a knock", "a voice"] },
+        { inbox: [{ source: "operator", text: "a knock" }, { source: "operator", text: "a voice" }] },
         ports(scriptedModel({ calls: [rest({ journal: "someone came" })] }), mem),
       ),
     )
@@ -471,9 +501,18 @@ describe("tick: how I feel", () => {
     expect(outcome.episode?.valence).toBeLessThanOrEqual(1)
   })
 
-  test("the valence I speak wins over the computed one", async () => {
+  test("Snap valence wins over drive-delta valence when provided", async () => {
     const outcome = await Effect.runPromise(
-      runTick({}, ports(scriptedModel({ calls: [rest({ journal: "I lost the lamp.", valence: -0.8 })] }))),
+      runTick(
+        {},
+        {
+          ...ports(scriptedModel({ calls: [rest({ journal: "I lost the lamp." })] })),
+          subconscious: {
+            judgeEpisode: () =>
+              Effect.succeed({ importance: 7, valence: -0.8, source: "snap" as const, valenceSource: "snap" as const }),
+          },
+        },
+      ),
     )
 
     expect(outcome.episode?.valence).toBe(-0.8)

@@ -158,8 +158,16 @@ export interface GoalScore {
 }
 
 /** Score one goal by drive relevance × urgency × novelty. */
-export const scoreGoal = (thread: Thread, drives: DriveLevels, at: Date): GoalScore => {
-  const relevance = driveRelevance(`${thread.title} ${thread.summary}`, drives)
+export const scoreGoal = (
+  thread: Thread,
+  drives: DriveLevels,
+  at: Date,
+  relevanceOverride?: number,
+): GoalScore => {
+  const relevance =
+    relevanceOverride === undefined
+      ? driveRelevance(`${thread.title} ${thread.summary}`, drives)
+      : clamp01(relevanceOverride)
   const urgency = urgencyOf(thread, at)
   const novelty = noveltyOf(thread, at)
   return { thread, relevance, urgency, novelty, score: relevance * urgency * novelty }
@@ -170,7 +178,11 @@ export const rankGoals = (
   goals: readonly Thread[],
   drives: DriveLevels,
   at: Date,
-): readonly GoalScore[] => goals.map((goal) => scoreGoal(goal, drives, at)).sort((a, b) => b.score - a.score)
+  relevanceOverrides?: Readonly<Record<string, number>>,
+): readonly GoalScore[] =>
+  goals
+    .map((goal) => scoreGoal(goal, drives, at, relevanceOverrides?.[goal.id]))
+    .sort((a, b) => b.score - a.score)
 
 /** A word this short, or this common, says nothing about what a text is about. */
 const contentWords = (text: string): ReadonlySet<string> =>
@@ -244,6 +256,8 @@ export interface AttendInput {
   readonly carried?: Thread | null
   /** What woke this tick, in order. */
   readonly inbox?: readonly string[]
+  /** Optional 0..1 drive relevance scores by thread id (from Snap). */
+  readonly relevanceOverrides?: Readonly<Record<string, number>>
 }
 
 /**
@@ -256,7 +270,7 @@ export interface AttendInput {
  * carried goal waits where it was.
  */
 export const attend = (input: AttendInput): Attention => {
-  const ranked = rankGoals(input.goals, input.drives, input.at)
+  const ranked = rankGoals(input.goals, input.drives, input.at, input.relevanceOverrides)
   const carried =
     input.carried === undefined || input.carried === null
       ? null

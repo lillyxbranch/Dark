@@ -49,7 +49,7 @@ describe("computer: my hands, discovered", () => {
     expect(registered).toEqual(["computer.power", "computer.access", "computer.notifications", "computer.open", "computer.help"])
     expect(registered).not.toContain("calculator.compute")
     expect(computer.prompt(at)).toContain("It is on")
-    expect(computer.prompt(at)).toContain("Nothing is open yet")
+    expect(computer.prompt(at)).toContain("Not yet opened: calculator, notes.")
   })
 
   test("opening one app discovers just that app and registers its tools", async () => {
@@ -63,7 +63,7 @@ describe("computer: my hands, discovered", () => {
     expect(names(computer)).not.toContain("notes.list")
     expect(computer.discovered()).toEqual(["calculator"])
     expect(computer.prompt(at)).toContain("calculator")
-    expect(computer.prompt(at)).not.toContain("notes")
+    expect(computer.prompt(at)).toContain("Not yet opened: notes.")
 
     await invoke(computer, "computer.open", { app: "notes" })
     expect(computer.discovered()).toEqual(["calculator", "notes"])
@@ -227,6 +227,28 @@ describe("computer: my hands, discovered", () => {
     const error = await Effect.runPromise(Fiber.join(fiber).pipe(Effect.flip))
     expect(error.reason).toBe("cancelled")
     expect(await Effect.runPromise(Ref.get(stopped))).toBe(true)
+  })
+
+  test("restores power, access, notifications, and discovered apps from persisted state", async () => {
+    let saved: unknown
+    const notes: App = { name: "notes", summary: "my notes", tools: [] }
+    const first = makeComputer({
+      apps: [notes],
+      onStateChange: (state) => {
+        saved = state
+      },
+    })
+    await invoke(first, "computer.power", { on: true })
+    await invoke(first, "computer.open", { app: "notes" })
+    await invoke(first, "computer.notifications", { on: true })
+
+    const second = makeComputer({
+      apps: [notes],
+      initialState: saved as { powered: boolean; access: boolean; notifications: boolean; discovered: readonly string[] },
+    })
+    expect(second.power()).toBe(true)
+    expect(second.notifications()).toBe(true)
+    expect(second.discovered()).toEqual(["notes"])
   })
 })
 

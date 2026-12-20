@@ -283,4 +283,55 @@ describe("sleep: after a restart", () => {
       rmSync(directory, { recursive: true, force: true })
     }
   })
+
+  test("nightly uses Snap judgeLinks to link related and contradicting notes", async () => {
+    const mind = memory()
+    const first = mind.writeNote({ kind: "fact", subject: "lamp", text: "The lamp is bright." })
+    const second = mind.writeNote({ kind: "fact", subject: "lamp-status", text: "The lamp is dark." })
+    mind.writeEpisode({ summary: "Checked the lamp.", ts: "2026-12-19T12:00:00.000Z" })
+
+    const report = await Effect.runPromise(
+      nightly({
+        memory: mind,
+        model: fakeSleepModel({ extract: () => Effect.succeed([]) }),
+        judgeLinks: (pairs) =>
+          Effect.succeed(
+            pairs.map((pair) => ({
+              key: pair.key,
+              relation: "contradicts" as const,
+              confidence: 0.9,
+            })),
+          ),
+      }),
+    )
+
+    expect(report.linkSummary).toEqual({ related: 0, contradicts: 1, source: "snap" })
+    expect(mind.rememberAbout("lamp").links).toContainEqual({
+      from: first.id,
+      to: second.id,
+      rel: "contradicts",
+    })
+  })
+
+  test("rehearse and weekly enqueue gentle resurfacing cues into the durable inbox", async () => {
+    const mind = memory()
+    mind.writeEpisode({
+      summary: "I noticed a strange pattern in the hum.",
+      ts: "2026-10-01T08:00:00.000Z",
+      importance: 9,
+    })
+    mind.writeDayPage({ day: "2026-12-19", page: "A quiet day of listening." })
+
+    await Effect.runPromise(rehearse({ memory: mind, model: fakeSleepModel() }))
+    await Effect.runPromise(
+      weekly({
+        memory: mind,
+        model: fakeSleepModel({ reflect: () => Effect.succeed("Listening keeps calming me.") }),
+      }),
+    )
+
+    const inbox = mind.pendingInbox(10)
+    expect(inbox.some((item) => item.source === "memory" && item.item.includes("strange pattern"))).toBe(true)
+    expect(inbox.some((item) => item.source === "reflection" && item.item.includes("Listening keeps calming me."))).toBe(true)
+  })
 })

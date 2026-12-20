@@ -177,7 +177,7 @@ describe("intention: the focus", () => {
     const second = scriptedModel({ calls: [rest({ focus: "count the lamps" })] })
     const outcome = await run(
       runTick(
-        { drives: drives(0.9, 0.5), focus: carried, inbox: ["another Vigil is calling for help"] },
+        { drives: drives(0.9, 0.5), focus: carried, inbox: [{ source: "chat", text: "another Vigil is calling for help" }] },
         ports(second, mem),
       ),
     )
@@ -195,7 +195,7 @@ describe("intention: the focus", () => {
 
     await run(
       runTick(
-        { drives: drives(0.1, 0.5), focus: carried, inbox: ["another Vigil is calling for help"] },
+        { drives: drives(0.1, 0.5), focus: carried, inbox: [{ source: "chat", text: "another Vigil is calling for help" }] },
         ports(model, mem),
       ),
     )

@@ -73,13 +73,13 @@ export const heartbeat = <A = never>(options: HeartbeatOptions<A>): Effect.Effec
     const persist = (next: Breath): Effect.Effect<void> =>
       options.onBreath === undefined ? Effect.void : options.onBreath(next)
 
-    /** Change the breath in place and hand the new state back. */
-    const breathe = (change: (before: Breath) => Breath): Effect.Effect<void> =>
+    /** Change the breath in place and optionally report the new state. */
+    const breathe = (change: (before: Breath) => Breath, emit = true): Effect.Effect<void> =>
       Effect.gen(function* () {
         if (breath === undefined) return
         const next = change(yield* Ref.get(breath))
         yield* Ref.set(breath, next)
-        yield* persist(next)
+        if (emit) yield* persist(next)
       })
 
     const beat = () =>
@@ -109,7 +109,7 @@ export const heartbeat = <A = never>(options: HeartbeatOptions<A>): Effect.Effec
               inbox.awaitInput().pipe(Effect.as(true)),
             )
       if (before !== undefined) {
-        yield* breathe((current) => (arrived ? arrive(current, config) : idle(current, config)))
+        yield* breathe((current) => (arrived ? arrive(current, config) : idle(current, config)), false)
       }
     })
 

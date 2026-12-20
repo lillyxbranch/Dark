@@ -35,7 +35,7 @@ describe("perception: from the world into a tick", () => {
             world: fixedWorld(moment),
             clock: fixedClock(NOW),
           }
-          yield* runTick({ inbox: [input.text] }, ports)
+          yield* runTick({ inbox: [{ source: input.sense, text: input.text }] }, ports)
           return model.turns[0]?.context ?? ""
         }),
       ),

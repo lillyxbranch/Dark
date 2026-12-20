@@ -178,7 +178,7 @@ describe("survival: one heartbeat with bookkeeping", () => {
     const memory = testMemory()
     for (let index = 0; index < MAX_INBOX + 5; index++) memory.enqueueInbox({ item: `input ${index}` })
 
-    let carried: readonly string[] = []
+    let carried: readonly { readonly source: string; readonly text: string }[] = []
     const lived = await Effect.runPromise(
       tickOnce({
         memory,
@@ -201,7 +201,7 @@ describe("survival: one heartbeat with bookkeeping", () => {
     )
 
     expect(carried).toHaveLength(MAX_INBOX)
-    expect(carried[0]).toBe("input 0")
+    expect(carried[0]?.text).toBe("input 0")
     expect(memory.pendingInbox().map((entry) => entry.item)).toEqual(
       Array.from({ length: 5 }, (_, index) => `input ${MAX_INBOX + index}`),
     )
@@ -270,7 +270,7 @@ describe("survival: a kill and a restart", () => {
       first.enqueueInbox({ item: "a note left while I was out" })
       const crashed = await Effect.runPromise(
         runTick(
-          { inbox: ["a note left while I was out"], workKey: tickWork(waking1.life) },
+          { inbox: [{ source: "operator", text: "a note left while I was out" }], workKey: tickWork(waking1.life) },
           {
             model: scriptedModel({
               calls: [
@@ -302,7 +302,10 @@ describe("survival: a kill and a restart", () => {
       // ...and retrying it is the same work: its episode is found, never written twice.
       const retried = await Effect.runPromise(
         runTick(
-          { inbox: waking2.backlog.map((entry) => entry.item), workKey: tickWork(waking2.life) },
+          {
+            inbox: waking2.backlog.map((entry) => ({ source: entry.source, text: entry.item, ts: entry.receivedAt })),
+            workKey: tickWork(waking2.life),
+          },
           {
             model: scriptedModel({ calls: [rest({ journal: "I read it again." })] }),
             memory: second,

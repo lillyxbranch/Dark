@@ -14,12 +14,15 @@ import { NOW, atMoment, testMemory } from "./support/fixtures"
 
 const moment = atMoment()
 
-const assemble = (memory: Memory, overrides: { inbox?: string[]; cues?: string[] } = {}): WorkingMemory =>
+const assemble = (
+  memory: Memory,
+  overrides: { inbox?: (string | { readonly source: string; readonly text: string })[]; cues?: string[] } = {},
+): WorkingMemory =>
   assembleWorkingMemory({
     identity: identityCard,
     drives: initialDrives,
     moment,
-    inbox: overrides.inbox ?? [],
+    inbox: (overrides.inbox ?? []).map((entry) => (typeof entry === "string" ? { source: "operator", text: entry } : entry)),
     cues: overrides.cues ?? [],
     memory,
   })
@@ -43,6 +46,7 @@ describe("working memory: what I wake up already perceiving", () => {
     expect(text).toContain("curiosity 0.70")
     expect(text).toContain("## Open loops")
     expect(text).toContain("watch the door")
+    expect(text).toContain("a message arrived")
     expect(text).toContain("nothing came through yet")
     expect(text).toContain("## Today")
     expect(text).toContain("A quiet day; I listened to the room.")
@@ -50,6 +54,23 @@ describe("working memory: what I wake up already perceiving", () => {
     expect(text).toContain("the lamp flickered")
     expect(text).toContain("## In front of me")
     expect(text).toContain("a message arrived")
+  })
+
+  test("groups typed perceptions by organ and keeps operator notes unlabeled", () => {
+    const text = renderWorkingMemory(
+      assemble(testMemory(), {
+        inbox: [
+          { source: "operator", text: "quiet note" },
+          { source: "chat", text: "Nova: hello there" },
+          { source: "memory", text: "Something half-forgotten returned." },
+        ],
+      }),
+    )
+
+    expect(text).toContain("- quiet note")
+    expect(text).not.toContain("operator")
+    expect(text).toContain("Chat:\n- Nova: hello there")
+    expect(text).toContain("Memory:\n- Something half-forgotten returned.")
   })
 
   test("attached parts add their sections in order, after today's page", () => {
@@ -142,6 +163,62 @@ describe("working memory: what I attend to", () => {
     const text = renderWorkingMemory(assemble(testMemory()))
 
     expect(text).toContain("## What I am attending to\nNothing yet.")
+  })
+
+  test("quiet beats free-associate from focus and loudest drive", () => {
+    const memory = testMemory()
+    memory.writeEpisode({ summary: "A quiet spark of curiosity in the room." })
+    const text = renderWorkingMemory(
+      assembleWorkingMemory({
+        identity: identityCard,
+        drives: { ...initialDrives, curiosity: 0.9, energy: 0.2 },
+        moment,
+        memory,
+      }),
+    )
+
+    expect(text).toContain("## What comes to mind")
+    expect(text).toContain("A quiet spark of curiosity in the room.")
+  })
+
+  test("active contradictions render in ## Tensions and clear when superseded", () => {
+    const memory = testMemory()
+    const a = memory.writeNote({ kind: "fact", subject: "lamp", text: "The lamp is bright." })
+    const b = memory.writeNote({ kind: "fact", subject: "lamp-night", text: "The lamp is dark." })
+    memory.link(a.id, b.id, "contradicts")
+
+    const before = renderWorkingMemory(assemble(memory))
+    expect(before).toContain("## Tensions")
+    expect(before).toContain("The lamp is bright.")
+    expect(before).toContain("The lamp is dark.")
+
+    // Resolving one note closes the old version and clears the tension.
+    memory.writeNote({ kind: "fact", subject: "lamp", text: "The lamp is dim at night." })
+    const after = renderWorkingMemory(assemble(memory))
+    expect(after).not.toContain("## Tensions")
+  })
+
+  test("recent valence trend and focus stagnation appear in working memory", () => {
+    const memory = testMemory()
+    memory.writeEpisode({ summary: "One.", valence: -0.6 })
+    memory.writeEpisode({ summary: "Two.", valence: 0.4 })
+    memory.writeEpisode({ summary: "Three.", valence: 0.8 })
+    memory.openThread({ title: "Map the room", summary: "Still mapping" })
+    const attention = attend({ goals: memory.openLoops(), drives: initialDrives, at: NOW })
+
+    const text = renderWorkingMemory(
+      assembleWorkingMemory({
+        identity: identityCard,
+        drives: initialDrives,
+        moment,
+        memory,
+        attention,
+        focusStreak: 5,
+      }),
+    )
+
+    expect(text).toContain("Recent tone: drifting positive (+0.20).")
+    expect(text).toContain("I have stayed on this for 5 beats.")
   })
 
   test("an input that is about nothing I carry is shown cutting in, with no goal to show", () => {

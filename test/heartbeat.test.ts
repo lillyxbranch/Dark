@@ -235,8 +235,8 @@ describe("heartbeat: living on a breath", () => {
             tick: () => Ref.update(ticks, (count) => count + 1),
           }).pipe(Effect.forkChild)
 
-          // One beat spent half the budget: the next wait is twice the base - 120s.
-          yield* TestClock.adjust("119 seconds")
+          // One beat spent half the budget: the next wait is twice the base - 40s.
+          yield* TestClock.adjust("39 seconds")
           const beforeDue = yield* Ref.get(ticks)
           yield* TestClock.adjust("1 second")
           const atDue = yield* Ref.get(ticks)
@@ -324,9 +324,9 @@ describe("heartbeat: living on a breath", () => {
             tick: () => Ref.update(ticks, (count) => count + 1),
           }).pipe(Effect.forkChild)
 
-          yield* TestClock.adjust("1 minute")
+          yield* TestClock.adjust("59 seconds")
           const early = yield* Ref.get(ticks)
-          yield* TestClock.adjust("4 minutes")
+          yield* TestClock.adjust("1 second")
           const late = yield* Ref.get(ticks)
           yield* Fiber.interrupt(fiber)
           return { early, late }

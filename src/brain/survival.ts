@@ -2,6 +2,7 @@ import { Duration, Effect } from "effect"
 import type { InboxItem, LifeRecord, Memory } from "../memory/memory"
 import { INBOX_CAPACITY } from "./inbox"
 import type { Clock, TickError } from "./ports"
+import type { Perception } from "./senses"
 import type { TickInput, TickOutcome } from "./tick"
 import { MAX_INBOX } from "./working-memory"
 
@@ -150,12 +151,19 @@ export interface LivedTick {
  * lived in one durable step; if it fails, nothing is consumed and only a world
  * beat passes - the retry keeps the same work identity and its inputs.
  */
+/** Convert a durable inbox row into a typed Perception preserving organ provenance. */
+export const toPerception = (entry: Pick<InboxItem, "source" | "item" | "receivedAt">): Perception => ({
+  source: entry.source,
+  text: entry.item,
+  ts: entry.receivedAt,
+})
+
 export const tickOnce = (input: TickOnceInput): Effect.Effect<LivedTick, TickError> =>
   Effect.gen(function* () {
     // Only what the tick can carry is taken; the rest keeps waiting, in order.
     const backlog = input.memory.pendingInbox(input.maxInputs ?? MAX_INBOX)
     const outcome = yield* input.tick({
-      inbox: backlog.map((entry) => entry.item),
+      inbox: backlog.map(toPerception),
       workKey: tickWork(input.life),
     }).pipe(
       Effect.tapError(() =>

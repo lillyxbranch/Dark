@@ -32,13 +32,26 @@ export interface BreathConfig {
 }
 
 export const defaultBreathConfig: BreathConfig = {
-  baseMs: 60_000,
+  baseMs: 20_000,
   floorMs: 5_000,
-  ceilingMs: 300_000,
+  ceilingMs: 60_000,
   growth: 1.5,
   dailyBudget: 1_000_000,
   costPerTick: 1_000,
   maxThrottle: 5,
+}
+
+/** How fast the autonomic heartbeat should run next, chosen by Snap. */
+export type BreathPace = "eager" | "steady" | "quiet"
+
+/** Apply Snap's chosen pace to the breath interval, clamped to [floorMs, ceilingMs]. */
+export const applyPace = (breath: Breath, pace: BreathPace, config: BreathConfig = defaultBreathConfig): Breath => {
+  const { floorMs, ceilingMs } = rhythm(config)
+  const target = pace === "eager" ? 8_000 : pace === "steady" ? 20_000 : 50_000
+  return {
+    ...breath,
+    intervalMs: Math.round(clamp(target, floorMs, ceilingMs)),
+  }
 }
 
 /**

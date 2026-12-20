@@ -441,12 +441,14 @@ run picks up what was missed.
 
 ## Open implementation details
 
-- Exact tick prompt text.
-- The `Sense` / `Actuator` / `PromptSection` TypeScript interfaces (proposed:
-  `Sense.start(emit)/stop`, `Actuator.invoke(input, context)`,
-  `PromptSection.key/order/render(state)`), plus a `discovered` notion for
-  progressive disclosure.
-- Part manifest schema and the order/status JSON validation.
-- Project layout (proposed: `src/main.ts`, `src/harness/*`, `src/memory/*`,
-  `src/world/*` (now the computer), `src/brain/*`, `src/models/*`, `src/self/*`,
-  `test/`).
+Settled in v0.1:
+
+- **Tick prompt & working memory**: `src/brain/working-memory.ts`.
+- **Parts contract & loader**: `Sense`, `Actuator`, and `PromptSection` interfaces, manifest validation, and import allowlist live in `src/computer/parts.ts`.
+- **Project layout**: `src/main.ts`, `src/runner/*`, `src/harness/*`, `src/brain/*`, `src/computer/*`, `src/world/*`, `src/memory/*`, `src/models/*`, `src/self/*`, `src/sleep/*`, `src/logging/*`, `src/shared/*`, `test/`.
+- **Memory storage**: SQLite with FTS5 + pluggable `Embedder` descriptor (`src/memory/embedding.ts`, defaulting to the deterministic local FNV-1a n-gram embedder); `sqlite-vec` remains optional for later scale.
+
+Still open for post-v0.1:
+
+- **Semantic embedder & `sqlite-vec`**: swapping `localEmbedder` for a semantic embedding model and verifying `sqlite-vec` loading under `bun:sqlite` on the target Linux image.
+- **Container hardening**: egress allowlist restricted to the SubQ API plus DNS, and running each room in an isolated container instead of a plain host process.
