@@ -1,5 +1,5 @@
 import { BunRuntime } from "@effect/platform-bun"
-import { Cause, Effect, Exit, Runtime } from "effect"
+import { Cause, Effect, Exit, Runtime, Scope } from "effect"
 import { mkdirSync } from "node:fs"
 import { join, resolve } from "node:path"
 import { makeSavant } from "../../providers/subq/savant"
@@ -7,10 +7,11 @@ import { makeSnap } from "../../providers/subq/snap"
 import { DEFAULT_ROOM_ID, defaultDataDir, type DarkOptions } from "../cli/options"
 import { makeEventLog } from "../logging/event-log"
 import { fileSink, prefixedSink, stderrSink } from "../logging/sinks"
-import { prepareRoom } from "../rooms/layout"
+import { prepareRoom, type RoomLayout } from "../rooms/layout"
 import { listRoomDirs, watchAmazon } from "../services/amazon/watch"
 import { makeChatHub } from "../services/chat/bus"
-import { roomMain } from "./room"
+import { roomLife, type RoomRuntimeOptions } from "./room"
+import { superviseRoom, type SupervisionConfig } from "./supervisor"
 
 const cleanInterruptTeardown: Runtime.Teardown = (exit, onExit) => {
   if (Exit.isSuccess(exit) || Cause.hasInterruptsOnly(exit.cause)) onExit(0)
@@ -25,14 +26,30 @@ export const resolveBootRooms = (options: DarkOptions, worldDir: string): readon
   return existing.length > 0 ? existing : [DEFAULT_ROOM_ID]
 }
 
+/** How one room's life is started; production uses `roomLife`. */
+export type RoomProgram = (
+  layout: RoomLayout,
+  runtime: RoomRuntimeOptions,
+) => Effect.Effect<void, never, Scope.Scope>
+
+/** What may be swapped when Dark boots. Production passes nothing. */
+export interface DarkRuntime {
+  /** The room program each supervised room runs; tests inject scripted rooms. */
+  readonly room?: RoomProgram
+  /** Restart policy for supervised rooms; defaults to `defaultSupervision`. */
+  readonly supervision?: Partial<SupervisionConfig>
+}
+
 /**
  * Boot the Dark world:
  * - Opens `<world>/logs/dark.jsonl` and emits `dark.boot` / `dark.shutdown`.
  * - Creates the shared live ChatHub for all rooms in this world.
  * - Starts the Amazon fulfillment service fiber (unless `--no-amazon`).
- * - Boots each Vigil room fiber concurrently under `<world>/rooms/<id>/`.
+ * - Boots each Vigil room as a supervised fiber under `<world>/rooms/<id>/`:
+ *   a crashing room is restarted with backoff, a repeatedly crashing one is
+ *   quarantined, and the world itself keeps running either way.
  */
-export const darkMain = (options: DarkOptions) =>
+export const darkMain = (options: DarkOptions, runtime: DarkRuntime = {}) =>
   Effect.scoped(
     Effect.gen(function* () {
       const worldDir = resolve(process.cwd(), options.worldDir)
@@ -98,6 +115,7 @@ export const darkMain = (options: DarkOptions) =>
             }),
         })
         const multiRoom = roomIds.length > 1
+        const startRoom: RoomProgram = runtime.room ?? ((layout, roomRuntime) => roomLife(layout, options.notes, roomRuntime))
         for (const roomId of roomIds) {
           const dataDir =
             roomIds.length === 1 && options.dataDir !== undefined
@@ -112,12 +130,25 @@ export const darkMain = (options: DarkOptions) =>
             },
             process.cwd(),
           )
+          // The room's crashes are world log lines, but read on the tail as
+          // this room's: the prefix is the room, not the world.
+          const roomLog = makeEventLog({
+            jsonl: fileSink(worldLogPath),
+            tail: prefixedSink(roomId, stderrSink),
+          })
           yield* Effect.forkScoped(
-            roomMain(layout, options.notes, {
-              hub,
-              tail: prefixedSink(roomId, stderrSink),
-              ...(multiRoom ? { chatName: roomId } : {}),
-            }),
+            superviseRoom(
+              startRoom(layout, {
+                hub,
+                tail: prefixedSink(roomId, stderrSink),
+                ...(multiRoom ? { chatName: roomId } : {}),
+              }),
+              {
+                roomId,
+                log: roomLog,
+                ...(runtime.supervision === undefined ? {} : { config: runtime.supervision }),
+              },
+            ),
           )
         }
       }
