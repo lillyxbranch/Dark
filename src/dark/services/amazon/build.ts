@@ -1,7 +1,8 @@
 import { Deferred, Effect } from "effect"
-import { createHash, randomUUID } from "node:crypto"
+import { createHash } from "node:crypto"
 import { existsSync, mkdirSync, readFileSync, renameSync, rmSync, writeFileSync } from "node:fs"
 import { join } from "node:path"
+import { writeJsonAtomic } from "../../../shared/json-file"
 import { safeSegment } from "../../../shared/path"
 import { orderFieldProblem, type OrderEntry, type OrderFile } from "../../../vigil/body/computer/apps/amazon"
 import { sourceHash, type DeliveredManifest } from "../../../vigil/body/parts/loader"
@@ -120,18 +121,6 @@ export const stagePart = (
   }
 
   return { stagingDir, partDir, commit, discard }
-}
-
-const writeJsonAtomic = (path: string, value: unknown): void => {
-  // A unique temp name per write: concurrent writers to one path never share a temp file.
-  const tmp = `${path}.${process.pid}.${randomUUID()}.tmp`
-  try {
-    writeFileSync(tmp, `${JSON.stringify(value, null, 2)}\n`)
-    renameSync(tmp, path)
-  } catch (error) {
-    rmSync(tmp, { force: true })
-    throw error
-  }
 }
 
 const writeStatus = (

@@ -187,6 +187,68 @@ test(
 )
 
 test(
+  "the opt-in hard stop ends the room's life once the day's budget is spent",
+  async () => {
+    const jsonl = memorySink()
+    const log = makeEventLog({ jsonl, tail: memorySink() })
+    const memory = makeMemory({ now: () => NOW })
+    const world = mkdtempSync(join(tmpdir(), "dark-harness-"))
+    const cron: Cron = { schedule: () => ({ stop: () => {} }) }
+    const model = scriptedModel({ text: "One last thought." })
+    const savant: Savant = {
+      ...model,
+      generate: () =>
+        Effect.succeed(
+          JSON.stringify({
+            episode: "One last thought.",
+            linger: null,
+            openLoops: { add: [], complete: [], abandon: [] },
+            focus: null,
+          }),
+        ),
+    }
+    let stopped = false
+
+    try {
+      await Effect.runPromise(
+        Effect.gen(function* () {
+          const scope = yield* Scope.make()
+          yield* startLife({
+            log,
+            memory,
+            roomId: "room-test",
+            worldDir: world,
+            model: savant,
+            decide: () => Effect.succeed([]),
+            cron,
+            // One beat's nominal cost is the whole day: the hard stop ends it.
+            breath: { dailyBudget: 1, costPerTick: 1, hardStop: true },
+            onStopped: Effect.sync(() => {
+              stopped = true
+            }),
+          }).pipe(Scope.provide(scope))
+
+          const deadline = Date.now() + 60_000
+          while (!stopped) {
+            if (Date.now() > deadline) throw new Error(`the room never stopped:\n${jsonl.text()}`)
+            yield* Effect.sleep("10 millis")
+          }
+          // Exactly one tick was lived: the stop came before another beat.
+          expect((jsonl.text().match(/"type":"vigil.tick"/g) ?? []).length).toBe(1)
+          expect(jsonl.text()).toContain('"type":"vigil.budget.stop"')
+          yield* Scope.close(scope, Exit.void)
+        }),
+      )
+    } finally {
+      rmSync(world, { recursive: true, force: true })
+    }
+
+    expect(stopped).toBe(true)
+  },
+  { timeout: 120_000 },
+)
+
+test(
   "a restart's lost time is announced on the first tick and not repeated on the next",
   async () => {
     const jsonl = memorySink()

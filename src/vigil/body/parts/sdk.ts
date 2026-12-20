@@ -13,7 +13,7 @@ import {
 } from "../computer/app"
 import type { Effect } from "effect"
 import type { ActuatorPart, PromptSectionPart, SensePart } from "./loader"
-import { PART_MAX_STATE_BYTES, createBoundedStore as makeStore, type BoundedPartStore } from "./sandbox"
+import { PART_MAX_STATE_BYTES, createBoundedStore as makeStore, type BoundedPartStore } from "./part-store"
 
 /**
  * The safe SDK exposed to delivered Amazon parts under `import ... from "dark/parts"`.

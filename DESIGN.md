@@ -37,7 +37,7 @@
 
 - **Auto-discovery:** boots all existing rooms under `world/rooms/` (bootstrapping `room-01` if none exist), or explicit rooms via `--rooms room-01,room-02` / `--room <id>`.
 - **Amazon fulfillment service:** runs alongside rooms by default (`--no-amazon` to disable, `--only-amazon [--once]` to run standalone).
-- **Shared live `ChatBus`:** wired across all rooms booted by Dark so rooms can talk directly through the `chat` app while sharing nothing else.
+- **Shared live `ChatHub`:** wired across all rooms booted by Dark so rooms can talk directly through the `chat` app while sharing nothing else.
 - **Graceful shutdown:** `SIGINT` / `SIGTERM` interrupts all fibers, runs finalizers (`vigil.shutdown`, `dark.shutdown`, closes SQLite minds), and exits 0.
 
 ### World directory layout
@@ -65,7 +65,7 @@ src/
     rooms/                    # room directory layout
     services/
       amazon/                 # Snap admissibility, Savant codegen, isolated bun -e verify, watcher
-      chat/                   # shared live ChatBus
+      chat/                   # shared live ChatHub
       orders/                 # instant fs.watch + lossless order-status feed
     logging/                  # JSONL + prefixed terminal tail
   vigil/                      # the living entity inside a room
@@ -108,7 +108,7 @@ Vigil grows only by ordering parts of three kinds: `sense`, `actuator`, or `prom
 ### Fulfillment pipeline (`src/dark/services/amazon/`)
 1. **Cancellation & terminal check:** respects `.cancel.json` and skips terminal statuses.
 2. **Snap admissibility gate:** evaluates whether the order can be safely fulfilled as pure, bounded in-room TypeScript (paired with a deterministic forbidden-capability filter). Rejected orders write a **vague diegetic note** (`"Item currently unavailable."`, `"Unable to fulfill this order."`, `"Currently out of stock."`) to `.status.json` while logging the real technical reason to `world/logs/dark.jsonl`.
-3. **Savant single-file codegen + self-repair:** generates one self-contained `index.ts` importing only `"dark/parts"` (and `"effect"` if needed), with up to 2 verification-guided repair retries.
+3. **Savant single-file codegen + self-repair:** generates one self-contained `index.ts` importing only `"dark/parts"` (and, for one release, `"effect"` through its pure-combinator compatibility shim), with up to 2 verification-guided repair retries.
 4. **Isolated verification (`verify.ts`):**
    - Static sandbox check (`checkPartSource`): single file, **24 KB** max, strict import allowlist (no relative `./` imports), no dynamic `import()`, no escape/network/timer globals (`Bun`, `Deno`, `process`, `globalThis`, `fetch`, `eval`, `Function`, `Worker`, `require`, `setInterval`, `setTimeout`, etc.), and no unbounded loops (`while (true)`, `for (;;)`).
    - The same sandboxed part host the room runs it in (see **Part host** below), with a **5s** load timeout: the module is evaluated in isolation and its exported shape validated before delivery.

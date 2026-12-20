@@ -21,7 +21,7 @@ Vigil is a living entity with no assigned goal or purpose, not an assistant mana
 
 Dark is the simulation host; Vigil is what lives inside one room.
 
-- Keep world lifecycle, room discovery, Amazon fulfillment, shared `ChatBus`, and structured logging under `src/dark/`.
+- Keep world lifecycle, room discovery, Amazon fulfillment, shared `ChatHub`, and structured logging under `src/dark/`.
 - Keep everything internal to a single living entity (mind, computer, parts) under `src/vigil/`.
 - Keep each room self-contained under `world/rooms/<id>/` (`vigil.db`, `logs/events.jsonl`, `orders/`, `inventory/`).
 

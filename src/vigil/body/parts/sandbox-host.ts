@@ -7,6 +7,7 @@ import { refuse } from "../computer/app"
 import { startHeapWatchdog, type HeapWatchdog } from "./heap-watchdog"
 import type { PartHost, HostLoad } from "./host"
 import {
+  HOST_FDS,
   HOST_METHODS,
   HOST_NOTICES,
   type HostLoadParams,
@@ -701,14 +702,21 @@ class SandboxedHost implements PartHost {
 
   private spawnSession(): Session {
     const generation = ++this.generation
+    // Only the host's two RPC descriptors are pipes; stdin, stdout and stderr
+    // stay off the wire. The host numbers them (HOST_FDS); Dark holds the
+    // other end, so its read side is the host's reply side and vice versa.
+    const stdio: ("ignore" | "pipe")[] = ["ignore", "pipe", "pipe"]
+    stdio[HOST_FDS.requests] = "pipe"
+    stdio[HOST_FDS.replies] = "pipe"
     const proc = Bun.spawn(this.command(), {
-      stdio: ["ignore", "pipe", "pipe", "pipe", "pipe"],
+      // Bun types stdio as a tuple; this array is exactly its shape.
+      stdio: stdio as ["ignore" | "pipe", "ignore" | "pipe", "ignore" | "pipe", ...("ignore" | "pipe")[]],
       detached: true,
       env: {},
     })
-    const stdio = (proc as unknown as { stdio?: (number | null)[] }).stdio ?? []
-    const readFd = stdio[4]
-    const writeFd = stdio[3]
+    const descriptors = (proc as unknown as { stdio?: (number | null)[] }).stdio ?? []
+    const readFd = descriptors[HOST_FDS.replies]
+    const writeFd = descriptors[HOST_FDS.requests]
     if (typeof readFd !== "number" || typeof writeFd !== "number") {
       try {
         process.kill(-proc.pid, "SIGKILL")

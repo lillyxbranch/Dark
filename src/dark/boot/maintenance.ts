@@ -80,7 +80,8 @@ export const makeMaintenance = (options: MaintenanceOptions = {}): Effect.Effect
       semaphore,
       submit: (job) => {
         const accepted = Queue.offerUnsafe(queue, job)
-        if (!accepted && queue.state._tag === "Open") options.onDrop?.(job.name)
+        // A full queue drops the job; an ended one (shutdown) just refuses it.
+        if (!accepted && Queue.isFullUnsafe(queue)) options.onDrop?.(job.name)
         return accepted
       },
       close,

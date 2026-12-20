@@ -6,6 +6,9 @@
 /** Keep a number inside a range. */
 export const clamp = (value: number, min: number, max: number): number => Math.min(max, Math.max(min, value))
 
+/** A whole number as fixed-width text: `padNumber(7)` is `"07"`, `padNumber(7, 3)` is `"007"`. */
+export const padNumber = (value: number, width = 2): string => String(value).padStart(width, "0")
+
 /** Keep a number inside 0..1. */
 export const clamp01 = (value: number): number => clamp(value, 0, 1)
 

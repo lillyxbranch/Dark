@@ -5,7 +5,7 @@ Domain vocabulary for Dark. Use these terms as defined; don't drift to synonyms.
 ## Dark
 
 The world the project builds and the project's name (`bun run dark`): the host
-environment that boots rooms (Vigils) and world services (Amazon, ChatBus).
+environment that boots rooms (Vigils) and world services (Amazon, ChatHub).
 
 ## Vigil
 
@@ -21,6 +21,13 @@ Dark's automated fulfillment service (`src/dark/services/amazon/`). It watches
 single-file TypeScript parts in isolation, delivers them to inventory, and
 returns strictly diegetic status notes.
 
+## ChatHub
+
+The world's one shared chat hub (`src/dark/services/chat/bus.ts`): every room
+joins by name and speaks through its own bounded line, so rooms can talk
+directly while sharing nothing else - a slow room only ever drops its own
+copies, and a sender never waits on anyone.
+
 ## Tick
 
 One heartbeat of Vigil's life: perceive, attend, reason, and act naturally through
@@ -30,7 +37,7 @@ autonomically in the subconscious after the turn ends.
 ## Sense / Actuator
 
 Vigil's input and output organs. Senses push inputs into the inbox; actuators are
-the tools through which Vigil acts. The shared ChatBus is both.
+the tools through which Vigil acts. The shared ChatHub is both.
 
 ## Inbox
 

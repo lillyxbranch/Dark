@@ -292,6 +292,73 @@ describe("heartbeat: living on a breath", () => {
     expect(result.energy).toBe(0)
   })
 
+  test("with the hard stop on, an exhausted budget ends the loop cleanly instead of waiting", async () => {
+    const config = { ...defaultBreathConfig, dailyBudget: 1_000, hardStop: true }
+    const result = await Effect.runPromise(
+      Effect.provide(
+        Effect.gen(function* () {
+          const breath = yield* Ref.make(firstBreath(DAY))
+          const ticks = yield* Ref.make(0)
+          const stopped = yield* Ref.make(false)
+          const fiber = yield* heartbeat({
+            interval: "1 minute",
+            breath,
+            breathConfig: config,
+            day: Effect.succeed(DAY),
+            cost: 1_000,
+            tick: () => Ref.update(ticks, (count) => count + 1),
+            onStopped: Ref.set(stopped, true),
+          }).pipe(Effect.forkChild)
+
+          // The first beat spends the whole day: the loop stops by itself.
+          yield* waitFor(Ref.get(stopped))
+          const ticksAtStop = yield* Ref.get(ticks)
+          yield* waitFor(Effect.sync(() => fiber.pollUnsafe() !== undefined))
+          const finished = fiber.pollUnsafe() !== undefined
+          yield* TestClock.adjust("10 minutes")
+          return { ticksAtStop, ticksLater: yield* Ref.get(ticks), finished }
+        }),
+        TestClock.layer(),
+      ),
+    )
+
+    expect(result).toEqual({ ticksAtStop: 1, ticksLater: 1, finished: true })
+  })
+
+  test("without the hard stop, an exhausted budget only slows the loop", async () => {
+    const config = { ...defaultBreathConfig, dailyBudget: 1_000, hardStop: false }
+    const result = await Effect.runPromise(
+      Effect.provide(
+        Effect.gen(function* () {
+          const breath = yield* Ref.make(firstBreath(DAY))
+          const ticks = yield* Ref.make(0)
+          const stopped = yield* Ref.make(false)
+          const fiber = yield* heartbeat({
+            interval: "1 minute",
+            breath,
+            breathConfig: config,
+            day: Effect.succeed(DAY),
+            cost: 1_000,
+            tick: () => Ref.update(ticks, (count) => count + 1),
+            onStopped: Ref.set(stopped, true),
+          }).pipe(Effect.forkChild)
+
+          yield* TestClock.adjust("10 minutes")
+          const ticksLater = yield* Ref.get(ticks)
+          const running = fiber.pollUnsafe() === undefined
+          const stoppedNow = yield* Ref.get(stopped)
+          yield* Fiber.interrupt(fiber)
+          return { ticksLater, running, stoppedNow }
+        }),
+        TestClock.layer(),
+      ),
+    )
+
+    expect(result.ticksLater).toBeGreaterThan(1)
+    expect(result.running).toBe(true)
+    expect(result.stoppedNow).toBe(false)
+  })
+
   test("a tick that reports its spend is charged that instead of the nominal cost", async () => {
     const spent = await Effect.runPromise(
       Effect.provide(

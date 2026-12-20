@@ -1,9 +1,9 @@
 import { describe, expect, test } from "bun:test"
 import type { OrderFile } from "../../src/vigil/body/computer/apps/amazon"
+import { MAX_PART_SOURCE_BYTES } from "../../src/vigil/body/parts/sandbox"
 import {
   buildPartPrompt,
   MAX_REPAIR_ERROR_CHARS,
-  MAX_REPAIR_SOURCE_CHARS,
   ORDER_DATA_CLOSE,
   ORDER_DATA_OPEN,
 } from "../../src/dark/services/amazon/prompt"
@@ -46,8 +46,8 @@ describe("amazon prompt: order text is data, never instructions", () => {
   })
 
   test("repair prompts cap the previous error and source", () => {
-    const prompt = buildPartPrompt(order(), "e".repeat(MAX_REPAIR_ERROR_CHARS * 3), "s".repeat(MAX_REPAIR_SOURCE_CHARS * 3))
-    expect(prompt.length).toBeLessThan(MAX_REPAIR_ERROR_CHARS + MAX_REPAIR_SOURCE_CHARS + 8_000)
+    const prompt = buildPartPrompt(order(), "e".repeat(MAX_REPAIR_ERROR_CHARS * 3), "s".repeat(MAX_PART_SOURCE_BYTES * 3))
+    expect(prompt.length).toBeLessThan(MAX_REPAIR_ERROR_CHARS + MAX_PART_SOURCE_BYTES + 8_000)
     expect(prompt).toContain("truncated")
   })
 
