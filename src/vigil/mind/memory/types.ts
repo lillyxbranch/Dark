@@ -340,6 +340,10 @@ export interface Memory {
   readonly readState: (key: string) => string | null
   /** Keep a harness fact; writing the same key again replaces it. */
   readonly writeState: (key: string, value: string) => void
+  /** Every harness fact whose key starts with `prefix`, in key order. */
+  readonly readStates: (prefix: string) => readonly { readonly key: string; readonly value: string }[]
+  /** Forget one harness fact; a key that was never written is a no-op. */
+  readonly deleteState: (key: string) => void
   /** A durable counter (the room's quotas), or null if never written. */
   readonly readCounter: (key: string) => string | null
   /** Keep a durable counter; writing the same key again replaces it. */

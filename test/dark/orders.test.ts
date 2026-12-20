@@ -1,7 +1,14 @@
 import { describe, expect, test } from "bun:test"
 import { Effect, Stream } from "effect"
 import { makeChatHub } from "../../src/dark/services/chat/bus"
-import { makeOrderStatusFeed, orderStatusChanges, watchOrderStatus } from "../../src/dark/services/orders/watcher"
+import { makeMemory } from "../../src/vigil/mind/memory/store/memory"
+import {
+  makeOrderStatusFeed,
+  orderStatusChanges,
+  orderStatusOf,
+  watchOrderStatus,
+  type WatchedOrder,
+} from "../../src/dark/services/orders/watcher"
 
 const run = <A, E>(effect: Effect.Effect<A, E>): Promise<A> => Effect.runPromise(effect)
 
@@ -85,6 +92,141 @@ describe("order status: the Amazon app's notifications", () => {
     ).toEqual([])
   })
 
+  test("a late cancel after delivery is no change at all", () => {
+    const building = orderStatusChanges(new Map(), [
+      { order: { id: "ord_1" }, status: { status: "building" as const }, cancelled: false },
+    ])
+    const delivered = orderStatusChanges(building.seen, [
+      { order: { id: "ord_1" }, status: { status: "delivered" as const }, cancelled: false },
+    ])
+    expect(delivered.changes).toEqual([{ orderId: "ord_1", status: "delivered" }])
+
+    // The cancel request arrives after the order was already handed over.
+    const lateCancel = orderStatusChanges(delivered.seen, [
+      { order: { id: "ord_1" }, status: { status: "delivered" as const }, cancelled: true },
+    ])
+    expect(lateCancel.changes).toEqual([])
+    expect(
+      orderStatusOf({ order: { id: "ord_1" }, status: { status: "delivered" as const }, cancelled: true }),
+    ).toEqual({ status: "delivered" })
+
+    // A watcher that starts after the order settled has nothing to replay.
+    expect(
+      orderStatusChanges(new Map(), [
+        { order: { id: "ord_1" }, status: { status: "delivered" as const }, cancelled: true },
+      ]).changes,
+    ).toEqual([])
+  })
+
+  test("a full feed does not stop the watcher from reading the directory", async () => {
+    let reads = 0
+    await run(
+      Effect.scoped(
+        Effect.gen(function* () {
+          // Nobody drains this feed: one waiting change fills it.
+          const feed = yield* makeOrderStatusFeed(1)
+          yield* watchOrderStatus({
+            source: {
+              listOrders: () => {
+                reads += 1
+                return [
+                  {
+                    order: { id: "ord_1" },
+                    status: { status: reads % 2 === 0 ? "accepted" : "building" },
+                    cancelled: false,
+                  },
+                ]
+              },
+            },
+            feed,
+            pollEvery: 1,
+          }).pipe(Effect.forkScoped)
+          yield* Effect.sleep(50)
+        }),
+      ),
+    )
+    expect(reads).toBeGreaterThan(3)
+  })
+
+  test("the watcher's stored state stays bounded by open orders", async () => {
+    const memory = makeMemory()
+    try {
+      await run(
+        Effect.scoped(
+          Effect.gen(function* () {
+            const feed = yield* makeOrderStatusFeed()
+            let entries: WatchedOrder[] = [
+              { order: { id: "ord_open" }, status: { status: "building" }, cancelled: false },
+              { order: { id: "ord_done" }, status: { status: "building" }, cancelled: false },
+            ]
+            yield* watchOrderStatus({
+              source: { listOrders: () => entries },
+              feed,
+              pollEvery: 1,
+              store: memory,
+            }).pipe(Effect.forkScoped)
+
+            yield* feed.changes.pipe(Stream.take(2), Stream.runDrain)
+            expect(memory.readStates("orders.notified.").map((row) => row.key)).toEqual([
+              "orders.notified.ord_done",
+              "orders.notified.ord_open",
+            ])
+
+            // Delivered is terminal: its row is pruned, the open order stays.
+            entries = [
+              { order: { id: "ord_open" }, status: { status: "building" }, cancelled: false },
+              { order: { id: "ord_done" }, status: { status: "delivered" }, cancelled: false },
+            ]
+            yield* feed.changes.pipe(Stream.take(1), Stream.runDrain)
+            expect(memory.readStates("orders.notified.").map((row) => row.key)).toEqual(["orders.notified.ord_open"])
+
+            // An order that leaves the directory takes its row with it.
+            entries = []
+            yield* Effect.sleep(30)
+            expect(memory.readStates("orders.notified.")).toEqual([])
+          }),
+        ),
+      )
+    } finally {
+      memory.close()
+    }
+  })
+
+  test("the one-blob state of an older room is migrated to per-order rows once", async () => {
+    const memory = makeMemory()
+    try {
+      memory.writeState(
+        "orders.notified",
+        JSON.stringify({ ord_old: "building", ord_settled: "delivered", ord_bad: "not-a-status" }),
+      )
+      await run(
+        Effect.scoped(
+          Effect.gen(function* () {
+            const feed = yield* makeOrderStatusFeed()
+            yield* watchOrderStatus({
+              source: {
+                listOrders: () => [
+                  { order: { id: "ord_old" }, status: { status: "building" }, cancelled: false },
+                ],
+              },
+              feed,
+              pollEvery: 1,
+              store: memory,
+            }).pipe(Effect.forkScoped)
+            yield* Effect.sleep(30)
+          }),
+        ),
+      )
+
+      expect(memory.readState("orders.notified")).toBeNull()
+      expect(memory.readStates("orders.notified.")).toEqual([
+        { key: "orders.notified.ord_old", value: "building" },
+      ])
+    } finally {
+      memory.close()
+    }
+  })
+
   test("the watcher publishes every change it sees in the order files", async () => {
     const heard = await run(
       Effect.scoped(
@@ -122,7 +264,7 @@ describe("order status: the Amazon app's notifications", () => {
               listOrders: () => [
                 {
                   order: { id: "ord_9" },
-                  status: { status: "delivered", note: "arrived while quiet" },
+                  status: { status: "building", note: "arrived while quiet" },
                   cancelled: false,
                 },
               ],
@@ -141,6 +283,6 @@ describe("order status: the Amazon app's notifications", () => {
       ),
     )
 
-    expect(heard).toEqual([{ orderId: "ord_9", status: "delivered", note: "arrived while quiet" }])
+    expect(heard).toEqual([{ orderId: "ord_9", status: "building", note: "arrived while quiet" }])
   })
 })
