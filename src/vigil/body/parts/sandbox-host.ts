@@ -1,5 +1,5 @@
 import { Effect, type Scope } from "effect"
-import { existsSync } from "node:fs"
+import { existsSync, statSync } from "node:fs"
 import { join, resolve } from "node:path"
 import type { ToolDefinition, ToolResult } from "../computer/app"
 import { refuse } from "../computer/app"
@@ -56,6 +56,12 @@ export interface SandboxHostLimits {
 export interface SandboxHostOptions {
   /** The room's inventory; mounted read-only inside the sandbox. */
   readonly inventoryDir: string
+  /**
+   * Paths the sandbox hides behind empty mounts: the world volume and the
+   * room's mind. A part sees an empty directory (or an unreadable file) there,
+   * never the real thing. The inventory is re-mounted after the masks.
+   */
+  readonly maskedPaths?: readonly string[]
   /** Internal technical logging: Dark's event log, never Vigil's eyes. */
   readonly onLog?: (event: PartHostLog) => void
   /** A part was quarantined after a host crash; the body detaches it. */
@@ -441,7 +447,7 @@ class SandboxedHost implements PartHost {
     command.push(
       bwrap,
       "--ro-bind", "/", "/",
-      "--ro-bind", resolve(this.options.inventoryDir), resolve(this.options.inventoryDir),
+      ...this.maskArgs(),
       "--tmpfs", "/tmp",
       "--dev", "/dev",
       "--proc", "/proc",
@@ -451,10 +457,33 @@ class SandboxedHost implements PartHost {
       "--new-session",
       "--clearenv",
       "--chdir", "/",
+      "--ro-bind", resolve(this.options.inventoryDir), resolve(this.options.inventoryDir),
       "--",
       bun, "run", worker,
     )
     return command
+  }
+
+  /** The paths the sandbox must not expose, resolved and classified. */
+  private maskedPaths(): { path: string; directory: boolean }[] {
+    const masked: { path: string; directory: boolean }[] = []
+    for (const path of this.options.maskedPaths ?? []) {
+      const absolute = resolve(path)
+      const stats = statSync(absolute, { throwIfNoEntry: false })
+      if (stats !== undefined) masked.push({ path: absolute, directory: stats.isDirectory() })
+    }
+    return masked
+  }
+
+  /**
+   * Hide each masked path behind an empty mount. Directories become a private
+   * empty tmpfs; files are bound over with the null device. Applied after the
+   * root bind and before the inventory, so the room's own shelf stays visible.
+   */
+  private maskArgs(): string[] {
+    return this.maskedPaths().flatMap(({ path, directory }) =>
+      directory ? ["--tmpfs", path] : ["--ro-bind", "/dev/null", path],
+    )
   }
 
   private spawnSession(): Session {
@@ -496,7 +525,10 @@ class SandboxedHost implements PartHost {
       diagnostics: () => `${stdout.text}${stderr.text}`.trim(),
     }
     this.session = session
-    this.log({ event: "host.spawned", detail: { pid: proc.pid, generation } })
+    this.log({
+      event: "host.spawned",
+      detail: { pid: proc.pid, generation, masked: this.maskedPaths().map((entry) => entry.path) },
+    })
 
     void proc.exited.then((code) => {
       if (this.session !== session) return

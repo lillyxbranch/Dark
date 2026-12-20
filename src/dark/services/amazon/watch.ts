@@ -47,6 +47,7 @@ export const sweepWorldOrders = (options: WatchAmazonOptions): Effect.Effect<rea
         const result = yield* processOrder(entry, {
           ordersDir,
           inventoryDir,
+          worldDir: options.worldDir,
           generate: options.generate,
           ...(options.decide === undefined ? {} : { decide: options.decide }),
           ...(options.onEvent === undefined ? {} : { onEvent: options.onEvent }),
