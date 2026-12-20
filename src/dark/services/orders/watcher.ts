@@ -235,11 +235,12 @@ export const watchOrderStatus = (
 ): Effect.Effect<never> =>
   Effect.gen(function* () {
     let seen = loadSeen(options.store)
+    const watchDir = options.watchDir
     const bursts =
-      options.watchDir === undefined
+      watchDir === undefined
         ? undefined
         : yield* watchBursts({
-            directory: options.watchDir,
+            directories: () => [watchDir],
             ...(options.watch === undefined ? {} : { watch: options.watch }),
           })
 
