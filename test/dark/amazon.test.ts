@@ -5,6 +5,7 @@ import { tmpdir } from "node:os"
 import { join } from "node:path"
 import { fileAmazonWorld, type OrderFile } from "../../src/vigil/body/computer/apps/amazon"
 import { filePartSource, inMemoryParts, makePartLoader } from "../../src/vigil/body/parts/loader"
+import { inProcessHost } from "../../src/vigil/body/parts/host"
 import { processOrder, type AmazonEvent } from "../../src/dark/services/amazon/build"
 import { VAGUE_UNAVAILABLE_NOTES } from "../../src/dark/services/amazon/admissibility"
 import { sweepWorldOrders } from "../../src/dark/services/amazon/watch"
@@ -156,6 +157,7 @@ describe("dark amazon service: Snap admissibility + Savant single-file codegen +
     const loader = makePartLoader({
       source: filePartSource(inventoryDir),
       registry: inMemoryParts(),
+      host: inProcessHost(),
       hooks: {
         load: (loaded) =>
           Effect.sync(() => {

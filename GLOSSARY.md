@@ -67,6 +67,12 @@ A single self-contained TypeScript file Vigil attaches at a stable point -
 `Sense`, `Actuator` or `PromptSection` - delivered by Amazon into
 `world/rooms/<id>/inventory/` and bounded by the part sandbox.
 
+## Part host
+
+The isolated process (one per room, sandboxed with bubblewrap) that evaluates
+and runs part code. Dark keeps only proxies into it; it is the only place a
+part module is ever imported.
+
 ## Working memory
 
 The bounded context assembled each tick from the self block, felt drives, this

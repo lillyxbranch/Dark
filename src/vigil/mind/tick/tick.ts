@@ -23,6 +23,7 @@ import {
   assembleWorkingMemory,
   renderStableContext,
   renderVolatileMoment,
+  type SectionPart,
   type WorkingSection,
 } from "./working-memory"
 
@@ -65,7 +66,7 @@ export interface TickInput {
    */
   readonly workKey?: string
   /** Prompt-section parts attached to my body, rendered into working memory. */
-  readonly sections?: readonly WorkingSection[]
+  readonly sections?: readonly SectionPart[]
   /**
    * Which try at this tick's work this is: 1 (or absent) the first, more when
    * earlier attempts failed. The same work keeps its identity across retries.
@@ -285,6 +286,14 @@ export const runTick = (
           : "heuristic"
     const attentionSource = tickJudgment?.attentionSource ?? "heuristic"
 
+    // Attached sections are rendered now, before assembly: a hosted part's
+    // render leaves the process and is bounded by the host's own timeout.
+    const sections: WorkingSection[] = yield* Effect.forEach(input.sections ?? [], (section) =>
+      section.render({ moment, drives: felt, inbox: inboxLines }).pipe(
+        Effect.catchCause(() => Effect.succeed("")),
+        Effect.map((text) => ({ key: section.key, order: section.order, render: () => text })),
+      ),
+    )
     const assembledWorking = assembleWorkingMemory({
       identity,
       drives: felt,
@@ -296,7 +305,7 @@ export const runTick = (
       computer: ports.world.computer,
       attention,
       ...(input.focusStreak === undefined ? {} : { focusStreak: input.focusStreak }),
-      ...(input.sections === undefined ? {} : { sections: input.sections }),
+      ...(sections.length === 0 ? {} : { sections }),
     })
     const recallScores = tickJudgment?.recallScores
     const working =

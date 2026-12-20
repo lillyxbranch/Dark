@@ -1,0 +1,649 @@
+import { Effect, type Scope } from "effect"
+import { existsSync } from "node:fs"
+import { join, resolve } from "node:path"
+import type { ToolDefinition, ToolResult } from "../computer/app"
+import { refuse } from "../computer/app"
+import type { PartHost, HostLoad } from "./host"
+import {
+  HOST_METHODS,
+  HOST_NOTICES,
+  type HostLoadParams,
+  type HostLogNotice,
+  type HostPartDescriptor,
+  type HostSenseEmitNotice,
+  type HostToolCallParams,
+} from "./host-protocol"
+import {
+  capPartOutput,
+  type ActuatorPart,
+  type DeliveredPart,
+  type Part,
+  type PromptSectionState,
+  type SensePart,
+} from "./loader"
+import { fdChannel, makeRpcPeer, RpcRemoteError, type RpcPeer } from "./rpc"
+
+/**
+ * The production part host: a per-room Bun subprocess inside a bubblewrap
+ * sandbox. Parts are evaluated there and nowhere else; Dark keeps only
+ * proxies (tools, senses, sections) that speak framed JSON-RPC to it.
+ *
+ * The sandbox has an empty environment, a read-only root, a private tmpfs, no
+ * network namespace, its own process group, resource rlimits and the room's
+ * inventory mounted read-only. Dark kills the whole group when the host hangs
+ * or dies, quarantines the part that was running, restarts the host and
+ * restores the others.
+ */
+
+export interface PartHostLog {
+  readonly event: string
+  readonly partId?: string
+  readonly message?: string
+  readonly detail?: Readonly<Record<string, unknown>>
+}
+
+export interface SandboxHostLimits {
+  /** Address space a host process may reserve (bytes). */
+  readonly addressSpace?: number
+  /** CPU seconds the host process tree may burn before the kernel kills it. */
+  readonly cpuSeconds?: number
+  /** Largest file a part may write (bytes). */
+  readonly fileSize?: number
+  /** Processes the sandbox may add for the room's user. */
+  readonly processes?: number
+}
+
+export interface SandboxHostOptions {
+  /** The room's inventory; mounted read-only inside the sandbox. */
+  readonly inventoryDir: string
+  /** Internal technical logging: Dark's event log, never Vigil's eyes. */
+  readonly onLog?: (event: PartHostLog) => void
+  /** A part was quarantined after a host crash; the body detaches it. */
+  readonly onQuarantine?: (partId: string, reason: string) => void
+  /** Where bwrap is; defaults to the one on PATH. `null` forces "unavailable". */
+  readonly bwrapPath?: string | null
+  /** The Bun binary the host runs; defaults to this process's. */
+  readonly bunPath?: string
+  /** The worker entry; defaults to the sibling `host-worker.ts`. */
+  readonly workerPath?: string
+  readonly limits?: SandboxHostLimits
+  readonly loadTimeoutMs?: number
+  readonly callTimeoutMs?: number
+  readonly renderTimeoutMs?: number
+}
+
+export const SANDBOX_DEFAULTS = {
+  addressSpace: 4 * 1024 * 1024 * 1024,
+  cpuSeconds: 3_600,
+  fileSize: 16 * 1024 * 1024,
+  processes: 16_384,
+  loadTimeoutMs: 5_000,
+  callTimeoutMs: 2_500,
+  renderTimeoutMs: 1_000,
+} as const
+
+class HostTimeout extends Error {
+  constructor(ms: number) {
+    super(`the part host did not answer within ${ms}ms`)
+    this.name = "HostTimeout"
+  }
+}
+
+class HostUnavailable extends Error {
+  constructor(reason: string) {
+    super(reason)
+    this.name = "HostUnavailable"
+  }
+}
+
+const withTimeout = <A>(promise: Promise<A>, ms: number): Promise<A> => {
+  let timer: ReturnType<typeof setTimeout> | undefined
+  const deadline = new Promise<never>((_, reject) => {
+    timer = setTimeout(() => reject(new HostTimeout(ms)), ms)
+  })
+  return Promise.race([promise, deadline]).finally(() => clearTimeout(timer)) as Promise<A>
+}
+
+const reasonOf = (cause: unknown): string => (cause instanceof Error ? cause.message : String(cause))
+
+interface Session {
+  readonly generation: number
+  readonly proc: Bun.Subprocess
+  readonly peer: RpcPeer
+  readonly diagnostics: () => string
+}
+
+interface HostedEntry {
+  readonly partId: string
+  readonly delivered: DeliveredPart
+  readonly part: Part
+  /** Where a running sense's emissions go; kept across host restarts. */
+  emit: ((text: string) => void) | null
+  senseStarted: boolean
+}
+
+const drain = (stream: ReadableStream<Uint8Array> | undefined, keep: { text: string }): void => {
+  if (stream === undefined) return
+  const decoder = new TextDecoder()
+  void (async () => {
+    try {
+      for await (const chunk of stream) {
+        keep.text = (keep.text + decoder.decode(chunk, { stream: true })).slice(-4_096)
+      }
+    } catch {
+      // the pipe died with the host
+    }
+  })()
+}
+
+class SandboxedHost implements PartHost {
+  readonly available: boolean
+  readonly unavailableReason?: string
+  private readonly options: SandboxHostOptions
+  private readonly entries = new Map<string, HostedEntry>()
+  private session: Session | null = null
+  private generation = 0
+  private lastHandledGeneration = 0
+  private lock: Promise<unknown> = Promise.resolve()
+  private closed = false
+
+  constructor(options: SandboxHostOptions) {
+    this.options = options
+    const bwrap = options.bwrapPath === null ? null : (options.bwrapPath ?? Bun.which("bwrap"))
+    const present = bwrap !== null && existsSync(bwrap)
+    this.available = present
+    if (!present) {
+      this.unavailableReason =
+        bwrap === null ? "bubblewrap is not installed" : `bubblewrap is missing at ${bwrap}`
+    }
+  }
+
+  // -------------------------------------------------------------------------
+  // Public port
+  // -------------------------------------------------------------------------
+
+  readonly load = (delivered: DeliveredPart): Effect.Effect<HostLoad> =>
+    Effect.promise(() => this.loadPart(delivered))
+
+  readonly unload = (partId: string): Effect.Effect<void> => Effect.promise(() => this.unloadPart(partId))
+
+  readonly render = (partId: string, state: PromptSectionState): Effect.Effect<string> =>
+    Effect.promise(() => this.renderSection(partId, state))
+
+  readonly close: Effect.Effect<void> = Effect.promise(() =>
+    this.exclusive(async () => {
+      this.closed = true
+      const session = this.session
+      this.session = null
+      this.entries.clear()
+      if (session !== null) await this.killSession(session)
+    }),
+  )
+
+  // -------------------------------------------------------------------------
+  // Operations
+  // -------------------------------------------------------------------------
+
+  private async loadPart(delivered: DeliveredPart): Promise<HostLoad> {
+    if (!this.available) {
+      return { ok: false, reason: this.unavailableReason ?? "the part host is unavailable", unavailable: true }
+    }
+    const partId = delivered.manifest.id
+    let session: Session
+    try {
+      session = await this.ensureSession()
+    } catch (cause) {
+      return { ok: false, reason: reasonOf(cause), unavailable: true }
+    }
+    try {
+      const descriptor = (await withTimeout(
+        session.peer.request(HOST_METHODS.load, {
+          partId,
+          manifest: delivered.manifest,
+          source: delivered.source,
+        } satisfies HostLoadParams),
+        this.loadTimeoutMs,
+      )) as HostPartDescriptor
+      const part = this.proxyPart(partId, descriptor)
+      this.entries.set(partId, { partId, delivered, part, emit: null, senseStarted: false })
+      this.log({ event: "host.part.loaded", partId })
+      return { ok: true, part }
+    } catch (cause) {
+      if (cause instanceof RpcRemoteError) {
+        this.log({ event: "host.part.refused", partId, message: cause.message })
+        return { ok: false, reason: cause.message }
+      }
+      this.log({
+        event: "host.part.lost",
+        partId,
+        message: reasonOf(cause),
+        detail: { diagnostics: session.diagnostics() },
+      })
+      await this.crash(session.generation, partId, reasonOf(cause))
+      return { ok: false, reason: `${partId} could not be hosted: ${reasonOf(cause)}` }
+    }
+  }
+
+  private async unloadPart(partId: string): Promise<void> {
+    const entry = this.entries.get(partId)
+    if (entry !== undefined) entry.emit = null
+    this.entries.delete(partId)
+    const session = this.session
+    if (session === null || session.proc.exitCode !== null) return
+    try {
+      await withTimeout(session.peer.request(HOST_METHODS.unload, { partId }), this.callTimeoutMs)
+    } catch (cause) {
+      if (cause instanceof RpcRemoteError) return
+      await this.crash(session.generation, null, reasonOf(cause))
+    }
+  }
+
+  private async renderSection(partId: string, state: PromptSectionState): Promise<string> {
+    const entry = this.entries.get(partId)
+    if (entry === undefined || entry.part.kind !== "prompt-section") return ""
+    let session: Session
+    try {
+      session = await this.ensureSession()
+    } catch {
+      return ""
+    }
+    try {
+      const result = (await withTimeout(
+        session.peer.request(HOST_METHODS.sectionRender, { partId, state }),
+        this.renderTimeoutMs,
+      )) as { text?: unknown }
+      const text = capPartOutput(typeof result.text === "string" ? result.text : "")
+      this.log({ event: "host.section.rendered", partId, detail: { bytes: Buffer.byteLength(text) } })
+      return text
+    } catch (cause) {
+      if (cause instanceof RpcRemoteError) {
+        this.log({ event: "host.section.failed", partId, message: cause.message })
+        return ""
+      }
+      await this.crash(session.generation, partId, reasonOf(cause))
+      return ""
+    }
+  }
+
+  private async callTool(
+    partId: string,
+    toolName: string,
+    input: unknown,
+    at: HostToolCallParams["at"],
+  ): Promise<ToolResult> {
+    let session: Session
+    try {
+      session = await this.ensureSession()
+    } catch {
+      return refuse("This item stopped responding.")
+    }
+    try {
+      const result = (await withTimeout(
+        session.peer.request(HOST_METHODS.toolCall, { partId, toolName, input, at } satisfies HostToolCallParams),
+        this.callTimeoutMs,
+      )) as ToolResult
+      if (typeof result !== "object" || result === null || typeof result.content !== "string") {
+        return refuse("This item stopped responding.")
+      }
+      return { ...result, content: capPartOutput(result.content) }
+    } catch (cause) {
+      if (cause instanceof RpcRemoteError) {
+        this.log({ event: "host.tool.failed", partId, message: cause.message })
+        return refuse("This item stopped responding.")
+      }
+      this.log({ event: "host.tool.lost", partId, message: reasonOf(cause) })
+      await this.crash(session.generation, partId, reasonOf(cause))
+      return refuse("This item stopped responding.")
+    }
+  }
+
+  private startSense(
+    partId: string,
+    emit: (text: string) => Effect.Effect<void>,
+  ): Effect.Effect<void, never, Scope.Scope> {
+    const self = this
+    return Effect.gen(function* () {
+      const entry = self.entries.get(partId)
+      if (entry === undefined) return
+      entry.emit = (text) => {
+        void Effect.runPromise(emit(text)).catch(() => {})
+      }
+      const started = yield* Effect.promise(() => self.sendSenseStart(partId))
+      if (!started) {
+        entry.emit = null
+        return
+      }
+      entry.senseStarted = true
+      yield* Effect.addFinalizer(() =>
+        Effect.sync(() => {
+          entry.senseStarted = false
+          entry.emit = null
+          const session = self.session
+          if (session !== null) {
+            void session.peer.request(HOST_METHODS.senseStop, { partId }).catch(() => {})
+          }
+        }),
+      )
+      // A sense lives as long as the scope that started it; the host runs the
+      // real fiber and pushes its emissions back over RPC.
+      yield* Effect.never
+    })
+  }
+
+  private async sendSenseStart(partId: string): Promise<boolean> {
+    let session: Session
+    try {
+      session = await this.ensureSession()
+    } catch {
+      return false
+    }
+    try {
+      await withTimeout(session.peer.request(HOST_METHODS.senseStart, { partId }), this.callTimeoutMs)
+      return true
+    } catch (cause) {
+      if (!(cause instanceof RpcRemoteError)) {
+        await this.crash(session.generation, partId, reasonOf(cause))
+      }
+      return false
+    }
+  }
+
+  // -------------------------------------------------------------------------
+  // The proxies Dark keeps
+  // -------------------------------------------------------------------------
+
+  private proxyPart(partId: string, descriptor: HostPartDescriptor): Part {
+    if (descriptor.kind === "actuator") {
+      const tools: ToolDefinition[] = (descriptor.tools ?? []).map((tool) => ({
+        name: tool.name,
+        description: tool.description,
+        ...(tool.fields === undefined ? {} : { fields: tool.fields }),
+        handler: (input, context) => Effect.promise(() => this.callTool(partId, tool.name, input, context.at)),
+      }))
+      const part: ActuatorPart = { kind: "actuator", name: descriptor.name, tools }
+      return part
+    }
+    if (descriptor.kind === "prompt-section") {
+      return {
+        kind: "prompt-section",
+        name: descriptor.name,
+        key: descriptor.key ?? descriptor.name,
+        order: descriptor.order ?? 0,
+        // Rendering happens through the host at tick start; this synchronous
+        // face exists only because the port's type is shared with local parts.
+        render: () => "",
+      }
+    }
+    const part: SensePart = {
+      kind: "sense",
+      name: descriptor.name,
+      start: (emit) => this.startSense(partId, emit),
+    }
+    return part
+  }
+
+  // -------------------------------------------------------------------------
+  // Process lifecycle
+  // -------------------------------------------------------------------------
+
+  private get loadTimeoutMs(): number {
+    return this.options.loadTimeoutMs ?? SANDBOX_DEFAULTS.loadTimeoutMs
+  }
+
+  private get callTimeoutMs(): number {
+    return this.options.callTimeoutMs ?? SANDBOX_DEFAULTS.callTimeoutMs
+  }
+
+  private get renderTimeoutMs(): number {
+    return this.options.renderTimeoutMs ?? SANDBOX_DEFAULTS.renderTimeoutMs
+  }
+
+  private log(event: PartHostLog): void {
+    this.options.onLog?.(event)
+  }
+
+  private exclusive<A>(operation: () => Promise<A>): Promise<A> {
+    const run = this.lock.then(operation, operation)
+    this.lock = run.then(
+      () => undefined,
+      () => undefined,
+    )
+    return run
+  }
+
+  /** The live session, spawned on demand; waits for any restart in progress. */
+  private ensureSession(): Promise<Session> {
+    return this.exclusive(async () => {
+      if (this.closed) throw new HostUnavailable("the part host is closed")
+      if (this.session !== null && this.session.proc.exitCode === null) return this.session
+      if (!this.available) throw new HostUnavailable(this.unavailableReason ?? "the part host is unavailable")
+      return this.spawnSession()
+    })
+  }
+
+  private command(): string[] {
+    const limits = this.options.limits ?? {}
+    const command: string[] = []
+    const prlimit = Bun.which("prlimit")
+    if (prlimit !== null) {
+      command.push(
+        prlimit,
+        `--as=${limits.addressSpace ?? SANDBOX_DEFAULTS.addressSpace}`,
+        `--cpu=${limits.cpuSeconds ?? SANDBOX_DEFAULTS.cpuSeconds}`,
+        `--fsize=${limits.fileSize ?? SANDBOX_DEFAULTS.fileSize}`,
+        `--nproc=${limits.processes ?? SANDBOX_DEFAULTS.processes}`,
+        "--",
+      )
+    }
+    const bwrap = this.options.bwrapPath ?? Bun.which("bwrap") ?? "bwrap"
+    const bun = this.options.bunPath ?? process.execPath
+    const worker = this.options.workerPath ?? join(import.meta.dir, "host-worker.ts")
+    command.push(
+      bwrap,
+      "--ro-bind", "/", "/",
+      "--ro-bind", resolve(this.options.inventoryDir), resolve(this.options.inventoryDir),
+      "--tmpfs", "/tmp",
+      "--dev", "/dev",
+      "--proc", "/proc",
+      "--unshare-net",
+      "--unshare-pid",
+      "--die-with-parent",
+      "--new-session",
+      "--clearenv",
+      "--chdir", "/",
+      "--",
+      bun, "run", worker,
+    )
+    return command
+  }
+
+  private spawnSession(): Session {
+    const generation = ++this.generation
+    const proc = Bun.spawn(this.command(), {
+      stdio: ["ignore", "pipe", "pipe", "pipe", "pipe"],
+      detached: true,
+      env: {},
+    })
+    const stdio = (proc as unknown as { stdio?: (number | null)[] }).stdio ?? []
+    const readFd = stdio[4]
+    const writeFd = stdio[3]
+    if (typeof readFd !== "number" || typeof writeFd !== "number") {
+      try {
+        process.kill(-proc.pid, "SIGKILL")
+      } catch {
+        proc.kill("SIGKILL")
+      }
+      throw new HostUnavailable("the part host could not open its rpc descriptors")
+    }
+
+    const stdout = { text: "" }
+    const stderr = { text: "" }
+    drain(proc.stdout, stdout)
+    drain(proc.stderr, stderr)
+
+    let session: Session
+    const peer = makeRpcPeer(fdChannel(readFd, writeFd), {
+      notification: (method, params) => this.handleNotice(method, params),
+      onClose: (reason) => {
+        if (this.session !== session) return
+        void this.crash(generation, null, reason)
+      },
+    })
+    session = {
+      generation,
+      proc,
+      peer,
+      diagnostics: () => `${stdout.text}${stderr.text}`.trim(),
+    }
+    this.session = session
+    this.log({ event: "host.spawned", detail: { pid: proc.pid, generation } })
+
+    void proc.exited.then((code) => {
+      if (this.session !== session) return
+      void this.crash(generation, null, `the part host exited (${code})`)
+    })
+
+    return session
+  }
+
+  private handleNotice(method: string, params: unknown): void {
+    if (method === HOST_NOTICES.senseEmit) {
+      const notice = params as HostSenseEmitNotice
+      this.entries.get(notice.partId)?.emit?.(notice.text)
+      return
+    }
+    if (method === HOST_NOTICES.log) {
+      const notice = params as HostLogNotice
+      this.log({
+        event: "host.log",
+        ...(notice.partId === undefined ? {} : { partId: notice.partId }),
+        message: notice.message,
+        detail: { level: notice.level },
+      })
+    }
+  }
+
+  private async killSession(session: Session): Promise<void> {
+    session.peer.close("the part host is being restarted")
+    try {
+      process.kill(-session.proc.pid, "SIGKILL")
+    } catch {
+      try {
+        session.proc.kill("SIGKILL")
+      } catch {
+        // already gone
+      }
+    }
+    try {
+      await session.proc.exited
+    } catch {
+      // reaped elsewhere
+    }
+    this.log({ event: "host.killed", detail: { pid: session.proc.pid, generation: session.generation } })
+  }
+
+  /**
+   * The host hung or died: kill its process group, quarantine the part that
+   * was running, start a fresh host and restore every other attached part.
+   */
+  private async crash(generation: number, culprit: string | null, reason: string): Promise<void> {
+    const quarantined = await this.exclusive(async () => {
+      const notices: { partId: string; reason: string }[] = []
+      if (generation <= this.lastHandledGeneration) return notices
+      this.lastHandledGeneration = generation
+
+      const session = this.session
+      this.session = null
+      if (session !== null) await this.killSession(session)
+
+      if (culprit !== null) {
+        const entry = this.entries.get(culprit)
+        if (entry !== undefined) {
+          this.entries.delete(culprit)
+          notices.push({ partId: culprit, reason })
+        }
+      }
+
+      await this.restore(notices)
+      return notices
+    })
+
+    // The body detaches quarantined parts after the host is healthy again, so
+    // its callback may safely talk to the loader (and the host) once more.
+    for (const notice of quarantined) {
+      this.log({ event: "host.part.quarantined", partId: notice.partId, message: notice.reason })
+      this.options.onQuarantine?.(notice.partId, notice.reason)
+    }
+  }
+
+  /** Put every remaining part back on a fresh host; quarantine what cannot come back. */
+  private async restore(quarantined: { partId: string; reason: string }[]): Promise<void> {
+    let pending = [...this.entries.values()]
+    let guard = pending.length + 2
+    while (pending.length > 0 && guard-- > 0) {
+      let session: Session
+      try {
+        session = await this.spawnSession()
+      } catch (cause) {
+        for (const entry of pending) {
+          this.entries.delete(entry.partId)
+          quarantined.push({ partId: entry.partId, reason: `the host would not start: ${reasonOf(cause)}` })
+        }
+        return
+      }
+
+      let lost = false
+      let current: HostedEntry | null = null
+      for (const entry of pending) {
+        current = entry
+        try {
+          await withTimeout(
+            session.peer.request(HOST_METHODS.load, {
+              partId: entry.partId,
+              manifest: entry.delivered.manifest,
+              source: entry.delivered.source,
+            } satisfies HostLoadParams),
+            this.loadTimeoutMs,
+          )
+          if (entry.senseStarted) {
+            await withTimeout(session.peer.request(HOST_METHODS.senseStart, { partId: entry.partId }), this.callTimeoutMs)
+          }
+        } catch (cause) {
+          if (cause instanceof RpcRemoteError) {
+            // The part itself is bad; the host is fine. Quarantine it and go on.
+            this.entries.delete(entry.partId)
+            quarantined.push({ partId: entry.partId, reason: cause.message })
+            continue
+          }
+          lost = true
+          break
+        }
+      }
+
+      if (!lost) return
+
+      // The host hung while restoring `current`: kill it, quarantine that part
+      // and try the rest on a fresh one.
+      this.session = null
+      await this.killSession(session)
+      if (current !== null) {
+        this.entries.delete(current.partId)
+        quarantined.push({ partId: current.partId, reason: "it could not be restored into the host" })
+      }
+      pending = [...this.entries.values()]
+    }
+
+    // Nothing could be restored safely: fail closed for whatever is left.
+    for (const entry of pending) {
+      this.entries.delete(entry.partId)
+      quarantined.push({ partId: entry.partId, reason: "the host could not be restored" })
+    }
+    const session = this.session
+    this.session = null
+    if (session !== null) await this.killSession(session)
+  }
+}
+
+/** The sandboxed host for one room. Nothing is spawned until a part is loaded. */
+export const makeSandboxHost = (options: SandboxHostOptions): Effect.Effect<PartHost> =>
+  Effect.sync(() => new SandboxedHost(options))

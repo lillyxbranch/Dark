@@ -111,8 +111,11 @@ Vigil grows only by ordering parts of three kinds: `sense`, `actuator`, or `prom
 3. **Savant single-file codegen + self-repair:** generates one self-contained `index.ts` importing only `"dark/parts"` (and `"effect"` if needed), with up to 2 verification-guided repair retries.
 4. **Isolated verification (`verify.ts`):**
    - Static sandbox check (`checkPartSource`): single file, **24 KB** max, strict import allowlist (no relative `./` imports), no dynamic `import()`, no escape/network/timer globals (`Bun`, `Deno`, `process`, `globalThis`, `fetch`, `eval`, `Function`, `Worker`, `require`, `setInterval`, `setTimeout`, etc.), and no unbounded loops (`while (true)`, `for (;;)`).
-   - Short-lived isolated `bun -e` subprocess with empty `env: {}` and a **5s** hard timeout that imports the part via the `dark/parts` SDK plugin and validates its exported shape.
+   - The same sandboxed part host the room runs it in (see **Part host** below), with a **5s** load timeout: the module is evaluated in isolation and its exported shape validated before delivery.
 5. **Atomic delivery:** writes `world/rooms/<id>/inventory/<part_id>/{index.ts, part.json}` (with sha256 `source_hash`) and updates `.status.json`. Vigil sees only diegetic status labels (`pending`, `preparing`, `delivered`, `unavailable`, `cancelled`).
+
+### Part host (`src/vigil/body/parts/host.ts`, `sandbox-host.ts`, `host-worker.ts`)
+Every part's code is evaluated and run in a host, never in Dark's process. The production host is one Bun subprocess per room inside `bwrap`: empty environment, read-only root, private tmpfs, no network namespace, its own process group, address-space/CPU/file-size/process rlimits, and the room's inventory mounted read-only. Dark and the host speak framed JSON-RPC over dedicated descriptors (never stdout); Dark keeps only proxies - actuator tools, sense emissions, async section renders. If the host hangs or dies, Dark kills the process group, quarantines the part that was running, restarts the host and restores the others. Without `bwrap`, parts do not load (fail closed) and the room only sees *"Nothing new can be worn right now."*
 
 ### Runtime guardrails (`src/vigil/body/parts/sandbox.ts`)
 - **3s** per-call timeout on actuator tools.

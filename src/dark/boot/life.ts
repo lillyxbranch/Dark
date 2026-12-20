@@ -33,8 +33,10 @@ import {
   storedParts,
   type LoadedPart,
   type PartsBody,
-  type PromptSectionPart,
 } from "../../vigil/body/parts/loader"
+import type { PartHost } from "../../vigil/body/parts/host"
+import { makeSandboxHost } from "../../vigil/body/parts/sandbox-host"
+import type { SectionPart } from "../../vigil/mind/tick/working-memory"
 import type { EventLog } from "../logging/event-log"
 import type { Memory, Thread } from "../../vigil/mind/memory/store/memory"
 import { SAVANT_TICK_MAX_TOKENS } from "../../providers/subq/config"
@@ -98,6 +100,11 @@ export interface LifeOptions {
   readonly hub?: ChatHub
   /** Identity this room joins the chat under; defaults to `"Vigil"`. */
   readonly chatName?: string
+  /**
+   * The isolate that evaluates parts; defaults to the sandboxed host.
+   * Tests inject the in-process fake.
+   */
+  readonly host?: PartHost
 }
 
 /**
@@ -231,9 +238,8 @@ export const startLife = (options: LifeOptions): Effect.Effect<void, never, Scop
     const computer = machine.computer
     const availability = availabilityOf(computer)
 
-    const partSections = yield* Ref.make<readonly PromptSectionPart[]>([])
+    const partSections = yield* Ref.make<readonly SectionPart[]>([])
     const partScope = yield* Scope.make("sequential")
-    yield* Effect.addFinalizer(() => Scope.close(partScope, Exit.void))
     const partScopes = new Map<string, Scope.Closeable>()
 
     const registerPart = (loaded: LoadedPart): Effect.Effect<void> =>
@@ -268,8 +274,15 @@ export const startLife = (options: LifeOptions): Effect.Effect<void, never, Scop
           return
         }
         if (part.kind === "prompt-section") {
+          // The section's text is rendered by the host at tick start, not here:
+          // a hosted part is never entered synchronously from Dark.
+          const section: SectionPart = {
+            key: part.key,
+            order: part.order,
+            render: (state) => host.render(loaded.record.partId, state),
+          }
           yield* Ref.update(partSections, (sections) =>
-            [...sections.filter((section) => section.key !== part.key), part].sort((a, b) => a.order - b.order),
+            [...sections.filter((entry) => entry.key !== part.key), section].sort((a, b) => a.order - b.order),
           )
           return
         }
@@ -313,9 +326,36 @@ export const startLife = (options: LifeOptions): Effect.Effect<void, never, Scop
         }
       })
 
+    // The isolate that evaluates parts. Its own misfortunes are reported on a
+    // queue and handled by the body, never from inside the host: a quarantine
+    // has to go through the loader that knows what was attached.
+    const quarantined = yield* Queue.unbounded<{ readonly partId: string; readonly reason: string }>()
+    const inventoryDir = join(options.worldDir, "rooms", options.roomId, "inventory")
+    const host =
+      options.host ??
+      (yield* makeSandboxHost({
+        inventoryDir,
+        onQuarantine: (partId, reason) => Queue.offerUnsafe(quarantined, { partId, reason }),
+        onLog: (event) => log.emit({ type: "vigil.part.host", source: "vigil", data: { ...event } }),
+      }))
+    // Shutdown order: the parts stop before the host they run in goes away.
+    yield* Effect.addFinalizer(() => Effect.flatMap(Scope.close(partScope, Exit.void), () => host.close))
+    yield* Stream.fromQueue(quarantined).pipe(
+      Stream.runForEach(({ partId, reason }) =>
+        Effect.gen(function* () {
+          log.emit({ type: "vigil.part.quarantined", source: "vigil", data: { part: partId, reason } })
+          if (loader !== undefined) {
+            yield* loader.deactivate(partId, new Date().toISOString()).pipe(Effect.asVoid)
+          }
+        }),
+      ),
+      Effect.forkScoped,
+    )
+
     loader = makePartLoader({
-      source: filePartSource(join(options.worldDir, "rooms", options.roomId, "inventory")),
+      source: filePartSource(inventoryDir),
       registry,
+      host,
       onError: (partId, message) =>
         log.emit({ type: "vigil.part.failed", source: "vigil", data: { part: partId, message } }),
       hooks: {
