@@ -1,6 +1,6 @@
 import { afterEach, describe, expect, test } from "bun:test"
 import { Deferred, Effect, Fiber } from "effect"
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync } from "node:fs"
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync, type FSWatcher } from "node:fs"
 import { tmpdir } from "node:os"
 import { join } from "node:path"
 import { fileAmazonWorld, type OrderFile } from "../../src/vigil/body/computer/apps/amazon"
@@ -8,7 +8,8 @@ import { filePartSource, inMemoryParts, makePartLoader, sourceHash } from "../..
 import { inProcessHost } from "../../src/vigil/body/parts/host"
 import { processOrder, stagePart, type AmazonEvent, type ProcessResult } from "../../src/dark/services/amazon/build"
 import { judgeAdmissibility, VAGUE_UNAVAILABLE_NOTES } from "../../src/dark/services/amazon/admissibility"
-import { sweepWorldOrders } from "../../src/dark/services/amazon/watch"
+import { sweepWorldOrders, watchAmazon } from "../../src/dark/services/amazon/watch"
+import type { WatchFactory } from "../../src/shared/watch"
 
 const dirs: string[] = []
 afterEach(() => {
@@ -506,6 +507,56 @@ for (let i = 0; i < 40; i++) {
     expect(written.id).toBe("ord_race")
     expect(written.purpose).toMatch(/^p{32768}\|writer=[12]\|\d+$/)
     expect(readdirSync(ordersDir).filter((name) => name.endsWith(".tmp"))).toEqual([])
+  })
+})
+
+describe("dark amazon service: watching accelerates, polling guarantees", () => {
+  /** Fulfill an order written after the watch loop is already running. */
+  const fulfillWhileWatching = (room: ReturnType<typeof scratchRoom>, watch: WatchFactory) =>
+    Effect.scoped(
+      Effect.gen(function* () {
+        const delivered = Deferred.makeUnsafe<void>()
+        yield* watchAmazon({
+          worldDir: room.worldDir,
+          pollEvery: 25,
+          watch,
+          generate: () => Effect.succeed(PROMPT_SECTION_SOURCE),
+          onEvent: (event) => {
+            if (event.type === "amazon.delivered") Deferred.doneUnsafe(delivered, Effect.void)
+          },
+        }).pipe(Effect.forkScoped)
+        // The first sweep passes with nothing to do; then the order arrives.
+        yield* Effect.sleep(10)
+        yield* Effect.sync(() => room.amazon.writeOrder(makeOrder({ id: "ord_polled" })))
+        return yield* Deferred.await(delivered).pipe(
+          Effect.as(true),
+          Effect.raceFirst(Effect.sleep(2_000).pipe(Effect.as(false))),
+        )
+      }),
+    )
+
+  test("with a watcher that never fires, orders are still fulfilled within one poll", async () => {
+    const room = scratchRoom()
+    const watched: { readonly directory: string; readonly args: number }[] = []
+    const watch: WatchFactory = (...args) => {
+      watched.push({ directory: args[0]!, args: args.length })
+      return { close: () => {}, on: () => {} } as unknown as FSWatcher
+    }
+
+    expect(await Effect.runPromise(fulfillWhileWatching(room, watch))).toBe(true)
+    expect(room.amazon.listOrders()[0]?.status?.status).toBe("delivered")
+    // One watcher per room's orders directory, never a recursive watch of the root.
+    expect(watched).toEqual([{ directory: join(room.worldDir, "rooms", "room-01", "orders"), args: 2 }])
+  })
+
+  test("when the platform refuses to watch, orders are still fulfilled by polling", async () => {
+    const room = scratchRoom()
+    const watch: WatchFactory = () => {
+      throw new Error("fs.watch is unavailable on this platform")
+    }
+
+    expect(await Effect.runPromise(fulfillWhileWatching(room, watch))).toBe(true)
+    expect(room.amazon.listOrders()[0]?.status?.status).toBe("delivered")
   })
 })
 
