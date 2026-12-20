@@ -174,6 +174,9 @@ export const nightly = (ports: SleepPorts): Effect.Effect<NightlyReport, unknown
     }
 
     const linkReport = yield* autoLinkWithSnap(ports.memory, ports.judgeLinks)
+    // The night's writes are done: fold the WAL back into the database file so
+    // a long life does not leave a growing journal behind.
+    ports.memory.checkpoint()
     return {
       days,
       notes,
