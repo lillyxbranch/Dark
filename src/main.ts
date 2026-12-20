@@ -1,5 +1,5 @@
-import { operatorNotes, room } from "./runner/configure"
-import { runRoom } from "./runner/run"
+import { operatorNotes, room } from "./runtime/cli/configure"
+import { runRoom } from "./runtime/room/run"
 
 /**
  * The room entrypoint: `bun run vigil` (or the compiled binary).

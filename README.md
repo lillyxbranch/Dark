@@ -22,20 +22,28 @@ sessions (the `bun-docs` MCP server). Vigil never reads it.
 
 ```
 src/
-  main.ts            entrypoint: configure the room, then live until interrupted
-  runner/            the room process: argv/env, world and data volumes, capacity, signals
-  harness/           the harness itself: one room's life wired together, and its computer
-  brain/             the tick harness: senses, attention, drives, working memory, the bounded turn,
-                     heartbeat, survival bookkeeping, and the goals/journal/self tools' seam
-  computer/          the room's computer: apps (calculator, chat, notes, Amazon), limits, parts
-  world/             the world volume: the chat bus and the order-status feed
-  memory/            the mind: SQLite journal, notes, threads, day pages and recall
-  models/            the SubQ clients: Savant for ticks, Snap for judgments, constants pinned
-  self/              identity card, the append-only self-model and its tool
-  sleep/             the "sleep" work: day pages, extraction, decay, rehearsal and the cron
-  logging/           the single event stream: JSONL + readable tail renderings
-  shared/            the small helpers every layer shares (text, defensive readers)
-test/                hermetic tests: no network, no real model calls
+  main.ts                 entrypoint: configure the room, then live until interrupted
+  mind/
+    tick/                 natural conscious turns, autonomic post-tick filing, working memory
+    rhythm/               brainstem: local/world clocks, breathing, heartbeat, restart survival
+    limbic/               felt drives and attention focus
+    perception/           senses and bounded inbox
+    subconscious/         Snap decision judgments, rubrics and deterministic heuristics
+    identity/             birth perception card and append-only self-model
+    memory/               SQLite mind: store/ (schema, rows, state, facade) + retrieval/ (embedding, ranking, recall)
+    sleep/                consolidation, decay, rehearsal, reflection and cron safety net
+  body/
+    computer/             the room's computer, limits and apps (calculator, chat, notes, Amazon)
+    parts/                part loader, import allowlist and the runtime dark/parts SDK
+  world/                  the world volume: chat bus and instant/lossless order-status watcher
+  providers/subq/         direct SubQ HTTP clients: Savant (ticks/filing/sleep) and Snap (decisions)
+  runtime/
+    cli/                  argv/env option parsing and room configuration
+    room/                 room volume layout and process runner
+    harness/              room life wiring, computer assembly and consolidation controller
+    logging/              structured JSONL + readable terminal event blocks
+  shared/                 pure cross-layer helpers (defensive JSON/type readers, text)
+test/                     hermetic tests mirrored under mind/, body/, world/, providers/, runtime/
 ```
 
 ## Running a room

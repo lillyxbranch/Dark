@@ -1,0 +1,106 @@
+import { expect, test } from "bun:test"
+import { Effect, Exit, Scope } from "effect"
+import { mkdtempSync, rmSync } from "node:fs"
+import { tmpdir } from "node:os"
+import { join } from "node:path"
+import { enqueueOperatorNotes, startLife } from "../../src/runtime/harness/life"
+import type { VigilEvent } from "../../src/runtime/logging/event"
+import { makeEventLog } from "../../src/runtime/logging/event-log"
+import { makeMemory } from "../../src/mind/memory/store/memory"
+import type { Savant } from "../../src/providers/subq/savant"
+import type { Cron } from "../../src/mind/sleep/schedule"
+import { NOW } from "../support/fixtures"
+import { scriptedModel } from "../support/ports"
+import { memorySink } from "../support/sinks"
+
+test("operator notes become durable inbox inputs, not a conversation", () => {
+  const memory = makeMemory()
+
+  expect(enqueueOperatorNotes(memory, ["the lamp arrived", "water the plant"])).toBe(2)
+  expect(memory.pendingInbox().map((entry) => ({ item: entry.item, source: entry.source }))).toEqual([
+    { item: "the lamp arrived", source: "operator" },
+    { item: "water the plant", source: "operator" },
+  ])
+  // No notes, nothing queued.
+  expect(enqueueOperatorNotes(memory, [])).toBe(0)
+  expect(memory.pendingInbox()).toHaveLength(2)
+})
+
+test(
+  "starts a room's life: boots, wakes, lives one tick, schedules sleep and shuts down",
+  async () => {
+    const jsonl = memorySink()
+    const log = makeEventLog({ jsonl, tail: memorySink() })
+    const memory = makeMemory({ now: () => NOW })
+    const world = mkdtempSync(join(tmpdir(), "dark-harness-"))
+    const specs: string[] = []
+    const cron: Cron = {
+      schedule: (spec) => {
+        specs.push(spec)
+        return { stop: () => {} }
+      },
+    }
+    const model = scriptedModel({ text: "I woke up and noticed the lamp arrived. I want to know my room." })
+    const savant: Savant = {
+      ...model,
+      generate: () =>
+        Effect.succeed(
+          JSON.stringify({
+            episode: "I woke up and noticed the lamp arrived.",
+            linger: "Explore the room next.",
+            openLoops: { add: [{ title: "know my room", summary: "explore" }], complete: [], abandon: [] },
+            focus: "know my room",
+          }),
+        ),
+    }
+
+    try {
+      await Effect.runPromise(
+        Effect.gen(function* () {
+          const scope = yield* Scope.make()
+          yield* startLife({
+            log,
+            memory,
+            roomId: "room-test",
+            worldDir: world,
+            notes: ["the lamp arrived"],
+            model: savant,
+            decide: () => Effect.succeed([]),
+            cron,
+          }).pipe(Scope.provide(scope))
+
+          const deadline = Date.now() + 60_000
+          while (!jsonl.text().includes('"type":"vigil.tick"')) {
+            if (Date.now() > deadline) throw new Error(`the room never lived:\n${jsonl.text()}`)
+            yield* Effect.sleep("10 millis")
+          }
+          yield* Scope.close(scope, Exit.void)
+        }),
+      )
+    } finally {
+      rmSync(world, { recursive: true, force: true })
+    }
+
+    const events = jsonl.lines().map((line) => JSON.parse(line) as VigilEvent)
+    const types = events.map((event) => event.type)
+    for (const type of ["vigil.boot", "vigil.identity", "vigil.bootstrap", "vigil.woke", "vigil.ready", "vigil.tick"]) {
+      expect(types.filter((seen) => seen === type)).toHaveLength(1)
+    }
+    // Closing the scope ran the finalizers: the room said goodbye.
+    expect(types).toContain("vigil.shutdown")
+
+    // The operator's note was lived as an input, and the first beat of a life
+    // asks the model for high reasoning while it invents its own goals.
+    expect(model.turns[0]?.prompt).toContain("the lamp arrived")
+    expect(model.turns[0]?.reasoningEffort).toBe("high")
+
+    // The tick lived: one episode, the focus persisted, the breath saved.
+    expect(memory.unconsolidatedDays()).toHaveLength(1)
+    expect(memory.openLoops().map((thread) => thread.title)).toEqual(["know my room"])
+    expect(memory.readState("breath")).not.toBeNull()
+
+    // Sleep was put on the cron, not run tonight.
+    expect(specs).toHaveLength(4)
+  },
+  { timeout: 120_000 },
+)

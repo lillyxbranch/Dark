@@ -1,0 +1,102 @@
+import { Deferred, Effect, Ref } from "effect"
+import type { Computer } from "../../body/computer/computer"
+import { toolJsonSchema, type WorldTime } from "../../body/computer/app"
+import {
+  TickError,
+  type TickTool,
+  type TickTools,
+  type ToolCall,
+  type ToolExecute,
+  type ToolSpec,
+  type TurnAction,
+} from "./ports"
+
+/** Where the autonomic lingering thought from the last beat lives in semantic memory. */
+export const LINGER_NOTE_SUBJECT = "still on my mind"
+
+/** Everything one bounded turn's external tool surface is made of. */
+export interface TickToolsOptions {
+  /** Tool calls one turn may make. */
+  readonly maxToolCalls: number
+  /** Extra external tools beyond the computer (e.g. test fixtures). */
+  readonly extras?: readonly TickTool[]
+  /** The room's computer, if this body has one: its discovered apps are the only tools. */
+  readonly computer?: Computer
+  /** Where this beat stands, for the computer's quotas and cooldowns. */
+  readonly at?: WorldTime
+}
+
+/**
+ * The turn's external tool surface: purely the computer's discovered tools
+ * (plus any test extras). No internal brain-CRUD tools exist here.
+ */
+export const makeTickTools = (options: TickToolsOptions): Effect.Effect<TickTools> =>
+  Effect.gen(function* () {
+    const aborted = yield* Deferred.make<TickError>()
+    const calls = yield* Ref.make(0)
+    const actions = yield* Ref.make<readonly TurnAction[]>([])
+    const extras = options.extras ?? []
+
+    const currentSpecs = (): readonly ToolSpec[] => [
+      ...extras.map((tool) => tool.spec),
+      ...(options.computer?.tools() ?? []).map((tool) => ({
+        name: tool.name,
+        description: tool.description,
+        parameters: toolJsonSchema(tool.fields),
+      })),
+    ]
+
+    const record = (name: string, result: string): Effect.Effect<void> =>
+      Ref.update(actions, (prev) => [...prev, { name, result }])
+
+    const execute: ToolExecute = (call: ToolCall) =>
+      Effect.gen(function* () {
+        const count = yield* Ref.updateAndGet(calls, (made) => made + 1)
+        if (count > options.maxToolCalls) {
+          const error = new TickError({
+            reason: "budget",
+            message: `This turn is capped at ${options.maxToolCalls} tool calls.`,
+          })
+          yield* Deferred.succeed(aborted, error)
+          return yield* error
+        }
+        const extra = extras.find((tool) => tool.spec.name === call.name)
+        if (extra !== undefined) {
+          const outcome = yield* extra.execute(call)
+          yield* record(call.name, outcome.content ?? (outcome.output === undefined ? "Done." : JSON.stringify(outcome.output)))
+          return outcome
+        }
+        const computer = options.computer
+        if (computer === undefined || !computer.tools().some((tool) => tool.name === call.name)) {
+          return yield* new TickError({
+            reason: "unknown-tool",
+            message: `There is no tool named "${call.name}".`,
+          })
+        }
+        const outcome = yield* computer
+          .invoke(call, {
+            at: options.at ?? { beat: 0, day: "1970-01-01", wall: new Date(0).toISOString() },
+            ...(call.cancel === undefined ? {} : { cancel: call.cancel }),
+            ...(call.progress === undefined ? {} : { progress: call.progress }),
+          })
+          .pipe(
+            Effect.mapError((error) =>
+              error.reason === "cancelled"
+                ? new TickError({ reason: "cancelled", message: error.message })
+                : new TickError({ reason: "unknown-tool", message: error.message }),
+            ),
+          )
+        yield* record(call.name, outcome.content)
+        return outcome
+      })
+
+    return {
+      get specs() {
+        return currentSpecs()
+      },
+      execute,
+      aborted,
+      calls: Ref.get(calls),
+      actions: Ref.get(actions),
+    }
+  })

@@ -11,7 +11,10 @@
     "noImplicitOverride": true,
     "verbatimModuleSyntax": true,
     "skipLibCheck": true,
-    "forceConsistentCasingInFileNames": true
+    "forceConsistentCasingInFileNames": true,
+    "paths": {
+      "dark/parts": ["./src/body/parts/sdk.ts"]
+    }
   },
   "include": ["src", "test"]
 }

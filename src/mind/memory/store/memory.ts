@@ -1,0 +1,343 @@
+import { encodeEmbedding } from "../retrieval/embedding"
+import { makeRecallStore } from "../retrieval/recall"
+import {
+  type DayRow,
+  type EpisodeRow,
+  type NoteRow,
+  type ThreadRow,
+  parseMemoryId,
+  toDayPage,
+  toEpisode,
+  toFtsQuery,
+  toNote,
+  toThread,
+} from "./rows"
+import { openMemoryDatabase } from "./schema"
+import { makeStateStore } from "./state"
+import { clamp } from "../../../shared/text"
+import type { Memory, MemoryOptions } from "../types"
+
+export * from "../types"
+export { parseMemoryId, toFtsQuery }
+
+export const makeMemory = (options: MemoryOptions = {}): Memory => {
+  const db = openMemoryDatabase(options.filename ?? ":memory:")
+  const now = options.now ?? (() => new Date())
+  const embed = options.embedder?.embed ?? options.embed
+
+  const insertEpisode = db.prepare(`
+    INSERT INTO episodes (ts, day, kind, summary, detail, embedding, importance, valence, strength, last_access, work_key)
+    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+    RETURNING id
+  `)
+  const episodeByWork = db.prepare(`SELECT * FROM episodes WHERE work_key = ?`)
+  const getEpisode = db.prepare(`SELECT * FROM episodes WHERE id = ?`)
+  const searchEpisodes = db.prepare(`
+    SELECT e.* FROM episodes_fts f JOIN episodes e ON e.id = f.rowid
+    WHERE episodes_fts MATCH ?
+    ORDER BY bm25(episodes_fts)
+    LIMIT ?
+  `)
+  const insertNote = db.prepare(`
+    INSERT INTO notes (created, updated, kind, subject, text, embedding, strength, valid_from, source_ids, last_access)
+    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+    RETURNING id
+  `)
+  const getNote = db.prepare(`SELECT * FROM notes WHERE id = ?`)
+  const findCurrentNote = db.prepare(`
+    SELECT * FROM notes WHERE kind = ? AND subject = ? AND valid_to IS NULL ORDER BY id DESC LIMIT 1
+  `)
+  const closeNote = db.prepare(`UPDATE notes SET valid_to = ?, updated = ? WHERE id = ?`)
+  const insertLink = db.prepare(`INSERT OR IGNORE INTO links (from_id, to_id, rel, created) VALUES (?, ?, ?, ?)`)
+  const searchNotes = db.prepare(`
+    SELECT n.* FROM notes_fts f JOIN notes n ON n.id = f.rowid
+    WHERE notes_fts MATCH ? AND n.valid_to IS NULL AND n.archived_at IS NULL
+    ORDER BY bm25(notes_fts)
+    LIMIT ?
+  `)
+  const notesBySubject = db.prepare(`SELECT * FROM notes WHERE subject = ? ORDER BY id DESC`)
+  const linksAboutSubject = db.prepare(`
+    SELECT from_id, to_id, rel FROM links
+    WHERE from_id IN (SELECT 'note:' || id FROM notes WHERE subject = ?)
+       OR to_id IN (SELECT 'note:' || id FROM notes WHERE subject = ?)
+    ORDER BY from_id, to_id, rel
+  `)
+  // Strengthening with diminishing returns: each touch gains a smaller share
+  // of what is left to gain, and harder-won strength makes decay slower.
+  const touchEpisode = db.prepare(`
+    UPDATE episodes
+    SET access_count = access_count + 1, last_access = ?,
+        strength = strength + (1 - strength) / (2 + access_count)
+    WHERE id = ? RETURNING *
+  `)
+  const touchNote = db.prepare(`
+    UPDATE notes
+    SET access_count = access_count + 1, last_access = ?,
+        strength = strength + (1 - strength) / (2 + access_count),
+        archived_at = NULL
+    WHERE id = ? RETURNING *
+  `)
+  const insertThread = db.prepare(`
+    INSERT INTO threads (title, status, summary, created, last_touched)
+    VALUES (?, 'open', ?, ?, ?)
+    RETURNING *
+  `)
+  const updateThreadStmt = db.prepare(`
+    UPDATE threads
+    SET title = COALESCE(?, title), summary = COALESCE(?, summary),
+        status = COALESCE(?, status), last_touched = ?
+    WHERE id = ? RETURNING *
+  `)
+  const touchThread = db.prepare(`UPDATE threads SET last_touched = ? WHERE id = ? RETURNING *`)
+  const openThreads = db.prepare(`SELECT * FROM threads WHERE status = 'open' ORDER BY last_touched DESC, id DESC`)
+  // Writing an episode counts it into its day, creating the day on first sight.
+  const bumpDay = db.prepare(`
+    INSERT INTO days (day, episode_count) VALUES (?, 1)
+    ON CONFLICT(day) DO UPDATE SET episode_count = episode_count + 1
+  `)
+  const writeDay = db.prepare(`
+    INSERT INTO days (day, page, episode_count, consolidated_at)
+    VALUES (?, ?, (SELECT COUNT(*) FROM episodes WHERE day = ?), ?)
+    ON CONFLICT(day) DO UPDATE SET page = excluded.page,
+      episode_count = excluded.episode_count, consolidated_at = excluded.consolidated_at
+  `)
+  const getDay = db.prepare(`SELECT * FROM days WHERE day = ?`)
+  const pendingDaysStmt = db.prepare(`
+    SELECT day FROM days d
+    WHERE d.page IS NULL
+       OR d.consolidated_at < (SELECT MAX(e.ts) FROM episodes e WHERE e.day = d.day)
+    ORDER BY d.day
+  `)
+  const episodesOfDayStmt = db.prepare(`SELECT * FROM episodes WHERE day = ? ORDER BY id`)
+  const allDayPagesStmt = db.prepare(`SELECT * FROM days WHERE page IS NOT NULL ORDER BY day`)
+  const undistilledStmt = db.prepare(`SELECT * FROM episodes WHERE distilled_at IS NULL ORDER BY id LIMIT ?`)
+  const markDistilledStmt = db.prepare(
+    `UPDATE episodes SET distilled_at = ? WHERE id = ? AND distilled_at IS NULL`,
+  )
+  const compressStmt = db.prepare(`
+    UPDATE episodes SET gist = ?, compressed_at = ?
+    WHERE id = ? AND compressed_at IS NULL RETURNING *
+  `)
+  const archiveStmt = db.prepare(`
+    UPDATE notes SET archived_at = ? WHERE id = ? AND archived_at IS NULL RETURNING *
+  `)
+  const currentNotesStmt = db.prepare(
+    `SELECT * FROM notes WHERE valid_to IS NULL AND archived_at IS NULL ORDER BY id`,
+  )
+  const recentEpisodesStmt = db.prepare(`SELECT * FROM episodes ORDER BY id DESC LIMIT ?`)
+  const activeContradictionsStmt = db.prepare(`
+    SELECT from_id, to_id FROM links
+    WHERE rel = 'contradicts'
+    ORDER BY created DESC, from_id, to_id
+  `)
+
+  const recallStore = makeRecallStore({ db, now, embed, searchEpisodes, searchNotes })
+  const stateStore = makeStateStore(db, now)
+
+  return {
+    writeEpisode: (input) => {
+      // A retried piece of work finds its first episode and writes nothing new.
+      if (input.workKey !== undefined) {
+        const existing = episodeByWork.get(input.workKey) as EpisodeRow | null
+        if (existing !== null) return toEpisode(existing)
+      }
+      const ts = input.ts ?? now().toISOString()
+      const day = input.day ?? ts.slice(0, 10)
+      const importance = clamp(input.importance ?? 5, 1, 10)
+      const valence = clamp(input.valence ?? 0, -1, 1)
+      const embedding =
+        input.embedding ??
+        embed?.([input.summary, input.detail ?? ""].join("\n").trim())
+      const inserted = db.transaction(() => {
+        const row = insertEpisode.get(
+          ts,
+          day,
+          input.kind ?? "journal",
+          input.summary,
+          input.detail ?? "",
+          embedding === undefined ? null : encodeEmbedding(embedding),
+          importance,
+          valence,
+          importance / 10,
+          ts,
+          input.workKey ?? null,
+        ) as { id: number }
+        bumpDay.run(day)
+        return row
+      })()
+      return toEpisode(getEpisode.get(inserted.id) as EpisodeRow)
+    },
+
+    writeNote: (input) => {
+      const at = now().toISOString()
+      const current = findCurrentNote.get(input.kind, input.subject) as NoteRow | null
+      if (current !== null && current.text === input.text) return toNote(current)
+
+      const strength = clamp(input.strength ?? 0.5, 0, 1)
+      const embedding = input.embedding ?? embed?.(input.text)
+      const id = db.transaction(() => {
+        if (current !== null) closeNote.run(at, at, current.id)
+        const inserted = insertNote.get(
+          at,
+          at,
+          input.kind,
+          input.subject,
+          input.text,
+          embedding === undefined ? null : encodeEmbedding(embedding),
+          strength,
+          at,
+          JSON.stringify(input.sourceIds ?? []),
+          at,
+        ) as { id: number }
+        if (current !== null) insertLink.run(`note:${current.id}`, `note:${inserted.id}`, "supersedes", at)
+        return inserted.id
+      })()
+      return toNote(getNote.get(id) as NoteRow)
+    },
+
+    rememberAbout: (entity) => {
+      const notes = (notesBySubject.all(entity) as NoteRow[]).map(toNote)
+      const match = toFtsQuery(entity)
+      const episodes = match === null ? [] : (searchEpisodes.all(match, 10) as EpisodeRow[]).map(toEpisode)
+      const links = (linksAboutSubject.all(entity, entity) as { from_id: string; to_id: string; rel: string }[]).map(
+        (row) => ({ from: row.from_id, to: row.to_id, rel: row.rel }),
+      )
+      return {
+        entity,
+        current: notes.filter((note) => note.validTo === null),
+        history: notes.filter((note) => note.validTo !== null),
+        episodes,
+        links,
+      }
+    },
+
+    recall: recallStore.recall,
+    fadingMemories: recallStore.fadingMemories,
+
+    touch: (id) => {
+      const parsed = parseMemoryId(id)
+      if (parsed === null) return null
+      const at = now().toISOString()
+      if (parsed.type === "episode") {
+        const row = touchEpisode.get(at, parsed.rowId) as EpisodeRow | null
+        return row === null ? null : toEpisode(row)
+      }
+      if (parsed.type === "thread") {
+        const row = touchThread.get(at, parsed.rowId) as ThreadRow | null
+        return row === null ? null : toThread(row)
+      }
+      const row = touchNote.get(at, parsed.rowId) as NoteRow | null
+      return row === null ? null : toNote(row)
+    },
+
+    openThread: (input) => {
+      const at = now().toISOString()
+      return toThread(insertThread.get(input.title, input.summary ?? "", at, at) as ThreadRow)
+    },
+
+    updateThread: (id, patch) => {
+      const parsed = parseMemoryId(id)
+      if (parsed === null || parsed.type !== "thread") return null
+      const row = updateThreadStmt.get(
+        patch.title ?? null,
+        patch.summary ?? null,
+        patch.status ?? null,
+        now().toISOString(),
+        parsed.rowId,
+      ) as ThreadRow | null
+      return row === null ? null : toThread(row)
+    },
+
+    openLoops: () => (openThreads.all() as ThreadRow[]).map(toThread),
+
+    dayPage: (day) => {
+      const row = getDay.get(day) as DayRow | null
+      return row === null ? null : toDayPage(row)
+    },
+
+    writeDayPage: (input) => {
+      const at = now().toISOString()
+      writeDay.run(input.day, input.page, input.day, at)
+      return toDayPage(getDay.get(input.day) as DayRow)
+    },
+
+    link: (from, to, rel) => {
+      insertLink.run(from, to, rel, now().toISOString())
+      return { from, to, rel }
+    },
+
+    unconsolidatedDays: () => (pendingDaysStmt.all() as { day: string }[]).map((row) => row.day),
+
+    episodesOfDay: (day) => (episodesOfDayStmt.all(day) as EpisodeRow[]).map(toEpisode),
+
+    dayPages: () => (allDayPagesStmt.all() as DayRow[]).map(toDayPage),
+
+    undistilledEpisodes: (limit) =>
+      limit <= 0 ? [] : (undistilledStmt.all(limit) as EpisodeRow[]).map(toEpisode),
+
+    markDistilled: (ids) => {
+      const at = now().toISOString()
+      let changed = 0
+      for (const id of ids) {
+        const parsed = parseMemoryId(id)
+        if (parsed === null || parsed.type !== "episode") continue
+        changed += markDistilledStmt.run(at, parsed.rowId).changes
+      }
+      return changed
+    },
+
+    compressEpisode: (id, gist) => {
+      const parsed = parseMemoryId(id)
+      if (parsed === null || parsed.type !== "episode") return null
+      const row = compressStmt.get(gist, now().toISOString(), parsed.rowId) as EpisodeRow | null
+      if (row !== null) return toEpisode(row)
+      // Already compressed (or never existed): hand back what is there.
+      const existing = getEpisode.get(parsed.rowId) as EpisodeRow | null
+      return existing === null ? null : toEpisode(existing)
+    },
+
+    archiveNote: (id) => {
+      const parsed = parseMemoryId(id)
+      if (parsed === null || parsed.type !== "note") return null
+      const row = archiveStmt.get(now().toISOString(), parsed.rowId) as NoteRow | null
+      if (row !== null) return toNote(row)
+      const existing = getNote.get(parsed.rowId) as NoteRow | null
+      return existing === null ? null : toNote(existing)
+    },
+
+    currentNotes: () => (currentNotesStmt.all() as NoteRow[]).map(toNote),
+
+    contradictions: (limit = 3) => {
+      if (limit <= 0) return []
+      const rows = activeContradictionsStmt.all() as { from_id: string; to_id: string }[]
+      const active: { from: ReturnType<typeof toNote>; to: ReturnType<typeof toNote> }[] = []
+      for (const row of rows) {
+        if (active.length >= limit) break
+        const fromId = parseMemoryId(row.from_id)
+        const toId = parseMemoryId(row.to_id)
+        if (fromId?.type !== "note" || toId?.type !== "note") continue
+        const from = getNote.get(fromId.rowId) as NoteRow | null
+        const to = getNote.get(toId.rowId) as NoteRow | null
+        if (
+          from === null ||
+          to === null ||
+          from.valid_to !== null ||
+          from.archived_at !== null ||
+          to.valid_to !== null ||
+          to.archived_at !== null
+        ) {
+          continue
+        }
+        active.push({ from: toNote(from), to: toNote(to) })
+      }
+      return active
+    },
+
+    recentEpisodes: (limit = 5) =>
+      limit <= 0 ? [] : (recentEpisodesStmt.all(limit) as EpisodeRow[]).map(toEpisode),
+
+    ...stateStore,
+
+    close: () => db.close(),
+  }
+}

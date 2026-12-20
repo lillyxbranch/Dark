@@ -1,4 +1,6 @@
 import { Effect, Queue, Stream } from "effect"
+import { existsSync, watch, type FSWatcher } from "node:fs"
+import { readJsonState } from "../shared/read"
 
 /**
  * Every status an order can carry, as the builder writes them.
@@ -109,33 +111,92 @@ export interface OrderStatusSource {
   readonly listOrders: () => readonly WatchedOrder[]
 }
 
+export const ORDERS_NOTIFIED_STATE_KEY = "orders.notified"
+
 export interface OrderStatusWatchOptions {
   readonly source: OrderStatusSource
   readonly feed: OrderStatusFeed
-  /** How often status files are read; defaults to a few seconds. */
+  /** How often status files are scanned as a fallback; defaults to 5s. */
   readonly pollEvery?: number
+  /** Optional directory to watch with `fs.watch` for instant status updates. */
+  readonly watchDir?: string
+  /**
+   * Optional delivery gate (e.g. amazon open + notifications on). When false,
+   * unseen status changes stay pending instead of being dropped, so enabling
+   * notifications later immediately replays missed updates.
+   */
+  readonly canDeliver?: () => Effect.Effect<boolean>
+  /** Optional durable store for `lastNotifiedStatus` across restarts. */
+  readonly store?: {
+    readonly readState: (key: string) => string | null
+    readonly writeState: (key: string, value: string) => void
+  }
+}
+
+const loadSeen = (store?: OrderStatusWatchOptions["store"]): Map<string, OrderStatusName> => {
+  if (store === undefined) return new Map()
+  const parsed = readJsonState(store, ORDERS_NOTIFIED_STATE_KEY)
+  if (parsed === null) return new Map()
+  const entries = Object.entries(parsed).filter(
+    (entry): entry is [string, OrderStatusName] =>
+      typeof entry[1] === "string" && (ORDER_STATUSES as readonly string[]).includes(entry[1]),
+  )
+  return new Map(entries)
+}
+
+const saveSeen = (store: OrderStatusWatchOptions["store"], seen: ReadonlyMap<string, OrderStatusName>): void => {
+  store?.writeState(ORDERS_NOTIFIED_STATE_KEY, JSON.stringify(Object.fromEntries(seen.entries())))
 }
 
 /**
- * The producer the feed was missing: poll the order files and publish every
- * status change. The first poll announces what is already there - an order
- * answered while I was down is still news - and later polls only the moves.
- *
- * Polling is the v0.1 way of watching files; a shared world service can push
- * into the same feed later without the sense changing.
+ * Watch order files and publish every status change. Uses `fs.watch` signaling
+ * a race-free `Queue.dropping(1)` when a directory is provided (falling back
+ * to periodic scans) and never advances `seen` while `canDeliver` is false, so
+ * notifications turned on later receive every update that arrived while off.
  */
 export const watchOrderStatus = (
   options: OrderStatusWatchOptions,
 ): Effect.Effect<never> =>
   Effect.gen(function* () {
-    let seen = new Map<string, OrderStatusName>()
+    let seen = loadSeen(options.store)
+    const signal = yield* Queue.dropping<void>(1)
+
+    let watcher: FSWatcher | undefined
+    const ensureWatcher = () => {
+      if (watcher !== undefined || options.watchDir === undefined || !existsSync(options.watchDir)) return
+      try {
+        watcher = watch(options.watchDir, () => {
+          Queue.offerUnsafe(signal, undefined)
+        })
+      } catch {
+        watcher = undefined
+      }
+    }
+
     yield* Effect.forever(
       Effect.gen(function* () {
-        const diff = orderStatusChanges(seen, options.source.listOrders())
-        seen = new Map(diff.seen)
-        for (const change of diff.changes) yield* options.feed.publish(change)
-        yield* Effect.sleep(options.pollEvery ?? 5_000)
+        ensureWatcher()
+        const deliverable = options.canDeliver === undefined ? true : yield* options.canDeliver()
+        if (deliverable) {
+          const diff = orderStatusChanges(seen, options.source.listOrders())
+          if (diff.changes.length > 0) {
+            seen = new Map(diff.seen)
+            saveSeen(options.store, seen)
+            for (const change of diff.changes) yield* options.feed.publish(change)
+          }
+        }
+        yield* Effect.raceFirst(
+          Effect.sleep(options.pollEvery ?? 5_000),
+          Queue.take(signal),
+        )
       }),
+    ).pipe(
+      Effect.ensuring(
+        Effect.sync(() => {
+          watcher?.close()
+          watcher = undefined
+        }),
+      ),
     )
     return yield* Effect.never
   })

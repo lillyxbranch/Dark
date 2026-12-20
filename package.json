@@ -3,6 +3,9 @@
   "version": "0.1.0",
   "private": true,
   "type": "module",
+  "exports": {
+    "./parts": "./src/body/parts/sdk.ts"
+  },
   "description": "Vigil - a continuously living autonomous agent harness.",
   "scripts": {
     "vigil": "bun run src/main.ts",

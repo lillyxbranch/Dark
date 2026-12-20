@@ -1,0 +1,433 @@
+import { Deferred, Duration, Effect } from "effect"
+import type { Episode, Note, Thread } from "../memory/store/memory"
+import { identityCard, type DriveLevels, type IdentityCard } from "../identity/card"
+import { attend, nextFocus, sharedWords } from "../limbic/attention"
+import type { BreathPace } from "../rhythm/breathing"
+import { drift, normalizeLevels, satisfactionOf, satisfy, valenceOf } from "../limbic/drives"
+import { heuristicFiling } from "./filing"
+import { TickError, type ReasoningEffort, type TickPorts, type TokenUsage, type TurnFiling } from "./ports"
+import { perceptionText, type Perception } from "../perception/senses"
+import { LINGER_NOTE_SUBJECT, makeTickTools } from "./tools"
+import {
+  MAX_RECALLS,
+  assembleWorkingMemory,
+  renderStableContext,
+  renderVolatileMoment,
+  type WorkingSection,
+} from "./working-memory"
+
+export interface TickLimits {
+  /** External tool calls one turn may make. */
+  readonly maxToolCalls: number
+  /** How long one turn may take before it is interrupted. */
+  readonly timeout: Duration.Input
+}
+
+export const defaultTickLimits: TickLimits = { maxToolCalls: 10, timeout: "10 minutes" }
+
+export interface TickInput {
+  /** Perceived inputs that woke this tick, preserving which organ sensed each. */
+  readonly inbox?: readonly Perception[]
+  /** Extra recall cues besides the inbox. */
+  readonly cues?: readonly string[]
+  /**
+   * How I feel at wake, overriding what the mind remembers (birth, tests).
+   * When omitted, the persisted drives are read and drift with the time since
+   * they were last felt.
+   */
+  readonly drives?: DriveLevels
+  /**
+   * How loud the day's energy budget makes the energy need (0 content,
+   * 1 exhausted). It can only make the need louder, never quieter.
+   */
+  readonly energy?: number
+  readonly identity?: IdentityCard
+  /**
+   * The goal I was attending to on my last beat. Attention carries it into
+   * this tick unless something more alive or a salient input takes over.
+   */
+  readonly focus?: Thread | null
+  /** How many consecutive beats the current focus has been held. */
+  readonly focusStreak?: number
+  /**
+   * What identifies this tick's work. A retried tick keeps its key, so the
+   * episode it already wrote is found instead of written a second time.
+   */
+  readonly workKey?: string
+  /** Prompt-section parts attached to my body, rendered into working memory. */
+  readonly sections?: readonly WorkingSection[]
+  /**
+   * Which try at this tick's work this is: 1 (or absent) the first, more when
+   * earlier attempts failed. The same work keeps its identity across retries.
+   */
+  readonly attempt?: number
+}
+
+/** What one tick leaves behind: its autonomic filing, at most one episode, and how I feel now. */
+export interface TickOutcome {
+  readonly filing: TurnFiling
+  readonly episode: Episode | null
+  readonly note: Note | null
+  readonly thread: Thread | null
+  /** The open loop carried into the next tick. */
+  readonly focus: Thread | null
+  readonly toolCalls: number
+  /** The drive levels after this tick's living, already persisted. */
+  readonly drives: DriveLevels
+  /** What the turn spent in tokens, when the model could measure it. */
+  readonly usage?: TokenUsage
+  /** The Savant reasoning effort chosen for this tick. */
+  readonly effort?: ReasoningEffort
+  /** Who chose the tick's effort (`snap` or `heuristic`). */
+  readonly effortSource?: "snap" | "heuristic"
+  /** The next heartbeat pace chosen by Snap (`eager`, `steady`, `quiet`). */
+  readonly pace?: BreathPace
+  /** Who scored open-thread drive relevance (`snap`, `heuristic`, or `mixed`). */
+  readonly attentionSource?: "snap" | "heuristic" | "mixed"
+  /** Who supplied the episode's valence (`snap` or `heuristic`). */
+  readonly valenceSource?: "snap" | "heuristic"
+}
+
+/**
+ * How hard this tick asks me to think, from what holds me:
+ *
+ * - `max` when I am stuck: this is a retry of work that already failed, or
+ *   something cut in that I had not accounted for;
+ * - `high` on birth or when an open loop holds me;
+ * - `low` on a routine beat with nothing in particular to attend to.
+ */
+export const reasoningEffortFor = (input: {
+  readonly focus: Thread | null
+  readonly interrupted?: boolean
+  readonly attempt?: number
+  readonly first?: boolean
+}): ReasoningEffort => {
+  if ((input.attempt ?? 1) > 1 || input.interrupted === true) return "max"
+  if (input.first === true) return "high"
+  return input.focus === null ? "low" : "high"
+}
+
+/** The waking text: first person, pure presence, never a task dispatch. */
+export const wakePrompt = (first = false): string =>
+  first ? "You wake in the dark." : "You wake."
+
+/** Find an open loop by exact id or case-insensitive title. */
+const findOpenLoop = (open: readonly Thread[], key: string): Thread | undefined => {
+  const wanted = key.trim().toLowerCase()
+  return open.find((thread) => thread.id === key || thread.title.trim().toLowerCase() === wanted)
+}
+
+/**
+ * Bind autonomic focus to an existing open loop (exact id/title, Snap choice
+ * match, or strong word overlap). Never silently spawns duplicate threads.
+ */
+const resolveFocus = (
+  memory: TickPorts["memory"],
+  subconscious: TickPorts["subconscious"],
+  focus: string,
+): Effect.Effect<Thread | null> =>
+  Effect.gen(function* () {
+    const open = memory.openLoops()
+    if (open.length === 0) return null
+    const exact = findOpenLoop(open, focus)
+    if (exact !== undefined) return (memory.touch(exact.id) as Thread | null) ?? exact
+
+    if (subconscious?.matchFocus !== undefined) {
+      const matchedId = yield* subconscious
+        .matchFocus(
+          focus,
+          open.map((t) => ({ id: t.id, title: t.title, summary: t.summary })),
+        )
+        .pipe(Effect.catchCause(() => Effect.succeed(null)))
+      if (matchedId !== null) {
+        const matched = open.find((thread) => thread.id === matchedId)
+        if (matched !== undefined) return (memory.touch(matched.id) as Thread | null) ?? matched
+      }
+    }
+
+    let best: { readonly thread: Thread; readonly overlap: number } | null = null
+    for (const thread of open) {
+      const overlap = sharedWords(`${thread.title} ${thread.summary}`, focus)
+      if (overlap >= 2 && (best === null || overlap > best.overlap)) best = { thread, overlap }
+    }
+    if (best !== null) return (memory.touch(best.thread.id) as Thread | null) ?? best.thread
+    return null
+  })
+
+/** Apply autonomic open-loop updates produced by the post-tick filer. */
+const applyOpenLoopUpdates = (memory: TickPorts["memory"], updates: TurnFiling["openLoops"]): void => {
+  for (const key of updates.complete) {
+    const found = findOpenLoop(memory.openLoops(), key)
+    if (found !== undefined) memory.updateThread(found.id, { status: "done" })
+  }
+  for (const key of updates.abandon) {
+    const found = findOpenLoop(memory.openLoops(), key)
+    if (found !== undefined) memory.updateThread(found.id, { status: "abandoned" })
+  }
+  for (const added of updates.add) {
+    if (added.title.trim().length === 0) continue
+    if (findOpenLoop(memory.openLoops(), added.title) !== undefined) continue
+    memory.openThread({ title: added.title.trim(), summary: added.summary.trim() })
+  }
+}
+
+/**
+ * The day's energy budget, felt: a low budget raises the energy drive, but it
+ * can never quiet a need that is already louder.
+ */
+const withBudget = (drives: DriveLevels, energy: number | undefined): DriveLevels => {
+  if (energy === undefined || !Number.isFinite(energy)) return drives
+  return { ...drives, energy: Math.max(drives.energy, Math.min(1, Math.max(0, energy))) }
+}
+
+/**
+ * One heartbeat of Vigil's life, run entirely against ports.
+ *
+ * Vigil wakes into felt working memory with ONLY external world/computer tools
+ * — no internal brain-CRUD APIs. When its turn ends naturally, the autonomic
+ * subconscious files what happened into episodic memory, scores importance and
+ * valence via Snap, updates open loops, and persists updated drives.
+ */
+export const runTick = (
+  input: TickInput,
+  ports: TickPorts,
+  limits: TickLimits = defaultTickLimits,
+): Effect.Effect<TickOutcome, TickError> =>
+  Effect.gen(function* () {
+    const moment = yield* ports.world.moment()
+    const identity = input.identity ?? identityCard
+    const self = ports.self
+    const now = yield* ports.clock.now()
+    const goals = ports.memory.openLoops()
+    const first = moment.livedTicks === 0 && goals.length === 0
+
+    // How I feel on waking: what I left behind, aged by the time I was away.
+    const persisted = input.drives === undefined ? ports.memory.drives() : null
+    const remembered =
+      persisted === null
+        ? (input.drives ?? identity.drives)
+        : normalizeLevels(persisted.levels, identity.drives)
+    const elapsed = persisted === null ? 0 : now.getTime() - Date.parse(persisted.updatedAt)
+    const felt = drift(remembered, elapsed)
+
+    const inboxLines = (input.inbox ?? []).map(perceptionText)
+    const candidateQuery = [
+      ...inboxLines,
+      ...(input.cues ?? []),
+      ...(input.focus ? [`${input.focus.title} ${input.focus.summary}`.trim()] : []),
+    ]
+      .filter((s) => s.length > 0)
+      .join(" ")
+    const recallCandidates =
+      candidateQuery.length > 0 && ports.subconscious?.judgeTick !== undefined
+        ? ports.memory.recall(candidateQuery, 20)
+        : []
+
+    const carriedGoal =
+      input.focus === undefined || input.focus === null
+        ? null
+        : (goals.find((goal) => goal.id === input.focus?.id) ?? null)
+    const tickJudgment =
+      ports.subconscious?.judgeTick !== undefined
+        ? yield* ports.subconscious
+            .judgeTick({
+              drives: felt,
+              inbox: inboxLines,
+              focus:
+                carriedGoal === null
+                  ? null
+                  : { id: carriedGoal.id, title: carriedGoal.title, summary: carriedGoal.summary },
+              threads: goals.map((goal) => ({ id: goal.id, title: goal.title, summary: goal.summary })),
+              ...(recallCandidates.length === 0
+                ? {}
+                : { recalls: recallCandidates.map((hit) => ({ id: hit.id, text: hit.text })) }),
+              ...(input.attempt === undefined ? {} : { attempt: input.attempt }),
+            })
+            .pipe(Effect.catchCause(() => Effect.succeed(undefined)))
+        : undefined
+
+    const attention = attend({
+      goals,
+      drives: felt,
+      at: now,
+      carried: input.focus ?? null,
+      inbox: inboxLines,
+      ...(tickJudgment === undefined ? {} : { relevanceOverrides: tickJudgment.relevance }),
+    })
+
+    const heuristicEffort = reasoningEffortFor({
+      focus: attention.focus,
+      interrupted: attention.interruption !== null,
+      first,
+      ...(input.attempt === undefined ? {} : { attempt: input.attempt }),
+    })
+    const effort: ReasoningEffort =
+      (input.attempt ?? 1) > 1 || attention.interruption !== null
+        ? "max"
+        : (tickJudgment?.effort ?? heuristicEffort)
+    const effortSource: "snap" | "heuristic" =
+      (input.attempt ?? 1) > 1 || attention.interruption !== null
+        ? "heuristic"
+        : tickJudgment?.effort !== undefined
+          ? "snap"
+          : "heuristic"
+    const attentionSource = tickJudgment?.attentionSource ?? "heuristic"
+
+    const assembledWorking = assembleWorkingMemory({
+      identity,
+      drives: felt,
+      moment,
+      memory: ports.memory,
+      selfModel: self?.current() ?? null,
+      inbox: input.inbox ?? [],
+      cues: input.cues ?? [],
+      computer: ports.world.computer,
+      attention,
+      ...(input.focusStreak === undefined ? {} : { focusStreak: input.focusStreak }),
+      ...(input.sections === undefined ? {} : { sections: input.sections }),
+    })
+    const recallScores = tickJudgment?.recallScores
+    const working =
+      recallScores !== undefined && recallCandidates.length > 0
+        ? {
+            ...assembledWorking,
+            recalls: [...recallCandidates]
+              .sort((a, b) => (recallScores[b.id] ?? 0) - (recallScores[a.id] ?? 0) || b.score - a.score)
+              .slice(0, MAX_RECALLS),
+          }
+        : assembledWorking
+
+    // Pure external tool surface: only the room's computer (and delivered parts).
+    const tools = yield* makeTickTools({
+      maxToolCalls: limits.maxToolCalls,
+      ...(ports.world.computer === undefined ? {} : { computer: ports.world.computer }),
+      at: {
+        beat: moment.localBeat,
+        worldBeat: moment.worldBeat,
+        day: moment.day,
+        wall: moment.wall,
+      },
+    })
+
+    const stableContext = renderStableContext(working)
+    const wake = wakePrompt(first)
+    const report = yield* ports.model
+      .turn({
+        context: stableContext,
+        prompt: `${renderVolatileMoment(working)}\n\n${wake}`,
+        trimmedPrompt: `${renderVolatileMoment({ ...working, recalls: [] })}\n\n${wake}`,
+        tools,
+        reasoningEffort: effort,
+      })
+      .pipe(
+        Effect.timeout(limits.timeout),
+        Effect.catchTag("TimeoutError", () =>
+          Effect.fail(new TickError({ reason: "timeout", message: "The turn ran past its time limit." })),
+        ),
+      )
+
+    if (yield* Deferred.isDone(tools.aborted)) {
+      return yield* Effect.fail(yield* Deferred.await(tools.aborted))
+    }
+
+    const toolCalls = yield* tools.calls
+    const actions = yield* tools.actions
+    const thought =
+      report.truncated === true
+        ? `${report.text ? `${report.text}\n\n` : ""}My thought was cut off before I finished.`
+        : (report.text ?? "")
+
+    // Autonomic post-tick filing: distills what Vigil lived into episodic memory,
+    // lingering thought, and open-loop updates without Vigil managing brain state.
+    const filerInput = {
+      thought,
+      actions,
+      inbox: inboxLines,
+      openLoops: goals.map((g) => ({ id: g.id, title: g.title, summary: g.summary })),
+      currentFocus: attention.focus?.id ?? null,
+    }
+    const filing =
+      ports.filer !== undefined
+        ? yield* ports.filer
+            .file(filerInput)
+            .pipe(Effect.catchCause(() => Effect.succeed(heuristicFiling(filerInput))))
+        : heuristicFiling(filerInput)
+
+    applyOpenLoopUpdates(ports.memory, filing.openLoops)
+
+    for (const hit of working.recalls) ports.memory.touch(hit.id)
+
+    const drives = withBudget(
+      satisfy(
+        felt,
+        satisfactionOf({
+          perceived: (input.inbox ?? []).length,
+          recalled: working.recalls.length,
+          journaled: filing.episode !== null,
+          noted: filing.linger !== null,
+          focused: attention.focus !== null || filing.focus !== null,
+        }),
+      ),
+      input.energy,
+    )
+
+    const ts = now.toISOString()
+    const judgedEpisode =
+      filing.episode !== null && ports.subconscious !== undefined
+        ? yield* ports.subconscious
+            .judgeEpisode({ text: filing.episode, context: inboxLines })
+            .pipe(Effect.catchCause(() => Effect.succeed(undefined)))
+        : undefined
+    const importance = judgedEpisode?.importance
+    const valence = judgedEpisode?.valence ?? valenceOf(felt, drives)
+    const valenceSource: "snap" | "heuristic" | undefined =
+      filing.episode === null
+        ? undefined
+        : judgedEpisode?.valence !== undefined
+          ? "snap"
+          : "heuristic"
+    const episode =
+      filing.episode === null
+        ? null
+        : ports.memory.writeEpisode({
+            summary: filing.episode,
+            kind: "journal",
+            ts,
+            day: moment.day,
+            ...(importance === undefined ? {} : { importance }),
+            valence,
+            ...(input.workKey === undefined ? {} : { workKey: input.workKey }),
+          })
+    const note =
+      filing.linger === null
+        ? null
+        : ports.memory.writeNote({ kind: "reflection", subject: LINGER_NOTE_SUBJECT, text: filing.linger })
+    const thread =
+      filing.focus === null ? null : yield* resolveFocus(ports.memory, ports.subconscious, filing.focus)
+
+    const focus = nextFocus({
+      attended: attention.interruption === null ? attention.focus : attention.carried,
+      chosenFocus: thread,
+      goals: ports.memory.openLoops(),
+      drives,
+      at: now,
+    })
+
+    ports.memory.writeDrives(drives)
+
+    return {
+      filing,
+      episode,
+      note,
+      thread,
+      focus,
+      toolCalls,
+      drives,
+      effort,
+      effortSource,
+      ...(tickJudgment?.pace === undefined ? {} : { pace: tickJudgment.pace }),
+      attentionSource,
+      ...(valenceSource === undefined ? {} : { valenceSource }),
+      ...(report.usage === undefined ? {} : { usage: report.usage }),
+    }
+  })

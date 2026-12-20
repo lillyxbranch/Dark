@@ -1,6 +1,6 @@
 import { Effect } from "effect"
-import type { Moment } from "../../src/brain/moment"
-import type { Clock, Model, ModelTurn, ToolCall, World } from "../../src/brain/ports"
+import type { Moment } from "../../src/mind/rhythm/moment"
+import type { Clock, Model, ModelTurn, ToolCall, World } from "../../src/mind/tick/ports"
 
 /** One scripted model step: either it calls tools and the turn continues, or it speaks and the turn ends. */
 export type ScriptStep =
@@ -23,11 +23,15 @@ export const scriptedModel = (...steps: readonly ScriptStep[]): ScriptedModel =>
     turn: (input) =>
       Effect.gen(function* () {
         turns.push(input)
+        const spoken: string[] = []
         for (const step of steps) {
-          if (!("calls" in step)) return {}
+          if (!("calls" in step)) {
+            spoken.push(step.text)
+            return { text: spoken.join("\n\n") }
+          }
           for (const call of step.calls) yield* input.tools.execute(call)
         }
-        return {}
+        return spoken.length > 0 ? { text: spoken.join("\n\n") } : {}
       }),
   }
 }

@@ -1,0 +1,204 @@
+import type { Database, Statement } from "bun:sqlite"
+import { cosineSimilarity, decodeEmbedding } from "./embedding"
+import {
+  ageInDays,
+  importanceFactor,
+  recency,
+  reciprocalRank,
+  rerankScore,
+  retention,
+  stabilityDays,
+} from "./ranking"
+import { type EpisodeRow, type NoteRow, toFtsQuery } from "../store/rows"
+import type { FadingMemory, MemoryId, RecallHit } from "../types"
+
+/** How many rows each retrieval method contributes before reranking. */
+const CANDIDATE_LIMIT = 50
+
+interface Candidate {
+  readonly id: MemoryId
+  readonly type: "episode" | "note"
+  readonly text: string
+  /** When the memory was last lived or accessed, for recency and retention. */
+  readonly lastAccess: string
+  readonly importance01: number
+  readonly accessCount: number
+  readonly fused: number
+}
+
+export interface RecallStoreDeps {
+  readonly db: Database
+  readonly now: () => Date
+  readonly embed?: (text: string) => readonly number[]
+  readonly searchEpisodes: Statement
+  readonly searchNotes: Statement
+}
+
+export const makeRecallStore = (deps: RecallStoreDeps) => {
+  const { db, now, embed, searchEpisodes, searchNotes } = deps
+  const allEpisodesStmt = db.prepare(`SELECT * FROM episodes ORDER BY id`)
+  const liveNotesStmt = db.prepare(`SELECT * FROM notes WHERE valid_to IS NULL ORDER BY id`)
+  const embeddableEpisodes = db.prepare(`SELECT * FROM episodes WHERE embedding IS NOT NULL`)
+  const embeddableNotes = db.prepare(
+    `SELECT * FROM notes WHERE embedding IS NOT NULL AND valid_to IS NULL AND archived_at IS NULL`,
+  )
+
+  /** Gather every candidate any retrieval method found, fused with RRF. */
+  const gatherCandidates = (query: string): Candidate[] => {
+    const candidates = new Map<MemoryId, Candidate>()
+    const add = (id: MemoryId, rank: number, make: () => Omit<Candidate, "id" | "fused">): void => {
+      const prior = candidates.get(id)
+      const fused = reciprocalRank(rank) + (prior?.fused ?? 0)
+      candidates.set(id, { ...(prior ?? make()), id, fused })
+    }
+
+    const match = toFtsQuery(query)
+    if (match !== null) {
+      const episodeHits = searchEpisodes.all(match, CANDIDATE_LIMIT) as EpisodeRow[]
+      episodeHits.forEach((row, index) =>
+        add(`episode:${row.id}`, index + 1, () => ({
+          type: "episode",
+          text: row.gist ?? row.summary,
+          lastAccess: row.last_access,
+          importance01: importanceFactor(row.importance / 10),
+          accessCount: row.access_count,
+        })),
+      )
+
+      const noteHits = searchNotes.all(match, CANDIDATE_LIMIT) as NoteRow[]
+      noteHits.forEach((row, index) =>
+        add(`note:${row.id}`, index + 1, () => ({
+          type: "note",
+          text: row.text,
+          lastAccess: row.last_access,
+          importance01: importanceFactor(row.strength),
+          accessCount: row.access_count,
+        })),
+      )
+    }
+
+    // Vector easiness: no ANN index in v0.1, so rank every embedded memory.
+    const queryEmbedding = embed?.(query)
+    if (queryEmbedding !== undefined) {
+      const fuseVectors = <Row extends { readonly embedding: Uint8Array | null }>(
+        rows: readonly Row[],
+        describe: (row: Row) => { readonly id: MemoryId; readonly make: () => Omit<Candidate, "id" | "fused"> },
+      ): void => {
+        rows
+          .map((row) => ({
+            ...describe(row),
+            similarity: cosineSimilarity(queryEmbedding, decodeEmbedding(row.embedding as Uint8Array)),
+          }))
+          .filter((entry) => entry.similarity > 0)
+          .sort((a, b) => b.similarity - a.similarity || a.id.localeCompare(b.id))
+          .slice(0, CANDIDATE_LIMIT)
+          .forEach((entry, index) => add(entry.id, index + 1, entry.make))
+      }
+
+      fuseVectors(embeddableEpisodes.all() as EpisodeRow[], (row) => ({
+        id: `episode:${row.id}`,
+        make: () => ({
+          type: "episode",
+          text: row.gist ?? row.summary,
+          lastAccess: row.last_access,
+          importance01: importanceFactor(row.importance / 10),
+          accessCount: row.access_count,
+        }),
+      }))
+      fuseVectors(embeddableNotes.all() as NoteRow[], (row) => ({
+        id: `note:${row.id}`,
+        make: () => ({
+          type: "note",
+          text: row.text,
+          lastAccess: row.last_access,
+          importance01: importanceFactor(row.strength),
+          accessCount: row.access_count,
+        }),
+      }))
+    }
+
+    return [...candidates.values()]
+  }
+
+  return {
+    recall: (query: string, k: number): readonly RecallHit[] => {
+      if (k <= 0) return []
+      const candidates = gatherCandidates(query)
+      const maxFused = Math.max(...candidates.map((candidate) => candidate.fused), 0)
+      const at = now()
+      return candidates
+        .map((candidate) => {
+          const age = ageInDays(candidate.lastAccess, at)
+          return {
+            candidate,
+            score: rerankScore({
+              recency: recency(age),
+              importance: candidate.importance01,
+              relevance: maxFused === 0 ? 0 : candidate.fused / maxFused,
+              retention: retention(age, stabilityDays(candidate.importance01, candidate.accessCount)),
+            }),
+          }
+        })
+        .sort((a, b) => b.score - a.score || b.candidate.id.localeCompare(a.candidate.id))
+        .slice(0, k)
+        .map(({ candidate, score }) => ({
+          id: candidate.id,
+          type: candidate.type,
+          text: candidate.text,
+          score,
+        }))
+    },
+
+    fadingMemories: (limit: number): readonly FadingMemory[] => {
+      if (limit <= 0) return []
+      const at = now()
+      const fading = (
+        id: MemoryId,
+        type: "episode" | "note",
+        text: string,
+        importance01: number,
+        accessCount: number,
+        lastAccess: string,
+        compressed: boolean,
+        archived: boolean,
+      ): FadingMemory => ({
+        id,
+        type,
+        text,
+        importance: importance01,
+        retention: retention(ageInDays(lastAccess, at), stabilityDays(importance01, accessCount)),
+        compressed,
+        archived,
+      })
+
+      return [
+        ...(allEpisodesStmt.all() as EpisodeRow[]).map((row) =>
+          fading(
+            `episode:${row.id}`,
+            "episode",
+            row.gist ?? row.summary,
+            importanceFactor(row.importance / 10),
+            row.access_count,
+            row.last_access,
+            row.compressed_at !== null,
+            false,
+          ),
+        ),
+        ...(liveNotesStmt.all() as NoteRow[]).map((row) =>
+          fading(
+            `note:${row.id}`,
+            "note",
+            row.text,
+            importanceFactor(row.strength),
+            row.access_count,
+            row.last_access,
+            false,
+            row.archived_at !== null,
+          ),
+        ),
+      ]
+        .sort((a, b) => a.retention - b.retention || b.importance - a.importance || a.id.localeCompare(b.id))
+        .slice(0, limit)
+    },
+  }
+}

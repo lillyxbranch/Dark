@@ -1,10 +1,10 @@
 import { Effect } from "effect"
-import type { App, ToolContext } from "../../src/computer/app"
-import { makeComputer, type Computer, type ComputerError } from "../../src/computer/computer"
-import type { Inbox } from "../../src/brain/inbox"
-import { momentAt, type Moment, type MomentInput } from "../../src/brain/moment"
-import type { Model, RestInput, TickPorts, ToolCall } from "../../src/brain/ports"
-import { makeMemory, type Memory, type MemoryOptions } from "../../src/memory/memory"
+import type { App, ToolContext } from "../../src/body/computer/app"
+import { makeComputer, type Computer, type ComputerError } from "../../src/body/computer/computer"
+import type { Inbox } from "../../src/mind/perception/inbox"
+import { momentAt, type Moment, type MomentInput } from "../../src/mind/rhythm/moment"
+import type { Model, TickPorts, TurnFiling } from "../../src/mind/tick/ports"
+import { makeMemory, type Memory, type MemoryOptions } from "../../src/mind/memory/store/memory"
 import { fixedClock, fixedWorld } from "./ports"
 
 /** The moment most tests live at: one fixed noon, so nothing depends on the wall clock. */
@@ -53,16 +53,13 @@ export const nextInput = <A>(inbox: Inbox<A>): Effect.Effect<A | undefined> =>
     return item
   })
 
-/**
- * A complete rest call. Every tick must carry a journal, a note to the future
- * self and a focus, so a test passes only what it is actually about - and an
- * explicit `undefined` is how a test asks for a field to be missing.
- */
-export const rest = (input: Partial<RestInput> = {}, id = "rest-1"): ToolCall => ({
-  id,
-  name: "rest",
-  input: { journal: "I lived a tick.", note: "Keep the thread.", focus: "living", ...input },
-})
+/** An empty autonomic filing for minimal fake ticks. */
+export const emptyFiling: TurnFiling = {
+  episode: null,
+  linger: null,
+  openLoops: { add: [], complete: [], abandon: [] },
+  focus: null,
+}
 
 /**
  * A computer that is on with the named apps open - the state a sense needs
