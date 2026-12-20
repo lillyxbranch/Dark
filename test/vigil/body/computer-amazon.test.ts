@@ -198,6 +198,44 @@ describe("amazon: the one way I grow", () => {
     expect(feedback).toHaveLength(1)
   })
 
+  test("an order beyond the field caps is refused in plain words and never filed", async () => {
+    const { ordersDir, world: amazonWorld } = world()
+    const amazon = makeAmazonApp({ world: amazonWorld, room: ROOM, parts: registryBody(inMemoryParts()), limits: limits() })
+    const request = (spec: Record<string, unknown>) => call(amazon, "amazon.request", { kind: "sense", ...spec })
+
+    expect((await request({ name: "n".repeat(65), purpose: "see" })).isError).toBe(true)
+    expect((await request({ name: "eye", purpose: "p".repeat(1_001) })).isError).toBe(true)
+    expect((await request({ name: "eye", purpose: "see", rationale: "r".repeat(1_001) })).isError).toBe(true)
+    expect(
+      (await request({ name: "eye", purpose: "see", inputs: Array.from({ length: 17 }, (_, index) => `in${index}`) })).isError,
+    ).toBe(true)
+    expect((await request({ name: "eye", purpose: "see", outputs: ["x".repeat(129)] })).isError).toBe(true)
+
+    expect(orderFiles(ordersDir)).toEqual([])
+  })
+
+  test("an order exactly at the caps is accepted", async () => {
+    const { ordersDir, world: amazonWorld } = world()
+    const amazon = makeAmazonApp({
+      world: amazonWorld,
+      room: ROOM,
+      parts: registryBody(inMemoryParts()),
+      limits: limits({ "amazon.request": { perDay: 10, cooldownBeats: 10, label: "orders" } }),
+    })
+
+    const result = await call(amazon, "amazon.request", {
+      kind: "sense",
+      name: `a${"n".repeat(63)}`,
+      purpose: "p".repeat(1_000),
+      rationale: "r".repeat(1_000),
+      inputs: Array.from({ length: 16 }, () => "i".repeat(128)),
+      outputs: Array.from({ length: 16 }, () => "o".repeat(128)),
+    })
+
+    expect(result.isError).toBeUndefined()
+    expect(orderFiles(ordersDir)).toHaveLength(1)
+  })
+
   test("orders are quota-limited, cooled down and capped while pending", async () => {
     const { world: amazonWorld } = world()
     const amazon = makeAmazonApp({

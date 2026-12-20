@@ -50,6 +50,58 @@ export interface OrderSpec {
   readonly priority: OrderPriority
 }
 
+/**
+ * Caps on an order's free text: generous at the current part capacity, so a
+ * plausible order is never refused, while one giant field can never bloat the
+ * order file or the fulfillment prompt.
+ */
+export const ORDER_LIMITS = {
+  name: 64,
+  purpose: 1_000,
+  rationale: 1_000,
+  /** Entries per interface list (inputs or outputs), each entry at most... */
+  interfaceEntries: 16,
+  interfaceEntry: 128,
+} as const
+
+/**
+ * The first thing wrong with an order's fields - beyond a cap, or not text at
+ * all - as one plain in-world line; `null` when the order fits. Checked by the
+ * Amazon app and again at the world boundary, so a hand-written order file is
+ * held to the same shape as a spoken one.
+ */
+export const orderFieldProblem = (
+  order: Pick<OrderSpec, "name" | "purpose" | "rationale" | "interface">,
+): string | null => {
+  if (
+    typeof order.name !== "string" ||
+    order.name.length === 0 ||
+    typeof order.purpose !== "string" ||
+    order.purpose.length === 0
+  ) {
+    return "A part order needs a name and a purpose."
+  }
+  if (order.name.length > ORDER_LIMITS.name) return `A part name is at most ${ORDER_LIMITS.name} characters.`
+  if (order.purpose.length > ORDER_LIMITS.purpose) return `A purpose is at most ${ORDER_LIMITS.purpose} characters.`
+  if (order.rationale !== undefined) {
+    if (typeof order.rationale !== "string") return "A rationale is a line of text."
+    if (order.rationale.length > ORDER_LIMITS.rationale) {
+      return `A rationale is at most ${ORDER_LIMITS.rationale} characters.`
+    }
+  }
+  for (const entries of [order.interface?.inputs, order.interface?.outputs]) {
+    if (entries === undefined) continue
+    if (!Array.isArray(entries)) return "A part interface is a list of short entries."
+    if (entries.length > ORDER_LIMITS.interfaceEntries) {
+      return `A part interface holds at most ${ORDER_LIMITS.interfaceEntries} entries on each side.`
+    }
+    if (entries.some((entry) => typeof entry !== "string" || entry.length > ORDER_LIMITS.interfaceEntry)) {
+      return `An interface entry is at most ${ORDER_LIMITS.interfaceEntry} characters.`
+    }
+  }
+  return null
+}
+
 /** One order file on the world volume. */
 export interface OrderFile extends OrderSpec {
   readonly id: string
@@ -266,6 +318,22 @@ export const makeAmazonApp = (options: AmazonOptions): App => {
         }
         if (purpose === undefined) return refuse("A part order needs a purpose: what it should do.")
 
+        const priority = textField(input, "priority")
+        const inputs = stringListField(input, "inputs")
+        const outputs = stringListField(input, "outputs")
+        const rationale = textField(input, "rationale")
+        const orderInterface =
+          inputs === undefined && outputs === undefined
+            ? undefined
+            : { ...(inputs === undefined ? {} : { inputs }), ...(outputs === undefined ? {} : { outputs }) }
+        const problem = orderFieldProblem({
+          name,
+          purpose,
+          ...(rationale === undefined ? {} : { rationale }),
+          ...(orderInterface === undefined ? {} : { interface: orderInterface }),
+        })
+        if (problem !== null) return refuse(problem)
+
         const decision = options.limits.check("amazon.request", context.at)
         if (!decision.allowed) return refuse(decision.message)
 
@@ -274,10 +342,6 @@ export const makeAmazonApp = (options: AmazonOptions): App => {
           return refuse(`The world already has ${pending} pending orders of mine; it will not take another yet.`)
         }
 
-        const priority = textField(input, "priority")
-        const inputs = stringListField(input, "inputs")
-        const outputs = stringListField(input, "outputs")
-        const rationale = textField(input, "rationale")
         const draft = asRecord(input)?.draft
         const id = newOrderId()
         const order: OrderFile = {
@@ -287,9 +351,7 @@ export const makeAmazonApp = (options: AmazonOptions): App => {
           kind: kind as OrderKind,
           name,
           purpose,
-          ...(inputs === undefined && outputs === undefined
-            ? {}
-            : { interface: { ...(inputs === undefined ? {} : { inputs }), ...(outputs === undefined ? {} : { outputs }) } }),
+          ...(orderInterface === undefined ? {} : { interface: orderInterface }),
           ...(rationale === undefined ? {} : { rationale }),
           ...(draft === undefined ? {} : { draft }),
           priority:
