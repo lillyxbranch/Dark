@@ -4,10 +4,10 @@ import type { EventEnvelope, VigilEvent } from "./event"
 
 const pad = (value: number, width = 2): string => String(value).padStart(width, "0")
 
-/** `HH:mm:ss.SSS` from an ISO timestamp. */
+/** `HH:mm:ss.SSS` in UTC from an ISO timestamp, matching the JSONL clock. */
 export const clockTime = (iso: string): string => {
   const date = new Date(iso)
-  return `${pad(date.getHours())}:${pad(date.getMinutes())}:${pad(date.getSeconds())}.${pad(date.getMilliseconds(), 3)}`
+  return `${pad(date.getUTCHours())}:${pad(date.getUTCMinutes())}:${pad(date.getUTCSeconds())}.${pad(date.getUTCMilliseconds(), 3)}`
 }
 
 /** Whether the readable tail should use color: an interactive terminal, without NO_COLOR. */
