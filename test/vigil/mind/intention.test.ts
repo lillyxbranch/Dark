@@ -1,7 +1,7 @@
 import { describe, expect, test } from "bun:test"
 import { Effect } from "effect"
 import type { Model, TickPorts, TurnFiling } from "../../../src/vigil/mind/tick/ports"
-import { runTick } from "../../../src/vigil/mind/tick/tick"
+import { applyTickCommit, runTick } from "../../../src/vigil/mind/tick/tick"
 import { type DriveLevels, initialDrives } from "../../../src/vigil/mind/identity/card"
 import { atMoment, testMemory, tickPorts } from "../../support/fixtures"
 import { fixedWorld, scriptedModel } from "../../support/ports"
@@ -63,6 +63,7 @@ describe("intention: autonomic open loops and focus", () => {
     expect(model.turns[0]?.tools.specs).toEqual([])
     expect(model.turns[0]?.prompt).toContain("You wake in the dark.")
     expect(outcome.focus?.title).toBe("learn the room")
+    applyTickCommit(mem, outcome.commit)
     expect(mem.openLoops().map((t) => t.title)).toEqual(["learn the room"])
   })
 
@@ -110,6 +111,7 @@ describe("intention: autonomic open loops and focus", () => {
       ),
     )
 
+    applyTickCommit(mem, outcome.commit)
     expect(mem.openLoops().map((t) => t.id)).not.toContain(first.id)
     expect(outcome.focus?.id).toBe(next.id)
   })

@@ -162,8 +162,9 @@ export const startLife = (options: LifeOptions): Effect.Effect<void, never, Scop
 
     // The two SubQ clients behind the harness's ports: Savant thinks the
     // ticks, Snap makes the cheap judgments. Both get the room's own key,
-    // a cache key per Vigil so the shared prefix of its life is cached, and
-    // a real output cap so a runaway answer is cut, not left to the window.
+    // a base cache key per Vigil - each role suffixes its own, so the turn's
+    // shared prefix is cached - and a real output cap so a runaway answer is
+    // cut, not left to the window.
     const savant =
       options.model ??
       makeSavant({
@@ -579,10 +580,10 @@ export const startLife = (options: LifeOptions): Effect.Effect<void, never, Scop
             data: {
               energy,
               toolCalls: lived.outcome.toolCalls,
-              drives: lived.outcome.drives,
-              episode: lived.outcome.episode?.id ?? null,
-              note: lived.outcome.note?.id ?? null,
-              thread: lived.outcome.thread?.id ?? null,
+              drives: lived.outcome.commit.drives,
+              episode: lived.written.episode?.id ?? null,
+              note: lived.written.note?.id ?? null,
+              thread: lived.written.thread?.id ?? null,
               focus: lived.outcome.focus?.id ?? null,
               effort: lived.outcome.effort,
               effortSource: lived.outcome.effortSource,

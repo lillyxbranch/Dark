@@ -3,8 +3,9 @@ import type { App, ToolContext } from "../../src/vigil/body/computer/app"
 import { makeComputer, type Computer, type ComputerError } from "../../src/vigil/body/computer/computer"
 import type { Inbox } from "../../src/vigil/mind/perception/inbox"
 import { momentAt, type Moment, type MomentInput } from "../../src/vigil/mind/rhythm/moment"
-import type { Model, TickPorts, TurnFiling } from "../../src/vigil/mind/tick/ports"
+import type { Model, TickCommit, TickPorts, TurnFiling } from "../../src/vigil/mind/tick/ports"
 import { makeMemory, type Memory, type MemoryOptions } from "../../src/vigil/mind/memory/store/memory"
+import { initialDrives } from "../../src/vigil/mind/identity/card"
 import { fixedClock, fixedWorld } from "./ports"
 
 /** The moment most tests live at: one fixed noon, so nothing depends on the wall clock. */
@@ -60,6 +61,16 @@ export const emptyFiling: TurnFiling = {
   openLoops: { add: [], complete: [], abandon: [] },
   focus: null,
   usedRecalls: [],
+}
+
+/** A commit that leaves nothing new: for fake ticks that only exercise bookkeeping. */
+export const emptyCommit: TickCommit = {
+  episode: null,
+  note: null,
+  openLoops: { add: [], complete: [], abandon: [] },
+  focus: null,
+  drives: initialDrives,
+  touched: [],
 }
 
 /**

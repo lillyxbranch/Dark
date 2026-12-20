@@ -1,5 +1,5 @@
 import { Deferred, Duration, Effect } from "effect"
-import type { Episode, Note, Thread } from "../memory/store/memory"
+import type { Episode, EpisodeInput, Note, NoteInput, Thread } from "../memory/store/memory"
 import { identityCard, type DriveLevels, type IdentityCard } from "../identity/card"
 import { attend, nextFocus, sharedWords } from "../limbic/attention"
 import type { BreathPace } from "../rhythm/breathing"
@@ -14,18 +14,34 @@ import {
   type TickActions,
 } from "../limbic/drives"
 import { heuristicFiling, overlappingRecalls } from "./filing"
-import { TickError, type ReasoningEffort, type TickPorts, type TokenUsage, type TurnFiling } from "./ports"
+import {
+  TickError,
+  type CommitMemoryPort,
+  type ReasoningEffort,
+  type TickCommit,
+  type TickPorts,
+  type TokenUsage,
+  type TurnFiling,
+} from "./ports"
 import { perceptionText, type Perception } from "../perception/senses"
 import { LINGER_NOTE_SUBJECT, makeTickTools } from "./tools"
 import {
   MAX_RECALLS,
   STAGNATION_BEATS,
   assembleWorkingMemory,
+  loudestDrive,
   renderStableContext,
   renderVolatileMoment,
   type SectionPart,
   type WorkingSection,
 } from "./working-memory"
+
+/**
+ * How many memories one tick recalls before Snap reranks them: room for every
+ * cue to appear when the pool is shared, while Snap judges only what a moment
+ * could hold.
+ */
+const RECALL_CANDIDATES = 20
 
 export interface TickLimits {
   /** External tool calls one turn may make. */
@@ -74,17 +90,14 @@ export interface TickInput {
   readonly attempt?: number
 }
 
-/** What one tick leaves behind: its autonomic filing, at most one episode, and how I feel now. */
+/** What one tick leaves behind: its autonomic filing, the commit it computed, and how I feel now. */
 export interface TickOutcome {
   readonly filing: TurnFiling
-  readonly episode: Episode | null
-  readonly note: Note | null
-  readonly thread: Thread | null
+  /** Everything this tick leaves in the mind; the beat that lives it applies it in one step. */
+  readonly commit: TickCommit
   /** The open loop carried into the next tick. */
   readonly focus: Thread | null
   readonly toolCalls: number
-  /** The drive levels after this tick's living, already persisted. */
-  readonly drives: DriveLevels
   /** What the turn spent in tokens, when the model could measure it. */
   readonly usage?: TokenUsage
   /** The Savant reasoning effort chosen for this tick. */
@@ -131,17 +144,19 @@ const findOpenLoop = (open: readonly Thread[], key: string): Thread | undefined 
 /**
  * Bind autonomic focus to an existing open loop (exact id/title, Snap choice
  * match, or strong word overlap). Never silently spawns duplicate threads.
+ *
+ * Pure: it only chooses among the loops it is handed, so it may run before the
+ * commit - including the Snap match, which must never sit inside a transaction.
  */
 const resolveFocus = (
-  memory: TickPorts["memory"],
+  open: readonly Thread[],
   subconscious: TickPorts["subconscious"],
   focus: string,
 ): Effect.Effect<Thread | null> =>
   Effect.gen(function* () {
-    const open = memory.openLoops()
     if (open.length === 0) return null
     const exact = findOpenLoop(open, focus)
-    if (exact !== undefined) return (memory.touch(exact.id) as Thread | null) ?? exact
+    if (exact !== undefined) return exact
 
     if (subconscious?.matchFocus !== undefined) {
       const matchedId = yield* subconscious
@@ -152,7 +167,7 @@ const resolveFocus = (
         .pipe(Effect.catchCause(() => Effect.succeed(null)))
       if (matchedId !== null) {
         const matched = open.find((thread) => thread.id === matchedId)
-        if (matched !== undefined) return (memory.touch(matched.id) as Thread | null) ?? matched
+        if (matched !== undefined) return matched
       }
     }
 
@@ -161,12 +176,46 @@ const resolveFocus = (
       const overlap = sharedWords(`${thread.title} ${thread.summary}`, focus)
       if (overlap >= 2 && (best === null || overlap > best.overlap)) best = { thread, overlap }
     }
-    if (best !== null) return (memory.touch(best.thread.id) as Thread | null) ?? best.thread
-    return null
+    return best?.thread ?? null
   })
 
+/**
+ * The open loops as they will be once a commit is applied: completed and
+ * abandoned ones gone, filing's new ones present. `runTick` chooses its focus
+ * against this view without writing anything.
+ */
+const projectedOpenLoops = (
+  goals: readonly Thread[],
+  updates: TurnFiling["openLoops"],
+  at: Date,
+): readonly Thread[] => {
+  const kept = goals.filter(
+    (goal) =>
+      !updates.complete.some((key) => findOpenLoop([goal], key) !== undefined) &&
+      !updates.abandon.some((key) => findOpenLoop([goal], key) !== undefined),
+  )
+  const added: Thread[] = []
+  for (const entry of updates.add) {
+    const title = entry.title.trim()
+    if (title.length === 0) continue
+    if (findOpenLoop(kept, title) !== undefined || findOpenLoop(added, title) !== undefined) continue
+    const ts = at.toISOString()
+    added.push({
+      id: `thread:pending:${title}`,
+      type: "thread",
+      title,
+      status: "open",
+      summary: entry.summary.trim(),
+      createdAt: ts,
+      lastTouched: ts,
+    })
+  }
+  // New loops carry the newest ids, so they sort ahead of the rest, as the store orders them.
+  return [...added, ...kept]
+}
+
 /** Apply autonomic open-loop updates produced by the post-tick filer. */
-const applyOpenLoopUpdates = (memory: TickPorts["memory"], updates: TurnFiling["openLoops"]): void => {
+const applyOpenLoopUpdates = (memory: CommitMemoryPort, updates: TurnFiling["openLoops"]): void => {
   for (const key of updates.complete) {
     const found = findOpenLoop(memory.openLoops(), key)
     if (found !== undefined) memory.updateThread(found.id, { status: "done" })
@@ -180,6 +229,40 @@ const applyOpenLoopUpdates = (memory: TickPorts["memory"], updates: TurnFiling["
     if (findOpenLoop(memory.openLoops(), added.title) !== undefined) continue
     memory.openThread({ title: added.title.trim(), summary: added.summary.trim() })
   }
+}
+
+/** What applying a commit wrote: the records with the ids only the store can give them. */
+export interface TickWrites {
+  readonly episode: Episode | null
+  readonly note: Note | null
+  /** The open loop filing settled on, after it was held. */
+  readonly thread: Thread | null
+}
+
+/** Hold the loop filing chose, finding a just-added one by its title. */
+const holdFocus = (memory: CommitMemoryPort, wanted: Thread): Thread | null => {
+  const open = memory.openLoops()
+  const found =
+    open.find((goal) => goal.id === wanted.id) ??
+    open.find((goal) => goal.title.trim().toLowerCase() === wanted.title.trim().toLowerCase())
+  if (found === undefined) return null
+  return (memory.touch(found.id) as Thread | null) ?? found
+}
+
+/**
+ * Apply a tick's commit: every write the tick deferred, in one place.
+ *
+ * Callers run it inside `Memory.transaction` together with the beat's
+ * survival bookkeeping, so the whole tick lands or none of it does.
+ */
+export const applyTickCommit = (memory: CommitMemoryPort, commit: TickCommit): TickWrites => {
+  applyOpenLoopUpdates(memory, commit.openLoops)
+  for (const id of commit.touched) memory.touch(id)
+  const episode = commit.episode === null ? null : memory.writeEpisode(commit.episode)
+  const note = commit.note === null ? null : memory.writeNote(commit.note)
+  const thread = commit.focus === null ? null : holdFocus(memory, commit.focus)
+  memory.writeDrives(commit.drives)
+  return { episode, note, thread }
 }
 
 /**
@@ -224,17 +307,16 @@ export const runTick = (
     const felt = withBudget(drift(remembered, elapsed), input.energy)
 
     const inboxLines = (input.inbox ?? []).map(perceptionText)
-    const candidateQuery = [
+    // Everything this tick is looking for, recalled together once: what woke
+    // me, the cues I was given, the focus I carry, and - on a quiet beat -
+    // whatever free-associates from the loudest need.
+    const cues = [
       ...inboxLines,
       ...(input.cues ?? []),
       ...(input.focus ? [`${input.focus.title} ${input.focus.summary}`.trim()] : []),
+      ...(inboxLines.length === 0 ? [loudestDrive(felt)] : []),
     ]
-      .filter((s) => s.length > 0)
-      .join(" ")
-    const recallCandidates =
-      candidateQuery.length > 0 && ports.subconscious?.judgeTick !== undefined
-        ? ports.memory.recall(candidateQuery, 20)
-        : []
+    const recalled = ports.memory.recall(cues, RECALL_CANDIDATES)
 
     const carriedGoal =
       input.focus === undefined || input.focus === null
@@ -251,9 +333,9 @@ export const runTick = (
                   ? null
                   : { id: carriedGoal.id, title: carriedGoal.title, summary: carriedGoal.summary },
               threads: goals.map((goal) => ({ id: goal.id, title: goal.title, summary: goal.summary })),
-              ...(recallCandidates.length === 0
+              ...(recalled.length === 0
                 ? {}
-                : { recalls: recallCandidates.map((hit) => ({ id: hit.id, text: hit.text })) }),
+                : { recalls: recalled.map((hit) => ({ id: hit.id, text: hit.text })) }),
               ...(input.attempt === undefined ? {} : { attempt: input.attempt }),
             })
             .pipe(Effect.catchCause(() => Effect.succeed(undefined)))
@@ -301,22 +383,26 @@ export const runTick = (
       memory: ports.memory,
       selfModel: self?.current() ?? null,
       inbox: input.inbox ?? [],
-      cues: input.cues ?? [],
+      recalls: recalled,
       computer: ports.world.computer,
       attention,
       ...(input.focusStreak === undefined ? {} : { focusStreak: input.focusStreak }),
       ...(sections.length === 0 ? {} : { sections }),
     })
     const recallScores = tickJudgment?.recallScores
-    const working =
-      recallScores !== undefined && recallCandidates.length > 0
-        ? {
-            ...assembledWorking,
-            recalls: [...recallCandidates]
-              .sort((a, b) => (recallScores[b.id] ?? 0) - (recallScores[a.id] ?? 0) || b.score - a.score)
-              .slice(0, MAX_RECALLS),
-          }
-        : assembledWorking
+    // Snap reweights what retrieval found, multiplicatively: a confident score
+    // scales a memory from half to whole, and an abstention keeps half - never
+    // zero - so a strong memory Snap passed on can still outrank a weak one it
+    // liked. With nothing scored, the pool's fair order stands.
+    const fusedRecalls =
+      recallScores === undefined || !recalled.some((hit) => recallScores[hit.id] !== undefined)
+        ? null
+        : [...recalled]
+            .map((hit) => ({ hit, score: hit.score * (0.5 + 0.5 * (recallScores[hit.id] ?? 0)) }))
+            .sort((a, b) => b.score - a.score || b.hit.score - a.hit.score || a.hit.id.localeCompare(b.hit.id))
+            .slice(0, MAX_RECALLS)
+            .map(({ hit }) => hit)
+    const working = fusedRecalls === null ? assembledWorking : { ...assembledWorking, recalls: fusedRecalls }
 
     // Pure external tool surface: only the room's computer (and delivered parts).
     const tools = yield* makeTickTools({
@@ -375,15 +461,13 @@ export const runTick = (
             .pipe(Effect.catchCause(() => Effect.succeed(heuristicFiling(filerInput))))
         : heuristicFiling(filerInput)
 
-    applyOpenLoopUpdates(ports.memory, filed.openLoops)
-
     // Only what the turn actually used is strengthened: a memory that merely
     // surfaced was glanced at, not lived. The filer's word is taken, and a clear
     // lexical echo of the thought is conservative evidence it was used.
     const used = new Set([...filed.usedRecalls, ...overlappingRecalls(working.recalls, thought)])
     const usedRecalls = working.recalls.filter((hit) => used.has(hit.id)).map((hit) => hit.id)
-    for (const id of usedRecalls) ports.memory.touch(id)
     const filing: TurnFiling = { ...filed, usedRecalls }
+
 
     const refusals = actions.filter((action) => action.isError === true)
     const lived: TickActions = {
@@ -416,10 +500,10 @@ export const runTick = (
         : judgedEpisode?.valence !== undefined
           ? "snap"
           : "heuristic"
-    const episode =
+    const episode: EpisodeInput | null =
       filing.episode === null
         ? null
-        : ports.memory.writeEpisode({
+        : {
             summary: filing.episode,
             kind: "journal",
             ts,
@@ -427,32 +511,39 @@ export const runTick = (
             ...(importance === undefined ? {} : { importance }),
             valence,
             ...(input.workKey === undefined ? {} : { workKey: input.workKey }),
-          })
-    const note =
+          }
+    const note: NoteInput | null =
       filing.linger === null
         ? null
-        : ports.memory.writeNote({ kind: "reflection", subject: LINGER_NOTE_SUBJECT, text: filing.linger })
-    const thread =
-      filing.focus === null ? null : yield* resolveFocus(ports.memory, ports.subconscious, filing.focus)
+        : { kind: "reflection", subject: LINGER_NOTE_SUBJECT, text: filing.linger }
 
+    // The loops as the commit will leave them: focus is chosen against that
+    // view now, and the beat that applies the commit holds the real thread.
+    const goalsAfter = projectedOpenLoops(goals, filing.openLoops, now)
+    const thread =
+      filing.focus === null ? null : yield* resolveFocus(goalsAfter, ports.subconscious, filing.focus)
+
+    const commit: TickCommit = {
+      episode,
+      note,
+      openLoops: filing.openLoops,
+      focus: thread,
+      drives,
+      touched: usedRecalls,
+    }
     const focus = nextFocus({
       attended: attention.interruption === null ? attention.focus : attention.carried,
       chosenFocus: thread,
-      goals: ports.memory.openLoops(),
+      goals: goalsAfter,
       drives,
       at: now,
     })
 
-    ports.memory.writeDrives(drives)
-
     return {
       filing,
-      episode,
-      note,
-      thread,
+      commit,
       focus,
       toolCalls,
-      drives,
       effort,
       effortSource,
       ...(tickJudgment?.pace === undefined ? {} : { pace: tickJudgment.pace }),

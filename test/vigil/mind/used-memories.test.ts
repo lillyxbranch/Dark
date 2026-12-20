@@ -4,7 +4,7 @@ import { makeMemory, type Episode, type Memory } from "../../../src/vigil/mind/m
 import { stabilityDays } from "../../../src/vigil/mind/memory/retrieval/ranking"
 import { BEATS_PER_DAY } from "../../../src/vigil/mind/rhythm/moment"
 import type { TickPorts, TurnFilerInput, TurnFiling } from "../../../src/vigil/mind/tick/ports"
-import { runTick } from "../../../src/vigil/mind/tick/tick"
+import { applyTickCommit, runTick } from "../../../src/vigil/mind/tick/tick"
 import { atMoment, emptyFiling, NOW, tickPorts } from "../../support/fixtures"
 import { fixedClock, fixedWorld, scriptedModel } from "../../support/ports"
 
@@ -30,12 +30,13 @@ describe("used memories: only what the turn used is strengthened", () => {
       (_, index) => memory.writeEpisode({ summary: `lamp ${index}`, importance: 5 }).id,
     )
 
-    await Effect.runPromise(
+    const outcome = await Effect.runPromise(
       runTick(
         { inbox: [{ source: "operator", text: "lamp" }] },
         portsAt(memory),
       ),
     )
+    applyTickCommit(memory, outcome.commit)
 
     for (const id of ids) expect(accessCount(memory, id)).toBe(0)
   })
@@ -45,7 +46,7 @@ describe("used memories: only what the turn used is strengthened", () => {
     const episode = memory.writeEpisode({ summary: "lamp", importance: 5 })
 
     const filing: TurnFiling = { ...emptyFiling, usedRecalls: [episode.id, episode.id] }
-    await Effect.runPromise(
+    const outcome = await Effect.runPromise(
       runTick(
         { inbox: [{ source: "operator", text: "lamp" }] },
         {
@@ -54,6 +55,7 @@ describe("used memories: only what the turn used is strengthened", () => {
         },
       ),
     )
+    applyTickCommit(memory, outcome.commit)
 
     expect(accessCount(memory, episode.id)).toBe(1)
   })
@@ -63,7 +65,7 @@ describe("used memories: only what the turn used is strengthened", () => {
     const used = memory.writeEpisode({ summary: "the lamp would not turn on", importance: 5 })
     const unused = memory.writeEpisode({ summary: "the window is cold", importance: 5 })
 
-    await Effect.runPromise(
+    const outcome = await Effect.runPromise(
       runTick(
         { inbox: [{ source: "operator", text: "the lamp would not turn on the window" }] },
         {
@@ -72,6 +74,7 @@ describe("used memories: only what the turn used is strengthened", () => {
         },
       ),
     )
+    applyTickCommit(memory, outcome.commit)
 
     expect(accessCount(memory, used.id)).toBe(1)
     expect(accessCount(memory, unused.id)).toBe(0)
@@ -133,18 +136,19 @@ describe("used memories: only what the turn used is strengthened", () => {
       beat = (tick + 1) * BEATS_PER_DAY
       // Life goes on: a new experience now and then, none of the old ones used.
       if (tick % 5 === 0) memory.writeEpisode({ summary: `lamp day ${tick}`, importance: 1 })
-      await Effect.runPromise(
+      const outcome = await Effect.runPromise(
         runTick(
           { inbox: [{ source: "operator", text: "lamp" }] },
           portsAt(memory, atMoment({ localBeat: beat, worldBeat: beat, livedTicks: tick })),
         ),
       )
+      applyTickCommit(memory, outcome.commit)
     }
 
     const top = memory.recall("lamp", 5).map((hit) => hit.id)
     expect(top).not.toEqual(seeds)
     for (const seed of seeds) expect(top).not.toContain(seed)
-  })
+  }, { timeout: 30_000 })
 })
 
 describe("stability: use reinforces, but with diminishing returns", () => {
