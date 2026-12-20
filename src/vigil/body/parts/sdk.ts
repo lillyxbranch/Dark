@@ -11,7 +11,7 @@ import {
   type ToolResult,
 } from "../computer/app"
 import type { ActuatorPart, PromptSectionPart, SensePart } from "./loader"
-import { createBoundedStore, type BoundedPartStore } from "./sandbox"
+import { PART_MAX_STATE_BYTES, createBoundedStore as makeStore, type BoundedPartStore } from "./sandbox"
 
 /**
  * The safe SDK exposed to delivered Amazon parts under `import ... from "dark/parts"`.
@@ -34,5 +34,14 @@ export const definePromptSection = (part: Omit<PromptSectionPart, "kind">): Prom
   ...part,
 })
 
-export { booleanField, contentField, createBoundedStore, numberField, ok, refuse, stringListField, textField }
+/**
+ * A part's own key-value store. The quota is the host's, not the part's to
+ * choose: whatever it asks for is clamped to the state ceiling.
+ */
+export const createBoundedStore = (maxBytes: number = PART_MAX_STATE_BYTES): BoundedPartStore =>
+  makeStore(
+    Number.isFinite(maxBytes) ? Math.max(0, Math.min(maxBytes, PART_MAX_STATE_BYTES)) : PART_MAX_STATE_BYTES,
+  )
+
+export { booleanField, contentField, numberField, ok, refuse, stringListField, textField }
 export type { ActuatorPart, BoundedPartStore, Field, PromptSectionPart, SensePart, ToolDefinition, ToolResult }

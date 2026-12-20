@@ -1,6 +1,7 @@
 import { Data, type Deferred, type Effect } from "effect"
 import type { Computer } from "../../body/computer/computer"
-import type { Memory } from "../memory/store/memory"
+import type { EpisodeInput, Memory, MemoryId, NoteInput, Thread } from "../memory/store/memory"
+import type { DriveLevels } from "../identity/card"
 import type { SelfModel } from "../identity/self-model"
 import type { Moment } from "../rhythm/moment"
 import type { Subconscious } from "../subconscious"
@@ -22,13 +23,13 @@ export type MemoryPort = Pick<
   | "rememberAbout"
   | "currentNotes"
   | "recall"
-  | "touch"
-  | "writeEpisode"
-  | "writeNote"
-  | "openThread"
-  | "updateThread"
   | "drives"
-  | "writeDrives"
+>
+
+/** What applying a tick's commit needs from the mind: the writes it leaves. */
+export type CommitMemoryPort = Pick<
+  Memory,
+  "openLoops" | "writeEpisode" | "writeNote" | "openThread" | "updateThread" | "touch" | "writeDrives"
 >
 
 /** One call the model asked the harness to make. */
@@ -94,6 +95,14 @@ export interface TurnAction {
   readonly result: string
   /** The world refused it or it failed; the model saw why and moved on. */
   readonly isError?: boolean
+}
+
+/** One memory that came to mind during the turn, as the filer sees it. */
+export interface TurnRecall {
+  /** The memory's stable id (`episode:12`, `note:3`). */
+  readonly id: string
+  /** What surfaced: the gist once an episode is compressed, else its summary. */
+  readonly text: string
 }
 
 /** The tools of one bounded turn: purely external world/computer tools. */
@@ -180,6 +189,31 @@ export interface TurnFiling {
     readonly abandon: readonly string[]
   }
   readonly focus: string | null
+  /** Ids of the recalls the turn actually used; only those are strengthened. */
+  readonly usedRecalls: readonly string[]
+}
+
+/**
+ * Everything one tick leaves in the mind, as a value.
+ *
+ * `runTick` only computes it - no write happens during the turn or after it.
+ * The beat that lives the tick applies the whole commit inside one memory
+ * transaction together with its survival bookkeeping, so a crash can never
+ * keep half of a tick.
+ */
+export interface TickCommit {
+  /** The episode the turn lived, if it lived one. */
+  readonly episode: EpisodeInput | null
+  /** The lingering note the turn kept for its future self, if any. */
+  readonly note: NoteInput | null
+  /** How the turn changed the open loops. */
+  readonly openLoops: TurnFiling["openLoops"]
+  /** The open loop autonomic filing settled on, to hold and strengthen. */
+  readonly focus: Thread | null
+  /** How I feel after the turn. */
+  readonly drives: DriveLevels
+  /** Memories that surfaced this tick and should be strengthened. */
+  readonly touched: readonly MemoryId[]
 }
 
 export interface TurnFilerInput {
@@ -188,6 +222,8 @@ export interface TurnFilerInput {
   readonly inbox: readonly string[]
   readonly openLoops: readonly { readonly id: string; readonly title: string; readonly summary: string }[]
   readonly currentFocus: string | null
+  /** What came to mind this beat, with stable ids the filing can refer to. */
+  readonly recalls: readonly TurnRecall[]
 }
 
 export interface TurnFiler {

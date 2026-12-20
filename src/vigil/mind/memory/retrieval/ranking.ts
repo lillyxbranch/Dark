@@ -6,8 +6,9 @@
  * recency × importance × relevance × retention.
  *
  * Retention follows the forgetting curve `R = exp(-Δt / S)`, where the
- * stability `S` grows with importance and with use (access count) - so a memory
- * that mattered, or that was recalled before, fades more slowly.
+ * stability `S` grows with importance and with use (access count, with
+ * diminishing returns) - so a memory that mattered, or that was recalled
+ * before, fades more slowly.
  */
 
 import { clamp01 } from "../../../../shared/text"
@@ -43,8 +44,13 @@ export const recency = (ageDays: number): number => Math.exp(-ageDays / RECENCY_
 /** Importance on a 0..1 scale: episodes carry 1..10, notes carry strength 0..1. */
 export const importanceFactor = (importance: number): number => clamp01(importance)
 
+/**
+ * Stability from importance and use: important memories fade slower, and each
+ * access helps, but less than the one before (logarithmic), so a memory that is
+ * recalled constantly can never become immortal and freeze the top of recall.
+ */
 export const stabilityDays = (importance01: number, accessCount: number): number =>
-  STABILITY_BASE_DAYS * (0.5 + clamp01(importance01)) * (1 + Math.max(0, accessCount))
+  STABILITY_BASE_DAYS * (0.5 + clamp01(importance01)) * (1 + Math.log1p(Math.max(0, accessCount)))
 
 export const retention = (ageDays: number, stability: number): number =>
   stability <= 0 ? 0 : Math.exp(-ageDays / stability)

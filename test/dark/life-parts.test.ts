@@ -80,7 +80,7 @@ test.skipIf(!hasBwrap)(
     }
 
     // The part's section reached the model through the host.
-    expect(scripted.turns[0]?.context).toContain("The room feels calm.")
+    expect(scripted.turns[0]?.prompt).toContain("The room feels calm.")
     const events = jsonl.lines().map((line) => JSON.parse(line) as { type: string; data: Record<string, unknown> })
     expect(events.some((event) => event.type === "vigil.part" && event.data.part === "part_mood" && event.data.active === true)).toBe(
       true,
