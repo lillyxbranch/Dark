@@ -60,6 +60,17 @@ export interface AnswerFormat {
   readonly schema: Record<string, unknown>
 }
 
+/**
+ * A backstop on one sleep generation, above the SubQ layer's own generation
+ * budget: if the provider layer ever fails to bound a call, consolidation
+ * still ends instead of hanging on a dead connection.
+ */
+export const SLEEP_CALL_TIMEOUT_MS = 10 * 60_000
+
+/** One generation, bounded: sleep never waits on a call forever. */
+const bounded = (effect: Effect.Effect<string, unknown>): Effect.Effect<string, unknown> =>
+  effect.pipe(Effect.timeout(SLEEP_CALL_TIMEOUT_MS))
+
 /** The format extraction answers in: notes the memory can store as they are. */
 export const extractionFormat: AnswerFormat = { name: "extracted_notes", schema: EXTRACTION_SCHEMA }
 
@@ -83,16 +94,18 @@ export const sleepModelFrom = (
     options?: { readonly effort?: ReasoningEffort },
   ) => Effect.Effect<string, unknown>,
 ): SleepModel => ({
-  dayPage: (day) => generate(dayPagePrompt(day), undefined, { effort: "high" }),
+  dayPage: (day) => bounded(generate(dayPagePrompt(day), undefined, { effort: "high" })),
   extract: (episodes, contradictions) =>
-    generate(extractPrompt(episodes, contradictions), extractionFormat, { effort: "high" }).pipe(
+    bounded(generate(extractPrompt(episodes, contradictions), extractionFormat, { effort: "high" })).pipe(
       Effect.map(parseExtractedNotes),
     ),
-  gist: (memory) => generate(gistPrompt(memory), undefined, { effort: "low" }),
+  gist: (memory) => bounded(generate(gistPrompt(memory), undefined, { effort: "low" })),
   reflect: (pages) =>
-    generate(reflectPrompt(pages), reflectionFormat, { effort: "max" }).pipe(Effect.map(parseReflection)),
+    bounded(generate(reflectPrompt(pages), reflectionFormat, { effort: "max" })).pipe(
+      Effect.map(parseReflection),
+    ),
   evolveSelf: (currentSelf, episodes) =>
-    generate(evolveSelfPrompt(currentSelf, episodes), undefined, { effort: "high" }).pipe(
+    bounded(generate(evolveSelfPrompt(currentSelf, episodes), undefined, { effort: "high" })).pipe(
       Effect.map((raw) => {
         const trimmed = raw.trim()
         return trimmed.length === 0 || trimmed.toUpperCase() === "NONE" ? null : trimmed

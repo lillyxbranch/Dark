@@ -128,6 +128,9 @@ export const heuristicFiling = (input: TurnFilerInput): TurnFiling => {
   }
 }
 
+/** How long filing may take before the beat's own bookkeeping falls back to the heuristic. */
+export const FILER_TIMEOUT_MS = 60_000
+
 export const makeTurnFiler = (
   generate: (
     prompt: string,
@@ -137,6 +140,8 @@ export const makeTurnFiler = (
 ): TurnFiler => ({
   file: (input) =>
     generate(filingPrompt(input), filingFormat, { effort: "low" }).pipe(
+      // A beat never waits on its own bookkeeping: fall back to the heuristic.
+      Effect.timeout(FILER_TIMEOUT_MS),
       Effect.map((raw) => parseTurnFiling(raw) ?? heuristicFiling(input)),
       Effect.catchCause(() => Effect.succeed(heuristicFiling(input))),
     ),

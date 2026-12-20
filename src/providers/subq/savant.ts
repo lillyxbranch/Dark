@@ -12,10 +12,13 @@ import type {
 import { TickError as TickFailure } from "../../vigil/mind/tick/ports"
 import { asRecord, asText, parseJson } from "../../shared/read"
 import {
+  CONNECT_TIMEOUT_MS,
   metadataOf,
   parseRetryAfter,
   SubqError,
+  timeoutError,
   usageFrom,
+  withDeadline,
   withRetry,
   type RequestMetadata,
   type RetryOptions,
@@ -108,7 +111,18 @@ export interface SavantOptions extends RetryOptions {
   readonly maxTokens?: number
   /** A few tracing facts (room, tick, boot) attached to every request. */
   readonly metadata?: RequestMetadata
+  /** How long an SSE stream may sit silent between chunks. Defaults to 30 s. */
+  readonly streamIdleTimeoutMs?: number
 }
+
+/** How long an SSE stream may sit silent between chunks before it is aborted. */
+export const STREAM_IDLE_TIMEOUT_MS = 30_000
+
+/** The total budget of one turn request: the tick's own ten minutes. */
+export const TURN_TIMEOUT_MS = 10 * 60_000
+
+/** The total budget of one one-shot generation: filing, extraction, sleep work. */
+export const GENERATE_TIMEOUT_MS = 5 * 60_000
 
 /** Savant as the harness uses it: the tick's Model, and one-shot generation for sleep. */
 export interface Savant extends Model {
@@ -269,58 +283,74 @@ const streamTruncated = (): SubqError =>
 
 /**
  * Read one SSE body to its `[DONE]`, folding every data event into the reply.
- * A stream that ends early is a failure, never a short answer.
+ * A stream that ends early is a failure, never a short answer; one that sits
+ * silent between chunks is aborted at the idle deadline.
  */
-const readStream = (response: Response, reply: Reply): Effect.Effect<Reply, SubqError> =>
-  Effect.tryPromise({
-    try: async (signal) => {
-      if (response.body === null) throw streamTruncated()
-      const reader = response.body.getReader()
-      const decoder = new TextDecoder()
-      let buffer = ""
-      let folded = reply
-      let done = false
+const readStream = (
+  response: Response,
+  reply: Reply,
+  idleTimeoutMs: number,
+): Effect.Effect<Reply, SubqError> =>
+  Effect.gen(function* () {
+    if (response.body === null) return yield* Effect.fail(streamTruncated())
+    const reader = response.body.getReader()
+    const decoder = new TextDecoder()
+    let buffer = ""
+    let folded = reply
+    let done = false
+    let received = false
 
-      const handle = (line: string): void => {
-        if (!line.startsWith("data:")) return
-        const data = line.slice(5).trim()
-        if (data === "[DONE]") {
-          done = true
-          return
-        }
-        if (data.length === 0) return
-        let chunk: unknown
-        try {
-          chunk = JSON.parse(data) as unknown
-        } catch {
-          return
-        }
-        folded = applyChunk(folded, chunk)
+    const handle = (line: string): void => {
+      if (!line.startsWith("data:")) return
+      const data = line.slice(5).trim()
+      if (data === "[DONE]") {
+        done = true
+        return
       }
-
+      if (data.length === 0) return
+      let chunk: unknown
       try {
-        while (!done && !signal.aborted) {
-          const { value, done: ended } = await reader.read()
-          if (ended) break
-          buffer += decoder.decode(value, { stream: true })
-          let newline = buffer.indexOf("\n")
-          while (newline >= 0 && !done) {
-            handle(buffer.slice(0, newline).replace(/\r$/, ""))
-            buffer = buffer.slice(newline + 1)
-            newline = buffer.indexOf("\n")
-          }
-        }
-        if (!done && buffer.trim().length > 0) handle(buffer.trim())
-      } finally {
-        await reader.cancel().catch(() => {})
+        chunk = JSON.parse(data) as unknown
+      } catch {
+        return
       }
-      if (!done) throw streamTruncated()
-      return folded
-    },
-    catch: (cause) =>
-      cause instanceof SubqError
-        ? cause
-        : new SubqError({ status: 0, code: "stream_failed", message: describe(cause) }),
+      folded = applyChunk(folded, chunk)
+    }
+
+    yield* Effect.gen(function* () {
+      while (!done) {
+        const next = yield* Effect.tryPromise({
+          try: () => reader.read(),
+          catch: (cause) => new SubqError({ status: 0, code: "stream_failed", message: describe(cause) }),
+        }).pipe(
+          Effect.timeout(idleTimeoutMs),
+          Effect.catchTag("TimeoutError", () =>
+            Effect.fail(
+              timeoutError(
+                received
+                  ? "The stream stopped sending mid-answer."
+                  : "The stream did not start sending in time.",
+                // Nothing arrived yet: the request can be replayed safely.
+                !received,
+              ),
+            ),
+          ),
+        )
+        if (next.done) break
+        if (next.value !== undefined && next.value.length > 0) received = true
+        buffer += decoder.decode(next.value, { stream: true })
+        let newline = buffer.indexOf("\n")
+        while (newline >= 0 && !done) {
+          handle(buffer.slice(0, newline).replace(/\r$/, ""))
+          buffer = buffer.slice(newline + 1)
+          newline = buffer.indexOf("\n")
+        }
+      }
+      if (!done && buffer.trim().length > 0) handle(buffer.trim())
+    }).pipe(Effect.ensuring(Effect.promise(() => reader.cancel().catch(() => {}))))
+
+    if (!done) return yield* Effect.fail(streamTruncated())
+    return folded
   })
 
 /** The JSON of a response body, defensively read. */
@@ -408,19 +438,21 @@ export const makeSavant = (options: SavantOptions = {}): Savant => {
   const fetchImpl = options.fetch ?? fetch
   const baseUrl = options.baseUrl ?? SUBQ_BASE_URL
   const model = options.model ?? SAVANT_MODEL
+  const connectTimeoutMs = options.connectTimeoutMs ?? CONNECT_TIMEOUT_MS
+  const idleTimeoutMs = options.streamIdleTimeoutMs ?? STREAM_IDLE_TIMEOUT_MS
 
   const post = (body: Record<string, unknown>): Effect.Effect<Response, SubqError> =>
-    withRetry(
-      Effect.gen(function* () {
-        const apiKey = subqApiKey(options.apiKey)
-        if (apiKey === undefined) {
-          return yield* new SubqError({
-            status: 0,
-            code: "missing_api_key",
-            message: "No SubQ API key: set SUBQ_API_KEY_ALT in the environment.",
-          })
-        }
-        const response = yield* Effect.tryPromise({
+    Effect.gen(function* () {
+      const apiKey = subqApiKey(options.apiKey)
+      if (apiKey === undefined) {
+        return yield* new SubqError({
+          status: 0,
+          code: "missing_api_key",
+          message: "No SubQ API key: set SUBQ_API_KEY_ALT in the environment.",
+        })
+      }
+      const response = yield* withDeadline(
+        Effect.tryPromise({
           try: (signal) =>
             fetchImpl(`${baseUrl}/chat/completions`, {
               method: "POST",
@@ -429,17 +461,18 @@ export const makeSavant = (options: SavantOptions = {}): Savant => {
               signal,
             }),
           catch: (cause) => new SubqError({ status: 0, code: "network_error", message: describe(cause) }),
-        })
-        if (response.ok) return response
-        const text = yield* Effect.tryPromise({
-          try: () => response.text(),
-          catch: (cause) =>
-            new SubqError({ status: response.status, code: "unreadable_body", message: describe(cause) }),
-        })
-        return yield* Effect.fail(chatError(response, text))
-      }),
-      options,
-    )
+        }),
+        connectTimeoutMs,
+        () => timeoutError("SubQ did not start answering in time.", true),
+      )
+      if (response.ok) return response
+      const text = yield* Effect.tryPromise({
+        try: () => response.text(),
+        catch: (cause) =>
+          new SubqError({ status: response.status, code: "unreadable_body", message: describe(cause) }),
+      })
+      return yield* Effect.fail(chatError(response, text))
+    })
 
   const ask = (
     messages: readonly ChatMessage[],
@@ -450,38 +483,47 @@ export const makeSavant = (options: SavantOptions = {}): Savant => {
       readonly maxTokens?: number
       readonly responseFormat?: ResponseFormat
     },
+    totalTimeoutMs: number,
   ): Effect.Effect<Reply, SubqError> =>
-    Effect.gen(function* () {
-      const metadata = options.metadata === undefined ? {} : metadataOf(options.metadata())
-      const response = yield* post({
-        model,
-        messages,
-        ...(shape.stream ? { stream: true } : {}),
-        ...(shape.tools === undefined || shape.tools.length === 0
-          ? {}
-          : { tools: shape.tools, tool_choice: "auto" }),
-        ...(shape.effort === undefined ? {} : { reasoning_effort: shape.effort }),
-        ...(shape.maxTokens === undefined ? {} : { max_tokens: shape.maxTokens }),
-        ...(shape.responseFormat === undefined
-          ? {}
-          : {
-              response_format: {
-                type: "json_schema",
-                json_schema: {
-                  name: shape.responseFormat.name,
-                  strict: true,
-                  schema: shape.responseFormat.schema,
+    withRetry(
+      Effect.gen(function* () {
+        const metadata = options.metadata === undefined ? {} : metadataOf(options.metadata())
+        const response = yield* post({
+          model,
+          messages,
+          ...(shape.stream ? { stream: true } : {}),
+          ...(shape.tools === undefined || shape.tools.length === 0
+            ? {}
+            : { tools: shape.tools, tool_choice: "auto" }),
+          ...(shape.effort === undefined ? {} : { reasoning_effort: shape.effort }),
+          ...(shape.maxTokens === undefined ? {} : { max_tokens: shape.maxTokens }),
+          ...(shape.responseFormat === undefined
+            ? {}
+            : {
+                response_format: {
+                  type: "json_schema",
+                  json_schema: {
+                    name: shape.responseFormat.name,
+                    strict: true,
+                    schema: shape.responseFormat.schema,
+                  },
                 },
-              },
-            }),
-        ...(options.promptCacheKey === undefined ? {} : { prompt_cache_key: options.promptCacheKey }),
-        ...(Object.keys(metadata).length === 0 ? {} : { metadata }),
-      })
-      const streaming = (response.headers.get("content-type") ?? "").includes("text/event-stream")
-      if (streaming) return yield* readStream(response, emptyReply())
-      const raw = yield* readJson(response)
-      return replyFromMessage(raw)
-    })
+              }),
+          ...(options.promptCacheKey === undefined ? {} : { prompt_cache_key: options.promptCacheKey }),
+          ...(Object.keys(metadata).length === 0 ? {} : { metadata }),
+        })
+        const streaming = (response.headers.get("content-type") ?? "").includes("text/event-stream")
+        if (streaming) return yield* readStream(response, emptyReply(), idleTimeoutMs)
+        const raw = yield* readJson(response)
+        return replyFromMessage(raw)
+      }),
+      options,
+    ).pipe(
+      Effect.timeout(totalTimeoutMs),
+      Effect.catchTag("TimeoutError", () =>
+        Effect.fail(timeoutError("The SubQ call ran past its total deadline.", false)),
+      ),
+    )
 
   const turn = (input: ModelTurn): Effect.Effect<TurnReport, TickError> =>
     Effect.gen(function* () {
@@ -503,12 +545,16 @@ export const makeSavant = (options: SavantOptions = {}): Savant => {
         // (computer.power, computer.open, amazon.activate) are usable immediately.
         const tools = functionTools(input.tools.specs)
         const attempt = yield* Effect.result(
-          ask(messages, {
-            tools,
-            stream: true,
-            ...(cap === undefined ? {} : { maxTokens: cap }),
-            ...(input.reasoningEffort === undefined ? {} : { effort: input.reasoningEffort }),
-          }),
+          ask(
+            messages,
+            {
+              tools,
+              stream: true,
+              ...(cap === undefined ? {} : { maxTokens: cap }),
+              ...(input.reasoningEffort === undefined ? {} : { effort: input.reasoningEffort }),
+            },
+            TURN_TIMEOUT_MS,
+          ),
         )
 
         if (Result.isFailure(attempt)) {
@@ -616,14 +662,18 @@ export const makeSavant = (options: SavantOptions = {}): Savant => {
         { role: "user", content: prompt },
       ]
       // Streamed like the ticks: a long extraction may outlast a quiet connection.
-      const reply = yield* ask(messages, {
-        stream: true,
-        ...(generateOptions?.effort === undefined ? {} : { effort: generateOptions.effort }),
-        ...(generateOptions?.responseFormat === undefined
-          ? {}
-          : { responseFormat: generateOptions.responseFormat }),
-        ...(options.maxTokens === undefined ? {} : { maxTokens: options.maxTokens }),
-      })
+      const reply = yield* ask(
+        messages,
+        {
+          stream: true,
+          ...(generateOptions?.effort === undefined ? {} : { effort: generateOptions.effort }),
+          ...(generateOptions?.responseFormat === undefined
+            ? {}
+            : { responseFormat: generateOptions.responseFormat }),
+          ...(options.maxTokens === undefined ? {} : { maxTokens: options.maxTokens }),
+        },
+        GENERATE_TIMEOUT_MS,
+      )
       return reply.content ?? ""
     })
 
