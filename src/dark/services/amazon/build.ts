@@ -1,7 +1,8 @@
 import { Deferred, Effect } from "effect"
-import { randomUUID } from "node:crypto"
+import { createHash, randomUUID } from "node:crypto"
 import { existsSync, mkdirSync, readFileSync, renameSync, rmSync, writeFileSync } from "node:fs"
 import { join } from "node:path"
+import { safeSegment } from "../../../shared/path"
 import { orderFieldProblem, type OrderEntry, type OrderFile } from "../../../vigil/body/computer/apps/amazon"
 import { sourceHash, type DeliveredManifest } from "../../../vigil/body/parts/loader"
 import type { Decide } from "../../../vigil/mind/subconscious"
@@ -166,10 +167,18 @@ const cancelRequested = (ordersDir: string, orderId: string): boolean => {
   }
 }
 
+/**
+ * The part id names a directory, so it must be one stable, safe segment. The
+ * digest covers the whole order id: a UUIDv7's leading characters are only a
+ * timestamp, so slicing the id itself would collide for orders made in the
+ * same window and let one delivery overwrite another.
+ */
 const partIdFor = (order: OrderFile): string => {
   const slug = order.name.toLowerCase().replace(/[^a-z0-9_-]+/g, "_").slice(0, 32)
-  const suffix = order.id.replace(/^ord_/, "").slice(0, 8)
-  return `part_${slug}_${suffix}`
+  const digest = createHash("sha256").update(order.id).digest("hex").slice(0, 16)
+  const partId = `part_${slug}_${digest}`
+  if (!safeSegment(partId)) throw new Error("Refusing a part id that is not one safe segment.")
+  return partId
 }
 
 export interface ProcessResult {

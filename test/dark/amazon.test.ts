@@ -6,7 +6,7 @@ import { join } from "node:path"
 import { fileAmazonWorld, type OrderFile } from "../../src/vigil/body/computer/apps/amazon"
 import { filePartSource, inMemoryParts, makePartLoader, sourceHash } from "../../src/vigil/body/parts/loader"
 import { inProcessHost } from "../../src/vigil/body/parts/host"
-import { processOrder, stagePart, type AmazonEvent } from "../../src/dark/services/amazon/build"
+import { processOrder, stagePart, type AmazonEvent, type ProcessResult } from "../../src/dark/services/amazon/build"
 import { judgeAdmissibility, VAGUE_UNAVAILABLE_NOTES } from "../../src/dark/services/amazon/admissibility"
 import { sweepWorldOrders } from "../../src/dark/services/amazon/watch"
 
@@ -257,6 +257,49 @@ describe("dark amazon service: Snap admissibility + Savant single-file codegen +
     const activated = await Effect.runPromise(loader.activate(partId, "2026-12-20T00:00:00.000Z"))
     expect(activated.ok).toBe(true)
     expect(rendered).toEqual(["The dark is quiet."])
+  })
+
+  test("orders whose ids differ only after the old 65-second window deliver distinct parts", async () => {
+    const { ordersDir, inventoryDir, amazon } = scratchRoom()
+    // UUIDv7 order ids are time-ordered: the old part id kept just their first
+    // 8 characters, which are identical for every order made in one ~65s window.
+    const first = makeOrder({ id: "ord_0190a0000000aaa", name: "mood_clock" })
+    const second = makeOrder({ id: "ord_0190a0000000bbb", name: "mood_clock" })
+    expect(first.id.slice(4, 12)).toBe(second.id.slice(4, 12))
+    amazon.writeOrder(first)
+    amazon.writeOrder(second)
+
+    const sources = new Map([
+      [first.id, PROMPT_SECTION_SOURCE.replace("The dark is quiet.", "The first dark is quiet.")],
+      [second.id, PROMPT_SECTION_SOURCE.replace("The dark is quiet.", "The second dark is quiet.")],
+    ])
+    const results: ProcessResult[] = []
+    for (const entry of amazon.listOrders()) {
+      results.push(
+        await Effect.runPromise(
+          processOrder(entry, {
+            ordersDir,
+            inventoryDir,
+            generate: () => Effect.succeed(sources.get(entry.order.id)!),
+          }),
+        ),
+      )
+    }
+
+    expect(results.map((result) => result.status)).toEqual(["delivered", "delivered"])
+    const partIdByOrder = new Map(results.map((result) => [result.orderId, result.partId!]))
+    const firstPart = partIdByOrder.get(first.id)!
+    const secondPart = partIdByOrder.get(second.id)!
+    expect(firstPart).not.toBe(secondPart)
+    expect(firstPart).toMatch(/^part_mood_clock_[0-9a-f]{16}$/)
+    expect(secondPart).toMatch(/^part_mood_clock_[0-9a-f]{16}$/)
+    // Neither delivery overwrote the other's index.ts.
+    const firstSource = readFileSync(join(inventoryDir, firstPart, "index.ts"), "utf8")
+    const secondSource = readFileSync(join(inventoryDir, secondPart, "index.ts"), "utf8")
+    expect(firstSource).toContain("The first dark is quiet.")
+    expect(firstSource).not.toContain("The second dark is quiet.")
+    expect(secondSource).toContain("The second dark is quiet.")
+    expect(secondSource).not.toContain("The first dark is quiet.")
   })
 
   test("a cancel written during a slow generation stops delivery and marks the order cancelled", async () => {
