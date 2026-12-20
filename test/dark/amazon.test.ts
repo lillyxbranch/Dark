@@ -377,6 +377,96 @@ describe("dark amazon service: Snap admissibility + Savant single-file codegen +
     expect(generated).toBe(1)
   })
 
+  test("a sweep builds at most four orders at once and every order completes", async () => {
+    const { worldDir, amazon } = scratchRoom()
+    for (let index = 0; index < 6; index++) {
+      amazon.writeOrder(makeOrder({ id: `ord_conc_${index}`, name: `conc_${index}` }))
+    }
+
+    const gate = Deferred.makeUnsafe<void>()
+    const fourRunning = Deferred.makeUnsafe<void>()
+    let running = 0
+    let peak = 0
+
+    const outcome = await Effect.runPromise(
+      Effect.gen(function* () {
+        const fiber = yield* sweepWorldOrders({
+          worldDir,
+          generate: () =>
+            Effect.gen(function* () {
+              running += 1
+              peak = Math.max(peak, running)
+              if (running === 4) yield* Deferred.succeed(fourRunning, undefined)
+              yield* Deferred.await(gate)
+              running -= 1
+              return PROMPT_SECTION_SOURCE
+            }),
+        }).pipe(Effect.forkChild)
+
+        // A sequential loop never fills four slots: it would time out here.
+        const sawFour = yield* Deferred.await(fourRunning).pipe(
+          Effect.as(true),
+          Effect.raceFirst(Effect.sleep(500).pipe(Effect.as(false))),
+        )
+        yield* Deferred.succeed(gate, undefined)
+        const results = yield* Fiber.join(fiber)
+        return { sawFour, results }
+      }),
+    )
+
+    expect(outcome.sawFour).toBe(true)
+    expect(peak).toBe(4)
+    expect(outcome.results).toHaveLength(6)
+  }, 20_000)
+
+  test("one slow order does not prevent the others from starting", async () => {
+    const { worldDir, amazon } = scratchRoom()
+    for (let index = 0; index < 6; index++) {
+      amazon.writeOrder(makeOrder({ id: `ord_slow_${index}`, name: `slow_${index}` }))
+    }
+
+    const slowStarted = Deferred.makeUnsafe<void>()
+    const releaseSlow = Deferred.makeUnsafe<void>()
+    const fiveDelivered = Deferred.makeUnsafe<void>()
+    let calls = 0
+    let delivered = 0
+
+    const outcome = await Effect.runPromise(
+      Effect.gen(function* () {
+        const fiber = yield* sweepWorldOrders({
+          worldDir,
+          generate: () =>
+            Effect.gen(function* () {
+              calls += 1
+              if (calls === 1) {
+                yield* Deferred.succeed(slowStarted, undefined)
+                yield* Deferred.await(releaseSlow)
+              }
+              return PROMPT_SECTION_SOURCE
+            }),
+          onEvent: (event) => {
+            if (event.type !== "amazon.delivered") return
+            delivered += 1
+            if (delivered === 5) Deferred.doneUnsafe(fiveDelivered, Effect.void)
+          },
+        }).pipe(Effect.forkChild)
+
+        yield* Deferred.await(slowStarted)
+        // While the slow order is still building, the other five must deliver.
+        const fiveDone = yield* Deferred.await(fiveDelivered).pipe(
+          Effect.as(true),
+          Effect.raceFirst(Effect.sleep(5_000).pipe(Effect.as(false))),
+        )
+        yield* Deferred.succeed(releaseSlow, undefined)
+        const results = yield* Fiber.join(fiber)
+        return { fiveDone, results }
+      }),
+    )
+
+    expect(outcome.fiveDone).toBe(true)
+    expect(outcome.results).toHaveLength(6)
+  }, 20_000)
+
   test("parallel atomic writes to one path do not corrupt it", async () => {
     const { ordersDir, inventoryDir } = scratchRoom()
     const root = join(import.meta.dir, "../..")
