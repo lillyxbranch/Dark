@@ -1,5 +1,5 @@
 import { Effect } from "effect"
-import { mkdirSync, renameSync, writeFileSync } from "node:fs"
+import { existsSync, mkdirSync, readFileSync, renameSync, rmSync, writeFileSync } from "node:fs"
 import { join } from "node:path"
 import type { OrderEntry, OrderFile } from "../../../vigil/body/computer/apps/amazon"
 import { sourceHash, type DeliveredManifest } from "../../../vigil/body/parts/loader"
@@ -31,6 +31,94 @@ export type AmazonEvent =
   | { readonly type: "amazon.cancelled"; readonly room: string; readonly orderId: string }
 
 const TERMINAL: ReadonlySet<OrderStatusName> = new Set(["delivered", "rejected", "failed", "cancelled"])
+
+/** Where parts are assembled before they become visible: a dot directory no scan reads. */
+export const PART_STAGING_DIR = ".staging"
+
+export interface StagedPart {
+  /** The private directory holding the complete part; invisible to inventory scans. */
+  readonly stagingDir: string
+  /** Where the part appears once committed. */
+  readonly partDir: string
+  /** Rename the staged part into place; an identical redelivery is a no-op. */
+  readonly commit: () => void
+  /** Throw the staged files away, leaving inventory untouched. */
+  readonly discard: () => void
+}
+
+const readManifest = (path: string): DeliveredManifest | null => {
+  try {
+    return JSON.parse(readFileSync(path, "utf8")) as DeliveredManifest
+  } catch {
+    return null
+  }
+}
+
+/**
+ * Write a part into a private staging directory inside inventory. Nothing is
+ * visible to the room until `commit` renames the whole directory into place:
+ * a crash midway leaves housekeeping behind, never half a part, and
+ * concurrent deliveries each own their staging directory so their files can
+ * never interleave.
+ */
+export const stagePart = (
+  inventoryDir: string,
+  partId: string,
+  source: string,
+  manifest: DeliveredManifest,
+): StagedPart => {
+  const stagingRoot = join(inventoryDir, PART_STAGING_DIR)
+  const stagingDir = join(stagingRoot, `${partId}.${Bun.randomUUIDv7()}`)
+  const partDir = join(inventoryDir, partId)
+
+  const discard = (): void => {
+    rmSync(stagingDir, { recursive: true, force: true })
+  }
+
+  mkdirSync(stagingDir, { recursive: true })
+  try {
+    writeFileSync(join(stagingDir, "index.ts"), source, "utf8")
+    writeFileSync(join(stagingDir, "part.json"), `${JSON.stringify(manifest, null, 2)}\n`)
+  } catch (cause) {
+    discard()
+    throw cause
+  }
+
+  const commit = (): void => {
+    try {
+      renameSync(stagingDir, partDir)
+      return
+    } catch (cause) {
+      // Nothing sits there: the delivery itself is what failed.
+      if (!existsSync(partDir)) {
+        discard()
+        throw cause
+      }
+    }
+    // Something already sits where the part goes. The same delivery is simply
+    // kept; a different one replaces it whole - never file by file.
+    if (readManifest(join(partDir, "part.json"))?.source_hash === manifest.source_hash) {
+      discard()
+      return
+    }
+    const aside = join(stagingRoot, `${partId}.${Bun.randomUUIDv7()}.old`)
+    renameSync(partDir, aside)
+    try {
+      renameSync(stagingDir, partDir)
+    } catch (cause) {
+      try {
+        renameSync(aside, partDir)
+      } catch {
+        // The old part stays whole in staging; nothing half-written is visible.
+      }
+      discard()
+      throw cause
+    }
+    rmSync(aside, { recursive: true, force: true })
+  }
+
+  return { stagingDir, partDir, commit, discard }
+}
 
 const writeJsonAtomic = (path: string, value: unknown): void => {
   const tmp = `${path}.tmp`
@@ -155,14 +243,16 @@ export const processOrder = (entry: OrderEntry, deps: AmazonDeps): Effect.Effect
         }),
       )
       if (verification.ok) {
-        const partDir = join(deps.inventoryDir, partId)
-        mkdirSync(partDir, { recursive: true })
-        writeFileSync(join(partDir, "index.ts"), source, "utf8")
         const manifest: DeliveredManifest = {
           ...baseManifest,
           source_hash: sourceHash(source),
         }
-        writeJsonAtomic(join(partDir, "part.json"), manifest)
+        try {
+          stagePart(deps.inventoryDir, partId, source, manifest).commit()
+        } catch (cause) {
+          lastError = cause instanceof Error ? cause.message : String(cause)
+          break
+        }
         writeStatus(
           deps.ordersDir,
           order.id,

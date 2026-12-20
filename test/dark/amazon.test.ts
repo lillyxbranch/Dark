@@ -4,9 +4,9 @@ import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync
 import { tmpdir } from "node:os"
 import { join } from "node:path"
 import { fileAmazonWorld, type OrderFile } from "../../src/vigil/body/computer/apps/amazon"
-import { filePartSource, inMemoryParts, makePartLoader } from "../../src/vigil/body/parts/loader"
+import { filePartSource, inMemoryParts, makePartLoader, sourceHash } from "../../src/vigil/body/parts/loader"
 import { inProcessHost } from "../../src/vigil/body/parts/host"
-import { processOrder, type AmazonEvent } from "../../src/dark/services/amazon/build"
+import { processOrder, stagePart, type AmazonEvent } from "../../src/dark/services/amazon/build"
 import { VAGUE_UNAVAILABLE_NOTES } from "../../src/dark/services/amazon/admissibility"
 import { sweepWorldOrders } from "../../src/dark/services/amazon/watch"
 
@@ -178,5 +178,70 @@ describe("dark amazon service: Snap admissibility + Savant single-file codegen +
     const activated = await Effect.runPromise(loader.activate(partId, "2026-12-20T00:00:00.000Z"))
     expect(activated.ok).toBe(true)
     expect(rendered).toEqual(["The dark is quiet."])
+  })
+})
+
+describe("dark amazon service: delivery is staged and atomic", () => {
+  const partSource = (n: number): string => `export default { n: ${n} }\n`
+  const manifestFor = (partId: string, source: string) => ({
+    id: partId,
+    name: partId,
+    kind: "actuator",
+    main: "index.ts",
+    source_hash: sourceHash(source),
+  })
+
+  test("a crash after staging leaves no visible part", () => {
+    const { inventoryDir, amazon } = scratchRoom()
+    const source = partSource(1)
+    const staged = stagePart(inventoryDir, "part_staged", source, manifestFor("part_staged", source))
+
+    // Both files are written, but only inside the staging directory...
+    expect(staged.stagingDir.startsWith(join(inventoryDir, ".staging"))).toBe(true)
+    expect(readFileSync(join(staged.stagingDir, "index.ts"), "utf8")).toBe(source)
+    expect(existsSync(join(staged.stagingDir, "part.json"))).toBe(true)
+    // ...which no inventory scan looks at: a crash here shows nothing.
+    expect(amazon.listInventory()).toEqual([])
+    expect(filePartSource(inventoryDir).list()).toEqual([])
+    expect(existsSync(join(inventoryDir, "part_staged"))).toBe(false)
+
+    staged.commit()
+    expect(amazon.listInventory().map((manifest) => manifest.id)).toEqual(["part_staged"])
+    expect(filePartSource(inventoryDir).read("part_staged")?.source).toBe(source)
+  })
+
+  test("concurrent deliveries never interleave one part's files with another's", () => {
+    const { inventoryDir, amazon } = scratchRoom()
+    const sources = Array.from({ length: 8 }, (_, index) => partSource(index))
+    const staged = sources.map((source, index) =>
+      stagePart(inventoryDir, `part_${index}`, source, manifestFor(`part_${index}`, source)),
+    )
+
+    // Every delivery is fully written before any of them is committed.
+    expect(amazon.listInventory()).toEqual([])
+    for (const delivery of [...staged].reverse()) delivery.commit()
+
+    for (const [index, source] of sources.entries()) {
+      const directory = join(inventoryDir, `part_${index}`)
+      const manifest = JSON.parse(readFileSync(join(directory, "part.json"), "utf8")) as { source_hash: string }
+      expect(readFileSync(join(directory, "index.ts"), "utf8")).toBe(source)
+      expect(manifest.source_hash).toBe(sourceHash(source))
+    }
+  })
+
+  test("redelivering a part replaces it whole, and an identical delivery is a no-op", () => {
+    const { inventoryDir, amazon } = scratchRoom()
+    const first = partSource(1)
+    stagePart(inventoryDir, "part_red", first, manifestFor("part_red", first)).commit()
+
+    // The same source again: the delivered part is kept as it is.
+    stagePart(inventoryDir, "part_red", first, manifestFor("part_red", first)).commit()
+    expect(filePartSource(inventoryDir).read("part_red")?.source).toBe(first)
+
+    // A different source: the old directory is swapped out whole.
+    const second = partSource(2)
+    stagePart(inventoryDir, "part_red", second, manifestFor("part_red", second)).commit()
+    expect(amazon.listInventory().map((manifest) => manifest.id)).toEqual(["part_red"])
+    expect(filePartSource(inventoryDir).read("part_red")?.source).toBe(second)
   })
 })
