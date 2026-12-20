@@ -130,7 +130,7 @@ describe("memory: day pages", () => {
 
     expect(memory.dayPage("2026-12-19")).toEqual({
       day: "2026-12-19",
-      page: null,
+      page: "- morning\n- night",
       episodeCount: 2,
       consolidatedAt: null,
     })

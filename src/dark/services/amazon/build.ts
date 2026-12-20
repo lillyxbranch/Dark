@@ -7,7 +7,7 @@ import { orderFieldProblem, type OrderEntry, type OrderFile } from "../../../vig
 import { sourceHash, type DeliveredManifest } from "../../../vigil/body/parts/loader"
 import type { Decide } from "../../../vigil/mind/subconscious"
 import type { ReasoningEffort } from "../../../vigil/mind/tick/ports"
-import type { OrderStatusFile, OrderStatusName } from "../orders/watcher"
+import { isTerminalOrderStatus, type OrderStatusFile, type OrderStatusName } from "../orders/watcher"
 import { judgeAdmissibility, vagueUnavailableNote } from "./admissibility"
 import { buildPartPrompt, extractTypeScript } from "./prompt"
 import { verifyGeneratedSource } from "./verify"
@@ -31,8 +31,6 @@ export type AmazonEvent =
   | { readonly type: "amazon.rejected"; readonly room: string; readonly orderId: string; readonly reason: string; readonly note: string }
   | { readonly type: "amazon.failed"; readonly room: string; readonly orderId: string; readonly reason: string; readonly note: string }
   | { readonly type: "amazon.cancelled"; readonly room: string; readonly orderId: string }
-
-const TERMINAL: ReadonlySet<OrderStatusName> = new Set(["delivered", "rejected", "failed", "cancelled"])
 
 /** Where parts are assembled before they become visible: a dot directory no scan reads. */
 export const PART_STAGING_DIR = ".staging"
@@ -226,7 +224,7 @@ const processOrderUnlocked = (entry: OrderEntry, deps: AmazonDeps): Effect.Effec
     const now = deps.now ?? (() => new Date())
     const { order } = entry
 
-    if (entry.status !== null && TERMINAL.has(entry.status.status)) {
+    if (entry.status !== null && isTerminalOrderStatus(entry.status.status)) {
       return { orderId: order.id, status: "skipped" }
     }
 

@@ -10,6 +10,11 @@ export interface SleepPorts {
   readonly memory: Memory
   readonly model: SleepModel
   readonly judgeLinks?: (pairs: readonly NotePairToJudge[]) => Effect.Effect<readonly LinkJudgment[]>
+  /**
+   * The local day being lived, `YYYY-MM-DD`, read when the job runs. Its page
+   * stays a running digest: only days that have ended are written up.
+   */
+  readonly today?: () => string
 }
 
 /** How many episodes one night distills: sleep is bounded, the backlog waits. */
@@ -148,24 +153,37 @@ const noteSourceIds = (
 }
 
 /**
- * The nightly consolidation: write up every day that lived since its page was
- * written, distill undistilled episodes into notes, then link what belongs
+ * The nightly consolidation: write up every day that has ended since its page
+ * was written, distill undistilled episodes into notes, then link what belongs
  * together.
  *
+ * A day is written up once and is final afterwards. The day being lived keeps
+ * its running digest instead - it is never summarized mid-day, so a hundred
+ * episodes cost one page call, at the end, not one per batch. The final write
+ * carries the last episode it saw, so a page can never close over an episode
+ * written while the model was thinking.
+ *
  * Everything is derived from what memory already holds, so a restart changes
- * nothing: a day with a fresh page is skipped, a distilled episode is skipped,
- * and a link that exists is not duplicated.
+ * nothing: a written-up day is skipped, a distilled episode is skipped, and a
+ * link that exists is not duplicated.
  */
 export const nightly = (ports: SleepPorts): Effect.Effect<NightlyReport, unknown> =>
   Effect.gen(function* () {
     const days: string[] = []
+    const today = ports.today?.()
     for (const day of ports.memory.unconsolidatedDays()) {
+      if (today !== undefined && day >= today) continue
       const episodes = ports.memory.episodesOfDay(day)
       if (episodes.length === 0) continue
       const page = (yield* ports.model.dayPage({ day, episodes })).trim()
       if (page.length === 0) continue
-      ports.memory.writeDayPage({ day, page })
-      days.push(day)
+      const last = episodes[episodes.length - 1]
+      const written = ports.memory.writeDayPage({
+        day,
+        page,
+        ...(last === undefined ? {} : { through: last.id }),
+      })
+      if (written.consolidatedAt !== null) days.push(day)
     }
 
     const notes: string[] = []
