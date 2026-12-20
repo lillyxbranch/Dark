@@ -1,9 +1,20 @@
 import type { VigilEvent, VigilEventInput } from "./event"
 import { renderJsonl, renderTail } from "./render"
 
-/** A place log lines can go: stdout, stderr, or a buffer in a test. */
+/**
+ * A place log lines can go: stdout, stderr, or a buffer in a test.
+ *
+ * Buffered sinks add the lifecycle they need; synchronous ones (the stderr
+ * tail) leave it out, so a flush is always optional.
+ */
 export interface LogSink {
   readonly write: (chunk: string) => void
+  /** Push buffered chunks to their destination now. */
+  readonly flush?: () => Promise<void>
+  /** Drain without awaiting - the shutdown and signal path. */
+  readonly flushSync?: () => void
+  /** Flush and release the sink's resources (timers, handles). */
+  readonly close?: () => Promise<void>
 }
 
 /**
@@ -12,6 +23,10 @@ export interface LogSink {
  */
 export interface EventLog {
   readonly emit: (input: VigilEventInput) => void
+  /** Push every buffered event to its sinks. */
+  readonly flush: () => Promise<void>
+  /** Emergency drain for shutdown: no event is left in memory. */
+  readonly flushSync: () => void
 }
 
 export interface EventLogOptions {
@@ -35,6 +50,14 @@ export const makeEventLog = (options: EventLogOptions): EventLog => {
       }
       options.jsonl.write(renderJsonl(event))
       options.tail.write(renderTail(event, { color: options.color }))
+    },
+    flush: async () => {
+      await options.jsonl.flush?.()
+      await options.tail.flush?.()
+    },
+    flushSync: () => {
+      options.jsonl.flushSync?.()
+      options.tail.flushSync?.()
     },
   }
 }

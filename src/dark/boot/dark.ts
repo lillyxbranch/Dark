@@ -53,21 +53,32 @@ export const darkMain = (options: DarkOptions, runtime: DarkRuntime = {}) =>
   Effect.scoped(
     Effect.gen(function* () {
       const worldDir = resolve(process.cwd(), options.worldDir)
+      const roomIds = resolveBootRooms(options, worldDir)
       const logsDir = join(worldDir, "logs")
       mkdirSync(logsDir, { recursive: true })
       const worldLogPath = join(logsDir, "dark.jsonl")
 
+      // One writer per log file: the world, Amazon and every room all append
+      // to dark.jsonl through this single buffered sink, so their lines stay
+      // in order and one flush covers them all.
+      const worldJsonl = fileSink(worldLogPath)
       const worldLog = makeEventLog({
-        jsonl: fileSink(worldLogPath),
+        jsonl: worldJsonl,
         tail: prefixedSink("dark", stderrSink),
       })
 
-      const roomIds = resolveBootRooms(options, worldDir)
-
+      // Registered first so it runs last: every room has stopped (and said so)
+      // before the world's own shutdown line is written and the file closed.
       yield* Effect.addFinalizer(() =>
-        Effect.sync(() =>
-          worldLog.emit({ type: "dark.shutdown", source: "world", data: { world: worldDir, rooms: roomIds } }),
-        ),
+        Effect.gen(function* () {
+          yield* Effect.sync(() =>
+            worldLog.emit({ type: "dark.shutdown", source: "world", data: { world: worldDir, rooms: roomIds } }),
+          )
+          // The emergency drain is synchronous: even if the process is cut
+          // short right after the signal, the last events are already on disk.
+          yield* Effect.sync(() => worldLog.flushSync())
+          yield* Effect.promise(() => worldJsonl.close())
+        }),
       )
 
       yield* Effect.sync(() =>
@@ -80,7 +91,7 @@ export const darkMain = (options: DarkOptions, runtime: DarkRuntime = {}) =>
 
       if (options.amazon) {
         const amazonLog = makeEventLog({
-          jsonl: fileSink(worldLogPath),
+          jsonl: worldJsonl,
           tail: prefixedSink("amazon", stderrSink),
         })
         const savant = makeSavant({ metadata: () => ({ role: "amazon" }), log: amazonLog })
@@ -133,7 +144,7 @@ export const darkMain = (options: DarkOptions, runtime: DarkRuntime = {}) =>
           // The room's crashes are world log lines, but read on the tail as
           // this room's: the prefix is the room, not the world.
           const roomLog = makeEventLog({
-            jsonl: fileSink(worldLogPath),
+            jsonl: worldJsonl,
             tail: prefixedSink(roomId, stderrSink),
           })
           yield* Effect.forkScoped(

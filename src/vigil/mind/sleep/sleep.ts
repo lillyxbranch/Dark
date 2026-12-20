@@ -1,8 +1,9 @@
 import { Effect } from "effect"
 import type { LinkJudgment, NotePairToJudge } from "../subconscious"
-import type { Link, Memory, Note } from "../memory/store/memory"
+import type { Episode, Link, Memory, MemoryId, Note } from "../memory/store/memory"
+import { cosineSimilarity } from "../memory/retrieval/embedding"
 import { termsOf } from "../../../shared/text"
-import type { SleepModel } from "./model"
+import type { ExtractedNote, SleepModel } from "./model"
 
 /** What one sleep job runs against: the mind, the model work of sleep, and optional Snap link judgment. */
 export interface SleepPorts {
@@ -129,6 +130,24 @@ export interface NightlyReport {
 }
 
 /**
+ * The episodes one extracted note names as its sources, or the whole batch
+ * when it names none that exist: a note always knows at least where it came
+ * from.
+ */
+const noteSourceIds = (
+  entry: ExtractedNote,
+  batch: readonly Episode[],
+  wholeBatch: readonly MemoryId[],
+): readonly MemoryId[] => {
+  const named = new Set<MemoryId>()
+  for (const index of entry.sourceEpisodeIndices ?? []) {
+    const episode = batch[index]
+    if (episode !== undefined) named.add(episode.id)
+  }
+  return named.size === 0 ? wholeBatch : [...named]
+}
+
+/**
  * The nightly consolidation: write up every day that lived since its page was
  * written, distill undistilled episodes into notes, then link what belongs
  * together.
@@ -164,7 +183,7 @@ export const nightly = (ports: SleepPorts): Effect.Effect<NightlyReport, unknown
               kind: entry.kind,
               subject: entry.subject,
               text: entry.text,
-              sourceIds,
+              sourceIds: noteSourceIds(entry, undistilled, sourceIds),
             }).id,
         )
         ports.memory.markDistilled(sourceIds)
@@ -278,27 +297,108 @@ export interface WeeklyReport {
   readonly merged: readonly string[]
 }
 
+/** How close two notes' meanings must be before one can merge into the other. */
+export const DUPLICATE_SIMILARITY = 0.85
+
+/** How sure Snap must be that a paraphrase pair is related before it merges. */
+export const DUPLICATE_CONFIRM_CONFIDENCE = 0.5
+
+/** The form two notes are identical in: exact text, case and padding aside. */
+const textKey = (note: Note): string => note.text.trim().toLowerCase()
+
+interface MergeCluster {
+  /** The strongest copy: what every merged member is linked to. */
+  readonly keep: Note
+  readonly vector: Float32Array | undefined
+  readonly members: Note[]
+}
+
 /**
  * Merge notes that say the same thing: the strongest copy stays current, the
- * others are archived and linked to it. Nothing is deleted.
+ * others are linked to it as `duplicate` and archived. Nothing is ever deleted.
+ *
+ * Identical text merges outright. Paraphrases need their stored vectors to be
+ * at least `DUPLICATE_SIMILARITY` close; when Snap is present it must confirm
+ * each paraphrase as related before it merges, and a `contradicts` or
+ * `unrelated` verdict - or no verdict at all - vetoes it. A judge that fails
+ * simply leaves the paraphrase merges for another week.
  */
-export const mergeDuplicates = (memory: Memory): readonly string[] => {
-  const kept = new Map<string, Note>()
-  const merged: string[] = []
-  for (const note of memory.currentNotes()) {
-    const key = note.text.trim().toLowerCase()
-    const incumbent = kept.get(key)
-    if (incumbent === undefined) {
-      kept.set(key, note)
-      continue
+export const mergeDuplicates = (
+  memory: Memory,
+  judgeLinks?: (pairs: readonly NotePairToJudge[]) => Effect.Effect<readonly LinkJudgment[]>,
+): Effect.Effect<readonly string[]> =>
+  Effect.gen(function* () {
+    const notes = memory.currentNotes()
+    if (notes.length < 2) return []
+    const vectors = new Map(memory.currentNoteVectors().map((vector) => [vector.id, vector.embedding]))
+
+    // Strongest first, so a cluster's keeper is the copy held hardest.
+    const ordered = [...notes].sort((a, b) => b.strength - a.strength || a.id.localeCompare(b.id))
+
+    // Identical text groups first: certainty, and no vector needed.
+    const byText = new Map<string, MergeCluster>()
+    for (const note of ordered) {
+      const key = textKey(note)
+      const group = byText.get(key)
+      if (group === undefined) byText.set(key, { keep: note, vector: vectors.get(note.id), members: [] })
+      else group.members.push(note)
     }
-    const [keep, drop] = note.strength > incumbent.strength ? [note, incumbent] : [incumbent, note]
-    kept.set(key, keep)
-    memory.link(drop.id, keep.id, "duplicate")
-    if (memory.archiveNote(drop.id) !== null) merged.push(drop.id)
-  }
-  return merged
-}
+
+    // Then the groups themselves can be paraphrases of one another.
+    const clusters: MergeCluster[] = []
+    for (const group of byText.values()) {
+      const vector = group.vector
+      const near =
+        vector === undefined
+          ? undefined
+          : clusters.find(
+              (cluster) =>
+                cluster.vector !== undefined &&
+                cluster.vector.length === vector.length &&
+                cosineSimilarity(vector, cluster.vector) >= DUPLICATE_SIMILARITY,
+            )
+      if (near === undefined) {
+        clusters.push(group)
+        continue
+      }
+      near.members.push(group.keep, ...group.members)
+    }
+
+    // Paraphrases are the only merges a judge has anything to say about.
+    const proposed = clusters.flatMap((cluster) =>
+      cluster.members
+        .filter((member) => textKey(member) !== textKey(cluster.keep))
+        .map((member) => ({ drop: member, keep: cluster.keep })),
+    )
+    const confirmed = new Set<string>()
+    if (judgeLinks === undefined) {
+      // No judge to ask: the vectors decide.
+      for (const { drop, keep } of proposed) confirmed.add(`duplicate:${drop.id}:${keep.id}`)
+    } else if (proposed.length > 0) {
+      const pairs: NotePairToJudge[] = proposed.map(({ drop, keep }) => ({
+        key: `duplicate:${drop.id}:${keep.id}`,
+        from: { id: drop.id, subject: drop.subject, text: drop.text },
+        to: { id: keep.id, subject: keep.subject, text: keep.text },
+      }))
+      const verdicts = yield* judgeLinks(pairs).pipe(Effect.catchCause(() => Effect.succeed([])))
+      for (const verdict of verdicts) {
+        if (verdict.relation === "related" && verdict.confidence >= DUPLICATE_CONFIRM_CONFIDENCE) {
+          confirmed.add(verdict.key)
+        }
+      }
+    }
+
+    const merged: string[] = []
+    for (const cluster of clusters) {
+      for (const member of cluster.members) {
+        const paraphrase = textKey(member) !== textKey(cluster.keep)
+        if (paraphrase && !confirmed.has(`duplicate:${member.id}:${cluster.keep.id}`)) continue
+        memory.link(member.id, cluster.keep.id, "duplicate")
+        if (memory.archiveNote(member.id) !== null) merged.push(member.id)
+      }
+    }
+    return merged
+  })
 
 /**
  * The weekly reflection across the day pages.
@@ -309,7 +409,7 @@ export const mergeDuplicates = (memory: Memory): readonly string[] => {
  */
 export const weekly = (ports: SleepPorts): Effect.Effect<WeeklyReport, unknown> =>
   Effect.gen(function* () {
-    const merged = mergeDuplicates(ports.memory)
+    const merged = yield* mergeDuplicates(ports.memory, ports.judgeLinks)
     const pages = ports.memory.dayPages()
     const latest = pages[pages.length - 1]
     if (latest === undefined) return { reflection: null, merged }
