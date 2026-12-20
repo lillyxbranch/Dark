@@ -22,6 +22,7 @@ export const HOST_METHODS = {
 
 export const HOST_NOTICES = {
   senseEmit: "sense.emit",
+  senseFailed: "sense.failed",
   log: "log",
 } as const
 
@@ -67,6 +68,12 @@ export interface HostSectionRenderParams {
 export interface HostSenseEmitNotice {
   readonly partId: string
   readonly text: string
+}
+
+/** A sense's start ended in failure; the part is a fault candidate. */
+export interface HostSenseFailedNotice {
+  readonly partId: string
+  readonly reason: string
 }
 
 export interface HostLogNotice {

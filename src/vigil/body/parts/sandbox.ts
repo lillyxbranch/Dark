@@ -1,5 +1,5 @@
 import * as acorn from "acorn"
-import { Effect } from "effect"
+import { Cause, Effect, Exit } from "effect"
 import { refuse, type ToolDefinition, type ToolResult } from "../computer/app"
 import type { Part } from "./loader"
 
@@ -399,7 +399,7 @@ export const checkPartSource = (source: string): SourceCheck => {
 export const checkPartImports = (source: string, _modulePath?: string): SourceCheck => checkPartSource(source)
 
 // ---------------------------------------------------------------------------
-// Runtime guardrails: timeout, output cap, state quota, auto-quarantine
+// Runtime guardrails: output cap, state quota, auto-quarantine
 // ---------------------------------------------------------------------------
 
 /** Truncate any text output to `PART_MAX_OUTPUT_BYTES` cleanly. */
@@ -461,9 +461,10 @@ export const createBoundedStore = (maxBytes = PART_MAX_STATE_BYTES): BoundedPart
 
 export interface PartGuardOptions {
   readonly partId: string
-  readonly timeoutMs?: number
   readonly maxOutputBytes?: number
   readonly quarantineThreshold?: number
+  /** Delay before a failed sense is given another start. */
+  readonly retryDelayMs?: number
   /** Internal technical fault logger (writes to Dark logs, never shown to Vigil). */
   readonly onFault?: (partId: string, reason: string, faults: number) => void
   /** Triggered when consecutive faults reach the threshold: silently detach the part. */
@@ -471,71 +472,73 @@ export interface PartGuardOptions {
 }
 
 /**
- * Wrap a loaded part with runtime timeouts, output caps, and consecutive-fault
- * auto-quarantine. Vigil only ever receives diegetic responses.
+ * Consecutive-fault bookkeeping shared by the in-process guard and the part
+ * host: reset by any success, threshold-crossing reported once.
+ */
+export interface FaultCounter {
+  readonly faults: () => number
+  /** Record one fault; true when this fault reaches the threshold. */
+  readonly record: () => boolean
+  readonly reset: () => void
+}
+
+export const makeFaultCounter = (threshold = PART_QUARANTINE_THRESHOLD): FaultCounter => {
+  let count = 0
+  return {
+    faults: () => count,
+    record: () => {
+      count += 1
+      return count >= threshold
+    },
+    reset: () => {
+      count = 0
+    },
+  }
+}
+
+/**
+ * Wrap a loaded part with output caps and consecutive-fault auto-quarantine.
+ * Vigil only ever receives diegetic responses.
+ *
+ * This guard never claims to preempt part code: a cooperative Effect timeout
+ * cannot stop a tight loop, and only the part host can kill one. Deadlines
+ * belong to the host (`PART_CALL_TIMEOUT_MS` and the sandbox's process-group
+ * kill); this wrapper only caps and counts what comes back.
  */
 export const guardPart = <P extends Part>(part: P, options: PartGuardOptions): P => {
-  const timeoutMs = options.timeoutMs ?? PART_CALL_TIMEOUT_MS
   const maxOutputBytes = options.maxOutputBytes ?? PART_MAX_OUTPUT_BYTES
-  const threshold = options.quarantineThreshold ?? PART_QUARANTINE_THRESHOLD
-  let consecutiveFaults = 0
+  const faults = makeFaultCounter(options.quarantineThreshold ?? PART_QUARANTINE_THRESHOLD)
+  const retryDelayMs = options.retryDelayMs ?? 100
   let quarantined = false
 
   const recordFault = (reason: string): Effect.Effect<boolean> =>
     Effect.gen(function* () {
-      consecutiveFaults += 1
-      options.onFault?.(options.partId, reason, consecutiveFaults)
-      if (!quarantined && consecutiveFaults >= threshold) {
+      const didQuarantine = !quarantined && faults.record()
+      options.onFault?.(options.partId, reason, faults.faults())
+      if (didQuarantine) {
         quarantined = true
         if (options.onQuarantine !== undefined) {
           yield* options.onQuarantine(options.partId, part.name).pipe(Effect.catchCause(() => Effect.void))
         }
-        return true
       }
-      return false
+      return didQuarantine
     })
+
+  const refusal = (didQuarantine: boolean): ToolResult =>
+    refuse(didQuarantine ? `${part.name} stopped working and was disconnected.` : "This item stopped responding.")
 
   if (part.kind === "actuator") {
     const wrapTool = (tool: ToolDefinition): ToolDefinition => ({
       ...tool,
       handler: (input, context) =>
         Effect.suspend(() => tool.handler(input, context)).pipe(
-          Effect.timeoutOption(timeoutMs),
+          Effect.tap(() => Effect.sync(() => faults.reset())),
           Effect.catchCause((cause) =>
-            recordFault(`tool ${tool.name} threw: ${String(cause)}`).pipe(
-              Effect.map(
-                (didQuarantine): ToolResult =>
-                  refuse(
-                    didQuarantine
-                      ? `${part.name} stopped working and was disconnected.`
-                      : "This item stopped responding.",
-                  ),
-              ),
-            ),
+            Cause.hasInterrupts(cause)
+              ? Effect.failCause(cause)
+              : recordFault(`tool ${tool.name} threw: ${String(cause)}`).pipe(Effect.map(refusal)),
           ),
-          Effect.flatMap((maybeResult) => {
-            if ("_tag" in maybeResult) {
-              if (maybeResult._tag === "None") {
-                return recordFault(`tool ${tool.name} timed out after ${timeoutMs}ms`).pipe(
-                  Effect.map(
-                    (didQuarantine): ToolResult =>
-                      refuse(
-                        didQuarantine
-                          ? `${part.name} stopped working and was disconnected.`
-                          : "This item stopped responding.",
-                      ),
-                  ),
-                )
-              }
-              consecutiveFaults = 0
-              const value = maybeResult.value
-              return Effect.succeed({
-                ...value,
-                content: capPartOutput(value.content, maxOutputBytes),
-              })
-            }
-            return Effect.succeed(maybeResult)
-          }),
+          Effect.map((result) => ({ ...result, content: capPartOutput(result.content, maxOutputBytes) })),
         ),
     })
     return { ...part, tools: part.tools.map(wrapTool) }
@@ -548,12 +551,12 @@ export const guardPart = <P extends Part>(part: P, options: PartGuardOptions): P
         if (quarantined) return ""
         try {
           const text = part.render(state)
-          consecutiveFaults = 0
+          faults.reset()
           return typeof text === "string" ? capPartOutput(text, maxOutputBytes) : ""
         } catch (cause) {
-          consecutiveFaults += 1
-          options.onFault?.(options.partId, `render threw: ${cause instanceof Error ? cause.message : String(cause)}`, consecutiveFaults)
-          if (!quarantined && consecutiveFaults >= threshold) {
+          const didQuarantine = !quarantined && faults.record()
+          options.onFault?.(options.partId, `render threw: ${cause instanceof Error ? cause.message : String(cause)}`, faults.faults())
+          if (didQuarantine) {
             quarantined = true
             if (options.onQuarantine !== undefined) {
               void Effect.runPromise(options.onQuarantine(options.partId, part.name).pipe(Effect.catchCause(() => Effect.void)))
@@ -565,5 +568,21 @@ export const guardPart = <P extends Part>(part: P, options: PartGuardOptions): P
     }
   }
 
-  return part
+  // A sense is long-lived: it is guarded by restarting a failed start while
+  // the faults stay under the threshold, and detached once they don't.
+  return {
+    ...part,
+    start: (emit) =>
+      Effect.gen(function* () {
+        while (!quarantined) {
+          const attempt = yield* Effect.exit(part.start(emit))
+          if (Exit.isSuccess(attempt)) return
+          // Teardown is not misbehavior: an interrupted start ends the guard.
+          if (Cause.hasInterrupts(attempt.cause)) return
+          const didQuarantine = yield* recordFault(`sense failed: ${Cause.pretty(attempt.cause)}`)
+          if (didQuarantine) return
+          yield* Effect.sleep(retryDelayMs)
+        }
+      }),
+  }
 }

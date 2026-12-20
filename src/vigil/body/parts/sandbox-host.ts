@@ -11,12 +11,16 @@ import {
   type HostLogNotice,
   type HostPartDescriptor,
   type HostSenseEmitNotice,
+  type HostSenseFailedNotice,
   type HostToolCallParams,
 } from "./host-protocol"
 import {
   capPartOutput,
+  makeFaultCounter,
+  PART_CALL_TIMEOUT_MS,
   type ActuatorPart,
   type DeliveredPart,
+  type FaultCounter,
   type Part,
   type PromptSectionState,
   type SensePart,
@@ -76,6 +80,10 @@ export interface SandboxHostOptions {
   readonly loadTimeoutMs?: number
   readonly callTimeoutMs?: number
   readonly renderTimeoutMs?: number
+  /** How often an idle host is pinged for liveness; defaults to `callTimeoutMs`. */
+  readonly watchdogIntervalMs?: number
+  /** How long a watchdog ping may stay unanswered; defaults to `callTimeoutMs`. */
+  readonly watchdogTimeoutMs?: number
 }
 
 export const SANDBOX_DEFAULTS = {
@@ -84,7 +92,8 @@ export const SANDBOX_DEFAULTS = {
   fileSize: 16 * 1024 * 1024,
   processes: 16_384,
   loadTimeoutMs: 5_000,
-  callTimeoutMs: 2_500,
+  /** One part call's deadline; the process group is killed when it passes. */
+  callTimeoutMs: PART_CALL_TIMEOUT_MS,
   renderTimeoutMs: 1_000,
 } as const
 
@@ -126,6 +135,8 @@ interface HostedEntry {
   /** Where a running sense's emissions go; kept across host restarts. */
   emit: ((text: string) => void) | null
   senseStarted: boolean
+  /** Consecutive runtime faults; a success resets it, the threshold detaches. */
+  readonly faults: FaultCounter
 }
 
 const drain = (stream: ReadableStream<Uint8Array> | undefined, keep: { text: string }): void => {
@@ -152,6 +163,9 @@ class SandboxedHost implements PartHost {
   private lastHandledGeneration = 0
   private lock: Promise<unknown> = Promise.resolve()
   private closed = false
+  /** RPC requests awaiting an answer; the watchdog stays quiet while any runs. */
+  private pendingRequests = 0
+  private watchdog: ReturnType<typeof setInterval> | null = null
 
   constructor(options: SandboxHostOptions) {
     this.options = options
@@ -202,16 +216,25 @@ class SandboxedHost implements PartHost {
       return { ok: false, reason: reasonOf(cause), unavailable: true }
     }
     try {
-      const descriptor = (await withTimeout(
-        session.peer.request(HOST_METHODS.load, {
+      const descriptor = (await this.request(
+        session,
+        HOST_METHODS.load,
+        {
           partId,
           manifest: delivered.manifest,
           source: delivered.source,
-        } satisfies HostLoadParams),
+        } satisfies HostLoadParams,
         this.loadTimeoutMs,
       )) as HostPartDescriptor
       const part = this.proxyPart(partId, descriptor)
-      this.entries.set(partId, { partId, delivered, part, emit: null, senseStarted: false })
+      this.entries.set(partId, {
+        partId,
+        delivered,
+        part,
+        emit: null,
+        senseStarted: false,
+        faults: makeFaultCounter(),
+      })
       this.log({ event: "host.part.loaded", partId })
       return { ok: true, part }
     } catch (cause) {
@@ -225,7 +248,7 @@ class SandboxedHost implements PartHost {
         message: reasonOf(cause),
         detail: { diagnostics: session.diagnostics() },
       })
-      await this.crash(session.generation, partId, reasonOf(cause))
+      await this.crash(session.generation, [partId], reasonOf(cause))
       return { ok: false, reason: `${partId} could not be hosted: ${reasonOf(cause)}` }
     }
   }
@@ -237,10 +260,10 @@ class SandboxedHost implements PartHost {
     const session = this.session
     if (session === null || session.proc.exitCode !== null) return
     try {
-      await withTimeout(session.peer.request(HOST_METHODS.unload, { partId }), this.callTimeoutMs)
+      await this.request(session, HOST_METHODS.unload, { partId }, this.callTimeoutMs)
     } catch (cause) {
       if (cause instanceof RpcRemoteError) return
-      await this.crash(session.generation, null, reasonOf(cause))
+      await this.crash(session.generation, [], reasonOf(cause))
     }
   }
 
@@ -254,19 +277,23 @@ class SandboxedHost implements PartHost {
       return ""
     }
     try {
-      const result = (await withTimeout(
-        session.peer.request(HOST_METHODS.sectionRender, { partId, state }),
+      const result = (await this.request(
+        session,
+        HOST_METHODS.sectionRender,
+        { partId, state },
         this.renderTimeoutMs,
       )) as { text?: unknown }
+      entry.faults.reset()
       const text = capPartOutput(typeof result.text === "string" ? result.text : "")
       this.log({ event: "host.section.rendered", partId, detail: { bytes: Buffer.byteLength(text) } })
       return text
     } catch (cause) {
       if (cause instanceof RpcRemoteError) {
         this.log({ event: "host.section.failed", partId, message: cause.message })
+        this.recordFault(partId, cause.message)
         return ""
       }
-      await this.crash(session.generation, partId, reasonOf(cause))
+      await this.crash(session.generation, [partId], reasonOf(cause))
       return ""
     }
   }
@@ -277,6 +304,7 @@ class SandboxedHost implements PartHost {
     input: unknown,
     at: HostToolCallParams["at"],
   ): Promise<ToolResult> {
+    const entry = this.entries.get(partId)
     let session: Session
     try {
       session = await this.ensureSession()
@@ -284,10 +312,13 @@ class SandboxedHost implements PartHost {
       return refuse("This item stopped responding.")
     }
     try {
-      const result = (await withTimeout(
-        session.peer.request(HOST_METHODS.toolCall, { partId, toolName, input, at } satisfies HostToolCallParams),
+      const result = (await this.request(
+        session,
+        HOST_METHODS.toolCall,
+        { partId, toolName, input, at } satisfies HostToolCallParams,
         this.callTimeoutMs,
       )) as ToolResult
+      entry?.faults.reset()
       if (typeof result !== "object" || result === null || typeof result.content !== "string") {
         return refuse("This item stopped responding.")
       }
@@ -295,10 +326,15 @@ class SandboxedHost implements PartHost {
     } catch (cause) {
       if (cause instanceof RpcRemoteError) {
         this.log({ event: "host.tool.failed", partId, message: cause.message })
-        return refuse("This item stopped responding.")
+        const didQuarantine = this.recordFault(partId, cause.message)
+        return refuse(
+          didQuarantine
+            ? `${entry?.part.name ?? "This item"} stopped working and was disconnected.`
+            : "This item stopped responding.",
+        )
       }
       this.log({ event: "host.tool.lost", partId, message: reasonOf(cause) })
-      await this.crash(session.generation, partId, reasonOf(cause))
+      await this.crash(session.generation, [partId], reasonOf(cause))
       return refuse("This item stopped responding.")
     }
   }
@@ -344,14 +380,46 @@ class SandboxedHost implements PartHost {
       return false
     }
     try {
-      await withTimeout(session.peer.request(HOST_METHODS.senseStart, { partId }), this.callTimeoutMs)
+      await this.request(session, HOST_METHODS.senseStart, { partId }, this.callTimeoutMs)
       return true
     } catch (cause) {
       if (!(cause instanceof RpcRemoteError)) {
-        await this.crash(session.generation, partId, reasonOf(cause))
+        await this.crash(session.generation, [partId], reasonOf(cause))
       }
       return false
     }
+  }
+
+  // -------------------------------------------------------------------------
+  // Faults
+  // -------------------------------------------------------------------------
+
+  /**
+   * One part's runtime fault. Under the threshold a failed sense is simply
+   * started again; at it the part is detached for good. Hard kills do not
+   * come through here - a missed deadline quarantines its culprit at once,
+   * because the host that would have counted it is already gone.
+   */
+  private recordFault(partId: string, reason: string): boolean {
+    const entry = this.entries.get(partId)
+    if (entry === undefined) return false
+    const reached = entry.faults.record()
+    this.log({
+      event: "host.part.fault",
+      partId,
+      message: reason,
+      detail: { faults: entry.faults.faults() },
+    })
+    if (!reached) {
+      // A sense whose start failed is simply started again; its proxy start is
+      // still waiting (emit is set) while the host owns the running fiber.
+      if (entry.part.kind === "sense" && entry.emit !== null) void this.sendSenseStart(partId)
+      return false
+    }
+    this.entries.delete(partId)
+    this.log({ event: "host.part.quarantined", partId, message: reason })
+    this.options.onQuarantine?.(partId, reason)
+    return true
   }
 
   // -------------------------------------------------------------------------
@@ -404,8 +472,30 @@ class SandboxedHost implements PartHost {
     return this.options.renderTimeoutMs ?? SANDBOX_DEFAULTS.renderTimeoutMs
   }
 
+  private get watchdogIntervalMs(): number {
+    return this.options.watchdogIntervalMs ?? this.callTimeoutMs
+  }
+
+  private get watchdogTimeoutMs(): number {
+    return this.options.watchdogTimeoutMs ?? this.callTimeoutMs
+  }
+
   private log(event: PartHostLog): void {
     this.options.onLog?.(event)
+  }
+
+  /**
+   * One bounded RPC request. The watchdog reads `pendingRequests` so it never
+   * blames a wedge on a part while an ordinary request (which has its own
+   * deadline and its own culprit) is in flight.
+   */
+  private async request<A>(session: Session, method: string, params: unknown, timeoutMs: number): Promise<A> {
+    this.pendingRequests += 1
+    try {
+      return (await withTimeout(session.peer.request(method, params), timeoutMs)) as A
+    } finally {
+      this.pendingRequests -= 1
+    }
   }
 
   private exclusive<A>(operation: () => Promise<A>): Promise<A> {
@@ -515,7 +605,7 @@ class SandboxedHost implements PartHost {
       notification: (method, params) => this.handleNotice(method, params),
       onClose: (reason) => {
         if (this.session !== session) return
-        void this.crash(generation, null, reason)
+        void this.crash(generation, [], reason)
       },
     })
     session = {
@@ -525,6 +615,7 @@ class SandboxedHost implements PartHost {
       diagnostics: () => `${stdout.text}${stderr.text}`.trim(),
     }
     this.session = session
+    this.armWatchdog(session)
     this.log({
       event: "host.spawned",
       detail: { pid: proc.pid, generation, masked: this.maskedPaths().map((entry) => entry.path) },
@@ -532,7 +623,7 @@ class SandboxedHost implements PartHost {
 
     void proc.exited.then((code) => {
       if (this.session !== session) return
-      void this.crash(generation, null, `the part host exited (${code})`)
+      void this.crash(generation, [], `the part host exited (${code})`)
     })
 
     return session
@@ -542,6 +633,11 @@ class SandboxedHost implements PartHost {
     if (method === HOST_NOTICES.senseEmit) {
       const notice = params as HostSenseEmitNotice
       this.entries.get(notice.partId)?.emit?.(notice.text)
+      return
+    }
+    if (method === HOST_NOTICES.senseFailed) {
+      const notice = params as HostSenseFailedNotice
+      this.recordFault(notice.partId, notice.reason)
       return
     }
     if (method === HOST_NOTICES.log) {
@@ -555,7 +651,47 @@ class SandboxedHost implements PartHost {
     }
   }
 
+  // -------------------------------------------------------------------------
+  // The liveness watchdog
+  // -------------------------------------------------------------------------
+
+  private armWatchdog(session: Session): void {
+    this.disarmWatchdog()
+    this.watchdog = setInterval(() => {
+      void this.checkAlive(session)
+    }, this.watchdogIntervalMs)
+  }
+
+  private disarmWatchdog(): void {
+    if (this.watchdog !== null) clearInterval(this.watchdog)
+    this.watchdog = null
+  }
+
+  /**
+   * An idle host must still answer. A sense that loops after it has yielded
+   * blocks the event loop without any request in flight, so no deadline of an
+   * ordinary call would ever fire; this ping is that deadline. Only senses can
+   * run outside a request, so they are the ones quarantined when it passes.
+   */
+  private async checkAlive(session: Session): Promise<void> {
+    if (this.session !== session || this.pendingRequests > 0) return
+    try {
+      await withTimeout(session.peer.request(HOST_METHODS.ping, {}), this.watchdogTimeoutMs)
+    } catch {
+      if (this.session !== session || this.pendingRequests > 0) return
+      const senses = [...this.entries.values()]
+        .filter((entry) => entry.senseStarted)
+        .map((entry) => entry.partId)
+      this.log({
+        event: "host.unresponsive",
+        detail: { generation: session.generation, senses },
+      })
+      await this.crash(session.generation, senses, "the part host stopped answering")
+    }
+  }
+
   private async killSession(session: Session): Promise<void> {
+    this.disarmWatchdog()
     session.peer.close("the part host is being restarted")
     try {
       process.kill(-session.proc.pid, "SIGKILL")
@@ -575,10 +711,10 @@ class SandboxedHost implements PartHost {
   }
 
   /**
-   * The host hung or died: kill its process group, quarantine the part that
-   * was running, start a fresh host and restore every other attached part.
+   * The host hung or died: kill its process group, quarantine the parts that
+   * were running, start a fresh host and restore every other attached part.
    */
-  private async crash(generation: number, culprit: string | null, reason: string): Promise<void> {
+  private async crash(generation: number, culprits: readonly string[], reason: string): Promise<void> {
     const quarantined = await this.exclusive(async () => {
       const notices: { partId: string; reason: string }[] = []
       if (generation <= this.lastHandledGeneration) return notices
@@ -588,7 +724,7 @@ class SandboxedHost implements PartHost {
       this.session = null
       if (session !== null) await this.killSession(session)
 
-      if (culprit !== null) {
+      for (const culprit of culprits) {
         const entry = this.entries.get(culprit)
         if (entry !== undefined) {
           this.entries.delete(culprit)
@@ -629,16 +765,18 @@ class SandboxedHost implements PartHost {
       for (const entry of pending) {
         current = entry
         try {
-          await withTimeout(
-            session.peer.request(HOST_METHODS.load, {
+          await this.request(
+            session,
+            HOST_METHODS.load,
+            {
               partId: entry.partId,
               manifest: entry.delivered.manifest,
               source: entry.delivered.source,
-            } satisfies HostLoadParams),
+            } satisfies HostLoadParams,
             this.loadTimeoutMs,
           )
           if (entry.senseStarted) {
-            await withTimeout(session.peer.request(HOST_METHODS.senseStart, { partId: entry.partId }), this.callTimeoutMs)
+            await this.request(session, HOST_METHODS.senseStart, { partId: entry.partId }, this.callTimeoutMs)
           }
         } catch (cause) {
           if (cause instanceof RpcRemoteError) {

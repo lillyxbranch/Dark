@@ -115,14 +115,14 @@ Vigil grows only by ordering parts of three kinds: `sense`, `actuator`, or `prom
 5. **Atomic delivery:** writes `world/rooms/<id>/inventory/<part_id>/{index.ts, part.json}` (with sha256 `source_hash`) and updates `.status.json`. Vigil sees only diegetic status labels (`pending`, `preparing`, `delivered`, `unavailable`, `cancelled`).
 
 ### Part host (`src/vigil/body/parts/host.ts`, `sandbox-host.ts`, `host-worker.ts`)
-Every part's code is evaluated and run in a host, never in Dark's process. The production host is one Bun subprocess per room inside `bwrap`: empty environment, read-only root, private tmpfs, no network namespace, its own process group, address-space/CPU/file-size/process rlimits, and the room's inventory mounted read-only. Dark and the host speak framed JSON-RPC over dedicated descriptors (never stdout); Dark keeps only proxies - actuator tools, sense emissions, async section renders. If the host hangs or dies, Dark kills the process group, quarantines the part that was running, restarts the host and restores the others. Without `bwrap`, parts do not load (fail closed) and the room only sees *"Nothing new can be worn right now."*
+Every part's code is evaluated and run in a host, never in Dark's process. The production host is one Bun subprocess per room inside `bwrap`: empty environment, read-only root, private tmpfs, no network namespace, its own process group, address-space/CPU/file-size/process rlimits, and the room's inventory mounted read-only. Dark and the host speak framed JSON-RPC over dedicated descriptors (never stdout); Dark keeps only proxies - actuator tools, sense emissions, async section renders. Every request has a deadline, and a missed one is preemption, not a shrug: Dark kills the whole process group, quarantines the culprit, restarts the host and restores the others. A sense start only answers once it has yielded, so `while (1)` there blocks the answer and is killed the same way; an idle watchdog pings the host so a sense that wedges it *after* yielding is caught too, and quarantined as a sense. Soft faults (a tool, section render or sense that keeps throwing) are counted, and the part is detached at the threshold. Without `bwrap`, parts do not load (fail closed) and the room only sees *"Nothing new can be worn right now."*
 
 ### Runtime guardrails (`src/vigil/body/parts/sandbox.ts`)
-- **3s** per-call timeout on actuator tools.
+- **Per-call deadlines** (`PART_CALL_TIMEOUT_MS`, render and sense deadlines in the host) enforced by killing the host process group - never a cooperative timeout that a tight loop could ignore.
 - **4 KB** output cap on tool results, prompt sections, and sense emissions.
 - **64 KB** bounded key-value store (`createBoundedStore`) exported by `dark/parts`.
 - **Bounded dropping queue (32)** for sense parts so a noisy sense can never OOM Dark.
-- **Auto-quarantine:** after 3 consecutive runtime faults/timeouts, the part is silently detached, logged to Dark's event log, and Vigil sees only `"<name> stopped working and was disconnected."`.
+- **Auto-quarantine:** after 3 consecutive runtime faults the part is silently detached, logged to Dark's event log, and Vigil sees only `"<name> stopped working and was disconnected."` A missed deadline quarantines its culprit immediately.
 
 ---
 

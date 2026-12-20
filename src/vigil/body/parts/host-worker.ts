@@ -11,6 +11,7 @@ import {
   type HostLogNotice,
   type HostPartDescriptor,
   type HostSectionRenderParams,
+  type HostSenseFailedNotice,
   type HostSenseParams,
   type HostToolCallParams,
 } from "./host-protocol"
@@ -52,6 +53,13 @@ interface HostedEntry {
 }
 
 const defaultRepoRoot = join(import.meta.dir, "..", "..", "..", "..")
+
+/**
+ * How long a sense start may run before it must have yielded once. A start
+ * that proves it yields (suspends or finishes) is answered; one that keeps the
+ * event loop hostage never is, and Dark's deadline kills this host.
+ */
+const SENSE_SETTLE_MS = 100
 
 const describe = (entry: HostedEntry): HostPartDescriptor => {
   const part = entry.part
@@ -117,8 +125,13 @@ export const runHostWorker = async (options: HostWorkerOptions): Promise<void> =
     await Effect.runPromise(Scope.close(running.scope, Exit.void))
   }
 
-  const startSense = (partId: string, entry: HostedEntry): void => {
-    if (entry.part.kind !== "sense" || entry.sense !== null) return
+  const startSense = async (partId: string, entry: HostedEntry): Promise<void> => {
+    if (entry.part.kind !== "sense") return
+    if (entry.sense !== null) {
+      // A live attempt needs nothing; a finished one is cleaned up first.
+      if (entry.sense.fiber.pollUnsafe() === undefined) return
+      await stopSense(entry)
+    }
     const sense = entry.part
     // The sense owns a scope for as long as it runs: a `forkScoped` inside it
     // must outlive the start call, exactly as it does in Dark.
@@ -129,11 +142,20 @@ export const runHostWorker = async (options: HostWorkerOptions): Promise<void> =
       ).pipe(
         Scope.provide(scope),
         Effect.catchCause((cause) =>
-          Effect.sync(() => log("error", `sense ${partId} stopped: ${Cause.pretty(cause)}`, partId)),
+          Effect.sync(() => {
+            const reason = Cause.pretty(cause)
+            log("error", `sense ${partId} stopped: ${reason}`, partId)
+            notice(HOST_NOTICES.senseFailed, { partId, reason } satisfies HostSenseFailedNotice)
+          }),
         ),
       ),
     )
     entry.sense = { fiber, scope }
+    // Answer only once the start has yielded: completed, or suspended. This is
+    // what makes a `while (1)` in a sense preemptible - it blocks the answer,
+    // and Dark kills the host on the missed deadline. A real sense that runs
+    // forever but yields answers after the settle window.
+    await Effect.runPromise(Fiber.await(fiber).pipe(Effect.timeoutOption(SENSE_SETTLE_MS)))
   }
 
   const unload = async (partId: string): Promise<void> => {
@@ -197,7 +219,7 @@ export const runHostWorker = async (options: HostWorkerOptions): Promise<void> =
         const { partId } = raw as HostSenseParams
         const entry = entries.get(partId)
         if (entry === undefined) throw new Error(`no part ${partId}`)
-        startSense(partId, entry)
+        await startSense(partId, entry)
         return {}
       }
       case HOST_METHODS.senseStop: {

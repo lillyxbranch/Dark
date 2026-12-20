@@ -19,6 +19,8 @@ import {
   type DeliveredManifest,
   type DeliveredPart,
   type LoadedPart,
+  type PromptSectionPart,
+  type SensePart,
 } from "../../../src/vigil/body/parts/loader"
 import { inProcessHost } from "../../../src/vigil/body/parts/host"
 import { makeMemory } from "../../../src/vigil/mind/memory/store/memory"
@@ -114,6 +116,64 @@ describe("parts: single-file sandbox & resource limits", () => {
     const f3 = await Effect.runPromise(guarded.tools[0]!.handler({}, ctx))
     expect(f3.content).toBe("flaky stopped working and was disconnected.")
     expect(quarantined).toBe(1)
+  })
+})
+
+describe("parts: the runtime guard", () => {
+  test("a sense that keeps failing is detached after the threshold", async () => {
+    let quarantined = 0
+    let attempts = 0
+    const badSense: SensePart = {
+      kind: "sense",
+      name: "flaky sense",
+      start: () => {
+        attempts += 1
+        return Effect.die(new Error("boom"))
+      },
+    }
+    const guarded = guardPart(badSense, {
+      partId: "part_sense",
+      quarantineThreshold: 3,
+      retryDelayMs: 1,
+      onQuarantine: () =>
+        Effect.sync(() => {
+          quarantined += 1
+        }),
+    })
+    await Effect.runPromise(Effect.scoped(guarded.start(() => Effect.void)))
+    expect(attempts).toBe(3)
+    expect(quarantined).toBe(1)
+  })
+
+  test("a prompt section that keeps throwing is detached after the threshold", async () => {
+    let quarantined = 0
+    const badSection: PromptSectionPart = {
+      kind: "prompt-section",
+      name: "broken section",
+      key: "broken",
+      order: 1,
+      render: () => {
+        throw new Error("boom")
+      },
+    }
+    const guarded = guardPart(badSection, {
+      partId: "part_section",
+      quarantineThreshold: 2,
+      onQuarantine: () =>
+        Effect.sync(() => {
+          quarantined += 1
+        }),
+    })
+    const state = {
+      moment: { worldBeat: 1, localBeat: 1, day: "2026-12-20", wall: AT },
+      drives: {},
+      inbox: [],
+    }
+    expect(guarded.render(state)).toBe("")
+    expect(guarded.render(state)).toBe("")
+    await Bun.sleep(10)
+    expect(quarantined).toBe(1)
+    expect(guarded.render(state)).toBe("")
   })
 })
 

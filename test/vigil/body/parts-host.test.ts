@@ -45,13 +45,14 @@ const sandboxHost = async (options: {
   logs?: PartHostLog[]
   maskedPaths?: readonly string[]
   callTimeoutMs?: number
+  renderTimeoutMs?: number
 }): Promise<PartHost> => {
   const host = await Effect.runPromise(
     makeSandboxHost({
       inventoryDir: options.inventoryDir,
       callTimeoutMs: options.callTimeoutMs ?? 2_000,
       loadTimeoutMs: 5_000,
-      renderTimeoutMs: 1_000,
+      renderTimeoutMs: options.renderTimeoutMs ?? 1_000,
       ...(options.maskedPaths === undefined ? {} : { maskedPaths: options.maskedPaths }),
       ...(options.onQuarantine === undefined ? {} : { onQuarantine: options.onQuarantine }),
       onLog: (event) => options.logs?.push(event),
@@ -60,6 +61,55 @@ const sandboxHost = async (options: {
   hosts.push(host)
   return host
 }
+
+const SECTION_STATE = {
+  moment: { worldBeat: 4, localBeat: 7, day: "2026-12-20", wall: AT },
+  drives: {},
+  inbox: [],
+}
+
+/** A part of any kind whose entry point never returns. */
+const hangingSource = (kind: "actuator" | "sense" | "prompt-section"): string => {
+  if (kind === "actuator") {
+    return `
+import { Effect } from "effect"
+export const part = {
+  kind: "actuator",
+  name: "hangs",
+  tools: [{ name: "hangs.now", description: "Never returns.", handler: () => Effect.sync(() => { while (1) {} }) }],
+}
+`
+  }
+  if (kind === "prompt-section") {
+    return `
+export const part = {
+  kind: "prompt-section",
+  name: "hangs",
+  key: "hangs",
+  order: 1,
+  render: () => { while (1) {} },
+}
+`
+  }
+  return `
+import { Effect } from "effect"
+export const part = {
+  kind: "sense",
+  name: "hangs",
+  start: () => Effect.sync(() => { while (1) {} }),
+}
+`
+}
+
+/** A well-behaved actuator, loadable into any room. */
+const steadySource = `
+import { Effect } from "effect"
+export const part = {
+  kind: "actuator",
+  name: "steady",
+  tools: [{ name: "steady.echo", description: "Echo.", handler: () => Effect.succeed({ content: "steady" }) }],
+}
+`
 
 const callTool = (part: { tools: readonly { name: string; handler: (input: unknown, context: { at: typeof AT_TIME }) => Effect.Effect<{ content: string; isError?: boolean }> }[] }, index = 0) =>
   Effect.runPromise(part.tools[index]!.handler({}, { at: AT_TIME }))
@@ -632,4 +682,283 @@ describe("part host: fail closed", () => {
     expect(host.available).toBe(true)
     expect(await Effect.runPromise(host.render("nothing", { moment: { worldBeat: 0, localBeat: 0, day: "d", wall: AT }, drives: {}, inbox: [] }))).toBe("")
   })
+})
+
+describe("part host: hard preemption", () => {
+  test.skipIf(!hasBwrap)(
+    "a while (1) in an actuator is killed at its deadline and quarantined",
+    async () => {
+      const dir = inventory()
+      const quarantined: string[] = []
+      const host = await sandboxHost({
+        inventoryDir: dir,
+        callTimeoutMs: 300,
+        onQuarantine: (partId) => quarantined.push(partId),
+      })
+      const loaded = await Effect.runPromise(
+        host.load(delivered(dir, "part_hang_act", "actuator", hangingSource("actuator"))),
+      )
+      expect(loaded.ok).toBe(true)
+      if (!loaded.ok) return
+
+      const started = Date.now()
+      const refusal = await callTool(loaded.part as never)
+      expect(refusal.isError).toBe(true)
+      expect(Date.now() - started).toBeLessThan(5_000)
+      await until(() => quarantined.includes("part_hang_act"), "the actuator's quarantine")
+
+      // The room keeps ticking: the host restarted and still hosts parts.
+      const next = await Effect.runPromise(host.load(delivered(dir, "part_steady", "actuator", steadySource)))
+      expect(next.ok).toBe(true)
+      if (!next.ok) return
+      expect((await callTool(next.part as never)).content).toBe("steady")
+    },
+    { timeout: 30_000 },
+  )
+
+  test.skipIf(!hasBwrap)(
+    "a while (1) in a prompt section is killed at its deadline and quarantined",
+    async () => {
+      const dir = inventory()
+      const quarantined: string[] = []
+      const host = await sandboxHost({
+        inventoryDir: dir,
+        renderTimeoutMs: 300,
+        onQuarantine: (partId) => quarantined.push(partId),
+      })
+      const loaded = await Effect.runPromise(
+        host.load(delivered(dir, "part_hang_section", "prompt-section", hangingSource("prompt-section"))),
+      )
+      expect(loaded.ok).toBe(true)
+
+      const started = Date.now()
+      expect(await Effect.runPromise(host.render("part_hang_section", SECTION_STATE))).toBe("")
+      expect(Date.now() - started).toBeLessThan(5_000)
+      await until(() => quarantined.includes("part_hang_section"), "the section's quarantine")
+
+      // The room keeps ticking: the host restarted and still hosts parts.
+      const next = await Effect.runPromise(host.load(delivered(dir, "part_steady", "actuator", steadySource)))
+      expect(next.ok).toBe(true)
+      if (!next.ok) return
+      expect((await callTool(next.part as never)).content).toBe("steady")
+    },
+    { timeout: 30_000 },
+  )
+
+  test.skipIf(!hasBwrap)(
+    "a while (1) in a sense start is killed at its deadline and quarantined",
+    async () => {
+      const dir = inventory()
+      const quarantined: string[] = []
+      const host = await sandboxHost({
+        inventoryDir: dir,
+        callTimeoutMs: 500,
+        onQuarantine: (partId) => quarantined.push(partId),
+      })
+      const loaded = await Effect.runPromise(
+        host.load(delivered(dir, "part_hang_sense", "sense", hangingSource("sense"))),
+      )
+      expect(loaded.ok).toBe(true)
+      if (!loaded.ok || loaded.part.kind !== "sense") return
+
+      const started = Date.now()
+      const fiber = Effect.runFork(Effect.scoped(loaded.part.start(() => Effect.void)))
+      await until(() => quarantined.includes("part_hang_sense"), "the sense's quarantine", 15_000)
+      expect(Date.now() - started).toBeLessThan(10_000)
+      await Effect.runPromise(Fiber.interrupt(fiber))
+    },
+    { timeout: 30_000 },
+  )
+
+  test.skipIf(!hasBwrap)(
+    "a sense that wedges the host after yielding is quarantined by the watchdog, never an innocent part",
+    async () => {
+      const dir = inventory()
+      const quarantined: string[] = []
+      const host = await sandboxHost({
+        inventoryDir: dir,
+        callTimeoutMs: 500,
+        onQuarantine: (partId) => quarantined.push(partId),
+      })
+      const source = `
+import { Effect } from "effect"
+export const part = {
+  kind: "sense",
+  name: "sleeper",
+  start: (emit: any) => Effect.gen(function* () {
+    yield* emit("awake")
+    yield* Effect.sleep("20 millis")
+    while (1) {}
+  }),
+}
+`
+      const loaded = await Effect.runPromise(host.load(delivered(dir, "part_wedge", "sense", source)))
+      expect(loaded.ok).toBe(true)
+      if (!loaded.ok || loaded.part.kind !== "sense") return
+      const heard: string[] = []
+      const fiber = Effect.runFork(
+        Effect.scoped(loaded.part.start((text) => Effect.sync(() => void heard.push(text)))),
+      )
+      await until(() => heard.length > 0, "the sense's first emission")
+
+      // The loop runs only after the sense yielded: the wedge is discovered by
+      // the host watchdog, and the sense - not the next caller - is blamed.
+      await until(() => quarantined.includes("part_wedge"), "the watchdog quarantine", 15_000)
+      const next = await Effect.runPromise(host.load(delivered(dir, "part_steady", "actuator", steadySource)))
+      expect(next.ok).toBe(true)
+      if (!next.ok) return
+      expect((await callTool(next.part as never)).content).toBe("steady")
+      expect(quarantined).not.toContain("part_steady")
+      await Effect.runPromise(Fiber.interrupt(fiber))
+    },
+    { timeout: 30_000 },
+  )
+
+  test.skipIf(!hasBwrap)(
+    "a prompt section that keeps throwing is detached after the fault threshold",
+    async () => {
+      const dir = inventory()
+      const quarantined: string[] = []
+      const host = await sandboxHost({
+        inventoryDir: dir,
+        onQuarantine: (partId) => quarantined.push(partId),
+      })
+      const source = `
+export const part = {
+  kind: "prompt-section",
+  name: "broken",
+  key: "broken",
+  order: 1,
+  render: () => { throw new Error("boom") },
+}
+`
+      const loaded = await Effect.runPromise(host.load(delivered(dir, "part_broken", "prompt-section", source)))
+      expect(loaded.ok).toBe(true)
+      for (let attempt = 0; attempt < 3; attempt++) {
+        expect(await Effect.runPromise(host.render("part_broken", SECTION_STATE))).toBe("")
+      }
+      expect(quarantined).toContain("part_broken")
+      // Detached: the section no longer renders at all.
+      expect(await Effect.runPromise(host.render("part_broken", SECTION_STATE))).toBe("")
+    },
+    { timeout: 30_000 },
+  )
+
+  test.skipIf(!hasBwrap)(
+    "a sense that keeps failing is restarted, then detached after the fault threshold",
+    async () => {
+      const dir = inventory()
+      const quarantined: string[] = []
+      const host = await sandboxHost({
+        inventoryDir: dir,
+        callTimeoutMs: 500,
+        onQuarantine: (partId) => quarantined.push(partId),
+      })
+      const source = `
+import { Effect } from "effect"
+export const part = {
+  kind: "sense",
+  name: "doomed",
+  start: () => Effect.die(new Error("boom")),
+}
+`
+      const loaded = await Effect.runPromise(host.load(delivered(dir, "part_doomed", "sense", source)))
+      expect(loaded.ok).toBe(true)
+      if (!loaded.ok || loaded.part.kind !== "sense") return
+      const fiber = Effect.runFork(Effect.scoped(loaded.part.start(() => Effect.void)))
+      await until(() => quarantined.includes("part_doomed"), "the sense's quarantine", 15_000)
+      await Effect.runPromise(Fiber.interrupt(fiber))
+    },
+    { timeout: 30_000 },
+  )
+
+  test.skipIf(!hasBwrap)(
+    "a tool that keeps failing is detached after the fault threshold",
+    async () => {
+      const dir = inventory()
+      const quarantined: string[] = []
+      const host = await sandboxHost({
+        inventoryDir: dir,
+        onQuarantine: (partId) => quarantined.push(partId),
+      })
+      const source = `
+import { Effect } from "effect"
+export const part = {
+  kind: "actuator",
+  name: "flaky",
+  tools: [{ name: "flaky.boom", description: "Always fails.", handler: () => Effect.die(new Error("boom")) }],
+}
+`
+      const loaded = await Effect.runPromise(host.load(delivered(dir, "part_flaky", "actuator", source)))
+      expect(loaded.ok).toBe(true)
+      if (!loaded.ok) return
+      for (let attempt = 0; attempt < 3; attempt++) {
+        const result = await callTool(loaded.part as never)
+        expect(result.isError).toBe(true)
+      }
+      expect(quarantined).toContain("part_flaky")
+    },
+    { timeout: 30_000 },
+  )
+
+  test.skipIf(!hasBwrap)(
+    "well-behaved parts of every kind are never quarantined",
+    async () => {
+      const dir = inventory()
+      const quarantined: string[] = []
+      const logs: PartHostLog[] = []
+      const host = await sandboxHost({
+        inventoryDir: dir,
+        callTimeoutMs: 1_000,
+        renderTimeoutMs: 1_000,
+        logs,
+        onQuarantine: (partId) => quarantined.push(partId),
+      })
+
+      const actuator = await Effect.runPromise(host.load(delivered(dir, "part_good_act", "actuator", steadySource)))
+      expect(actuator.ok).toBe(true)
+      if (!actuator.ok) return
+      expect((await callTool(actuator.part as never)).content).toBe("steady")
+
+      const sectionSource = `
+export const part = {
+  kind: "prompt-section",
+  name: "mood",
+  key: "mood",
+  order: 2,
+  render: () => "calm",
+}
+`
+      const section = await Effect.runPromise(host.load(delivered(dir, "part_good_sec", "prompt-section", sectionSource)))
+      expect(section.ok).toBe(true)
+      expect(await Effect.runPromise(host.render("part_good_sec", SECTION_STATE))).toBe("calm")
+
+      const senseSource = `
+import { Effect } from "effect"
+export const part = {
+  kind: "sense",
+  name: "listener",
+  start: (emit: any) => Effect.gen(function* () {
+    yield* emit("hello")
+    yield* Effect.never
+  }),
+}
+`
+      const sense = await Effect.runPromise(host.load(delivered(dir, "part_good_sense", "sense", senseSource)))
+      expect(sense.ok).toBe(true)
+      if (!sense.ok || sense.part.kind !== "sense") return
+      const heard: string[] = []
+      const fiber = Effect.runFork(
+        Effect.scoped(sense.part.start((text) => Effect.sync(() => void heard.push(text)))),
+      )
+      await until(() => heard.includes("hello"), "the sense's emission")
+
+      // At least one watchdog interval passes with everything healthy.
+      await Bun.sleep(2_500)
+      expect(quarantined).toEqual([])
+      expect(logs.some((event) => event.event === "host.killed")).toBe(false)
+      await Effect.runPromise(Fiber.interrupt(fiber))
+    },
+    { timeout: 30_000 },
+  )
 })
