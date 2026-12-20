@@ -13,7 +13,7 @@
     "skipLibCheck": true,
     "forceConsistentCasingInFileNames": true,
     "paths": {
-      "dark/parts": ["./src/body/parts/sdk.ts"]
+      "dark/parts": ["./src/vigil/body/parts/sdk.ts"]
     }
   },
   "include": ["src", "test"]
