@@ -24,9 +24,16 @@ export const LINGER_STATE_KEY = "linger"
  */
 export const LINGER_NOTE_SUBJECT = "still on my mind"
 
+/**
+ * How far past the soft cap a turn may still run before it is aborted as
+ * runaway: the model is told to pause at the cap, and only ignores it at its
+ * peril.
+ */
+export const RUNAWAY_TOOL_SLACK = 5
+
 /** Everything one bounded turn's external tool surface is made of. */
 export interface TickToolsOptions {
-  /** Tool calls one turn may make. */
+  /** Tool calls one turn may make before it is gently told to pause. */
   readonly maxToolCalls: number
   /** Extra external tools beyond the computer (e.g. test fixtures). */
   readonly extras?: readonly TickTool[]
@@ -59,16 +66,23 @@ export const makeTickTools = (options: TickToolsOptions): Effect.Effect<TickTool
     const record = (name: string, input: unknown, result: string, isError = false): Effect.Effect<void> =>
       Ref.update(actions, (prev) => [...prev, { name, input, result, ...(isError ? { isError: true } : {}) }])
 
+    const hardLimit = options.maxToolCalls + RUNAWAY_TOOL_SLACK
+
     const execute: ToolExecute = (call: ToolCall) =>
       Effect.gen(function* () {
         const count = yield* Ref.updateAndGet(calls, (made) => made + 1)
-        if (count > options.maxToolCalls) {
+        if (count > hardLimit) {
           const error = new TickError({
             reason: "budget",
             message: "I have done as much as this moment holds.",
           })
           yield* Deferred.succeed(aborted, error)
           return yield* error
+        }
+        if (count > options.maxToolCalls) {
+          const message = "I have done enough for this moment; I should pause here."
+          yield* record(call.name, call.input, message, true)
+          return { content: message, isError: true }
         }
         const extra = extras.find((tool) => tool.spec.name === call.name)
         if (extra !== undefined) {

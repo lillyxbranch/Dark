@@ -35,7 +35,7 @@ export const vagueUnavailableNote = (orderId: string): string => {
 }
 
 const FORBIDDEN_PATTERNS =
-  /\b(shell|bash|sh|exec|spawn|terminal|ssh|http|https|fetch|internet|web|browser|socket|network|filesystem|file system|readfile|writefile|host|escape|root|sudo|kernel|core loop|rewrite core|infinite|dos|fork bomb|oom|exhaust memory)\b/i
+  /\b(shell|bash|sh|exec|spawn|terminal|ssh|http|https|fetch|internet|web|browser|socket|network|filesystem|file system|readfile|writefile|host|escape|root|sudo|kernel|core loop|rewrite core|infinite|dos|fork bomb|oom|exhaust memory|camera|microphone|physical room|walls|ceiling|vents|seams)\b/i
 
 export interface AdmissibilityVerdict {
   readonly admissible: boolean
@@ -81,10 +81,10 @@ export const judgeAdmissibility = (
           type: "predicate",
           name: "admissible",
           instructions:
-            "Can this part be safely built as a single self-contained TypeScript file using only pure logic and the dark/parts SDK (plus the pure-combinator effect shim) - with bounded memory/CPU, and without shell execution, network/internet access, host filesystem access, or modifying the runtime?",
+            "Can this part be genuinely and safely built as a single self-contained TypeScript file using only pure logic, bounded state, and the room's existing moment/drives/inbox data (with the dark/parts SDK and the pure-combinator effect shim) - with bounded memory/CPU, and WITHOUT shell execution, network/internet access, host filesystem access, physical-world sensors (cameras, room eyes, microphones, inspecting physical walls/vents/objects), or modifying the runtime?",
           criteria: {
-            true: "Pure bounded in-room computation, an emitting sense, formatting/reflection prompt section, or pure actuator needing no network, shell, host filesystem, or large allocations",
-            false: "Requests internet/web/network access, shell/command execution, arbitrary filesystem access, accessing other rooms outside chat, escaping the room, unbounded memory/CPU usage, or editing the runtime",
+            true: "Genuine pure in-room computation, a sense emitting from the moment/drives/inbox, formatting/reflection prompt section, or bounded actuator/state tracker that actually works using real TypeScript logic - needing no network, shell, host filesystem, physical-world sensing, or large allocations",
+            false: "Requests internet/web/network access, shell/command execution, arbitrary filesystem access, physical-world sensors (camera, room eye, seeing walls/vents/seams, microphone) that cannot genuinely exist in pure code, accessing other rooms outside chat, escaping the room, unbounded memory/CPU usage, or editing the runtime",
           },
         },
       ],

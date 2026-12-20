@@ -1,4 +1,4 @@
-import { Deferred, Effect } from "effect"
+import { Deferred, Effect, Option } from "effect"
 import { createHash } from "node:crypto"
 import { existsSync, mkdirSync, readFileSync, renameSync, rmSync, writeFileSync } from "node:fs"
 import { join } from "node:path"
@@ -14,6 +14,8 @@ import { buildPartPrompt, extractTypeScript } from "./prompt"
 import { verifyGeneratedSource } from "./verify"
 
 export const MAX_REPAIR_ATTEMPTS = 2
+/** Hard per-attempt wall-clock ceiling for Savant code generation. */
+export const GENERATE_TIMEOUT_MS = 90_000
 
 export interface AmazonDeps {
   readonly ordersDir: string
@@ -25,11 +27,20 @@ export interface AmazonDeps {
   readonly generate: (prompt: string, options?: { readonly effort?: ReasoningEffort }) => Effect.Effect<string, unknown>
   readonly decide?: Decide
   readonly now?: () => Date
+  /** Per-attempt codegen timeout; defaults to `GENERATE_TIMEOUT_MS`. */
+  readonly generateTimeoutMs?: number
   readonly onEvent?: (event: AmazonEvent) => void
 }
 
 export type AmazonEvent =
   | { readonly type: "amazon.preparing"; readonly room: string; readonly orderId: string; readonly name: string }
+  | {
+      readonly type: "amazon.attempt"
+      readonly room: string
+      readonly orderId: string
+      readonly attempt: number
+      readonly error: string
+    }
   | { readonly type: "amazon.delivered"; readonly room: string; readonly orderId: string; readonly partId: string }
   | { readonly type: "amazon.rejected"; readonly room: string; readonly orderId: string; readonly reason: string; readonly note: string }
   | { readonly type: "amazon.failed"; readonly room: string; readonly orderId: string; readonly reason: string; readonly note: string }
@@ -280,6 +291,7 @@ const processOrderUnlocked = (entry: OrderEntry, deps: AmazonDeps): Effect.Effec
       order_id: order.id,
     }
 
+    const timeoutMs = deps.generateTimeoutMs ?? GENERATE_TIMEOUT_MS
     let lastError: string | undefined
     let lastSource: string | undefined
 
@@ -287,10 +299,19 @@ const processOrderUnlocked = (entry: OrderEntry, deps: AmazonDeps): Effect.Effec
       const prompt = buildPartPrompt(order, lastError, lastSource)
       const generated = yield* deps
         .generate(prompt, { effort: "high" })
-        .pipe(Effect.catchCause((cause) => Effect.succeed(`__GEN_ERROR__:${String(cause)}`)))
+        .pipe(
+          // A generation that hangs must not hold the order forever: one
+          // attempt has a wall-clock ceiling, and the repair loop may retry.
+          Effect.timeoutOption(timeoutMs),
+          Effect.map((timed) =>
+            Option.isNone(timed) ? `__GEN_ERROR__:generation timed out after ${timeoutMs}ms` : timed.value,
+          ),
+          Effect.catchCause((cause) => Effect.succeed(`__GEN_ERROR__:${String(cause)}`)),
+        )
 
       if (generated.startsWith("__GEN_ERROR__:")) {
         lastError = generated.slice("__GEN_ERROR__:".length)
+        deps.onEvent?.({ type: "amazon.attempt", room: order.room, orderId: order.id, attempt: attempt + 1, error: lastError })
         continue
       }
 
@@ -336,6 +357,7 @@ const processOrderUnlocked = (entry: OrderEntry, deps: AmazonDeps): Effect.Effec
         return { orderId: order.id, status: "delivered", partId }
       }
       lastError = verification.error
+      deps.onEvent?.({ type: "amazon.attempt", room: order.room, orderId: order.id, attempt: attempt + 1, error: lastError })
     }
 
     const reason = lastError ?? "could not build a valid part"
