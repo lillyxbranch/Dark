@@ -5,7 +5,7 @@ import { tmpdir } from "node:os"
 import { join } from "node:path"
 import { momentAt } from "../../../src/vigil/mind/rhythm/moment"
 import { TickError, type Model, type TickPorts, type ToolCall } from "../../../src/vigil/mind/tick/ports"
-import { liveTick, lostBeats, passBeat, reconcile, tickOnce, tickWork, wake } from "../../../src/vigil/mind/rhythm/survival"
+import { liveTick, lostAnnouncement, lostBeats, passBeat, reconcile, tickOnce, tickWork, wake } from "../../../src/vigil/mind/rhythm/survival"
 import { applyTickCommit, runTick } from "../../../src/vigil/mind/tick/tick"
 import { MAX_INBOX } from "../../../src/vigil/mind/tick/working-memory"
 import type { LifeRecord } from "../../../src/vigil/mind/memory/store/memory"
@@ -384,5 +384,38 @@ describe("survival: a kill and a restart", () => {
     } finally {
       rmSync(room, { recursive: true, force: true })
     }
+  })
+})
+
+describe("survival: lost time is announced once", () => {
+  test("a restart's new lost beats are news on the first tick, not the next", () => {
+    // Twenty older beats were already announced before this sleep; the
+    // restart then slept through ten more.
+    const remembered = life({ worldBeats: 120, livedTicks: 100, lastSeenAt: "2026-12-19T11:50:00.000Z" })
+    const waking = reconcile({ remembered, now: NOW, beat: "1 minute" })
+    expect(waking.missedBeats).toBe(10)
+
+    const first = lostAnnouncement(waking.life, 20)
+    expect(first.delta).toBe(10)
+    expect(first.announced).toBe(30)
+
+    // The next lived tick adds no lost time: nothing new to say.
+    const next = lostAnnouncement(liveTick(waking.life, NOW), first.announced)
+    expect(next.delta).toBe(0)
+  })
+
+  test("a second restart is news again, once", () => {
+    const first = lostAnnouncement(life({ worldBeats: 130, livedTicks: 100 }), 20)
+    expect(first.delta).toBe(10)
+
+    const second = lostAnnouncement(life({ worldBeats: 140, livedTicks: 101 }), first.announced)
+    expect(second.delta).toBe(9)
+    expect(lostAnnouncement(life({ worldBeats: 140, livedTicks: 101 }), second.announced).delta).toBe(0)
+  })
+
+  test("a clock that went backwards is never news", () => {
+    const backwards = lostAnnouncement(life({ worldBeats: 90, livedTicks: 100 }), 30)
+    expect(backwards.delta).toBe(0)
+    expect(backwards.announced).toBe(30)
   })
 })

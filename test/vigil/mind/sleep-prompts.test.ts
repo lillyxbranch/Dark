@@ -66,6 +66,30 @@ describe("sleep: parsing what the model hands back", () => {
     expect(parseReflection('{"reflection":"NONE"}')).toBeNull()
   })
 
+  test("extraction keeps the episode indices a note names, cleaned and deduped", () => {
+    const text = JSON.stringify({
+      notes: [
+        {
+          kind: "fact",
+          subject: "the lamp",
+          text: "The lamp is dim.",
+          sourceEpisodeIndices: [3, 7, 3, -2, 1.5, "x", 0],
+        },
+        { kind: "fact", subject: "the road", text: "The road is long." },
+      ],
+    })
+
+    expect(parseExtractedNotes(text)).toEqual([
+      { kind: "fact", subject: "the lamp", text: "The lamp is dim.", sourceEpisodeIndices: [3, 7, 0] },
+      { kind: "fact", subject: "the road", text: "The road is long." },
+    ])
+  })
+
+  test("the extraction contract asks for the episodes each note came from", () => {
+    const schema = JSON.stringify(extractionFormat.schema)
+    expect(schema).toContain("sourceEpisodeIndices")
+  })
+
   test("nothing to keep parses as nothing", () => {
     expect(parseExtractedNotes("[]")).toEqual([])
     expect(parseExtractedNotes("I found nothing durable.")).toEqual([])
@@ -129,6 +153,39 @@ describe("sleep: the model adapter", () => {
       undefined,
       reflectionFormat.name,
     ])
+  })
+
+  test("self-evolution carries the current self, the day pages and the episodes", async () => {
+    const prompts: string[] = []
+    const model = sleepModelFrom((prompt) => {
+      prompts.push(prompt)
+      return Effect.succeed("NONE")
+    })
+    const mind = testMemory()
+    const episode = mind.writeEpisode({ summary: "I found the lamp.", ts: "2026-12-18T08:00:00.000Z" })
+    const evolveSelf = model.evolveSelf
+    if (evolveSelf === undefined) throw new Error("the sleep model evolves the self")
+
+    const evolved = await Effect.runPromise(
+      evolveSelf("I am a watcher.", [episode], [
+        { day: "2026-12-17", page: null, episodeCount: 0, consolidatedAt: null },
+        {
+          day: "2026-12-18",
+          page: "The lamp, and the road after it.",
+          episodeCount: 1,
+          consolidatedAt: "2026-12-19T02:00:00.000Z",
+        },
+      ]),
+    )
+
+    // NONE is the model saying nothing genuinely shifted: no new version.
+    expect(evolved).toBeNull()
+    expect(prompts[0]).toContain("I am a watcher.")
+    expect(prompts[0]).toContain("## 2026-12-18")
+    expect(prompts[0]).toContain("The lamp, and the road after it.")
+    expect(prompts[0]).toContain("I found the lamp.")
+    // A day with no page written yet has nothing to say.
+    expect(prompts[0]).not.toContain("## 2026-12-17")
   })
 
   test("a sleep call that never answers is cut off by its outer deadline", async () => {

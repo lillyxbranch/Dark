@@ -1,4 +1,4 @@
-import { Data, Duration, Effect, Result } from "effect"
+import { Data, Duration, Effect, Result, type Semaphore } from "effect"
 import { asNumber, asRecord, asText } from "../../shared/read"
 
 /**
@@ -53,6 +53,19 @@ export const timeoutError = (message: string, retryable: boolean): SubqError =>
   new SubqError({ status: 0, code: "timeout", message, retryable })
 
 /**
+ * Run one request through the world's limiter, when the world has one: every
+ * SubQ call - Savant's turns and generations, Snap's judgments - shares a
+ * single semaphore, so a hundred rooms cannot fire at the API at once.
+ *
+ * The permit is held for the whole request, response body included, and
+ * released between retry attempts so backoff never occupies a slot.
+ */
+export const limited = <A, E, R>(
+  limiter: Semaphore.Semaphore | undefined,
+  effect: Effect.Effect<A, E, R>,
+): Effect.Effect<A, E, R> => (limiter === undefined ? effect : limiter.withPermit(effect))
+
+/**
  * Bound an effect by a deadline, turning the clock's `TimeoutError` into a
  * SubQ timeout. Interrupting the effect aborts whatever it was waiting on.
  */
@@ -80,11 +93,22 @@ export const parseRetryAfter = (value: string | null, now: number = Date.now()):
   return Number.isNaN(at) ? undefined : Math.max(0, at - now)
 }
 
-/** Whether a failed call is worth trying again: rate limited, server trouble, or a timeout before anything was received. */
+/**
+ * Whether a failed call is worth trying again: rate limited, server trouble,
+ * or a transient network failure (a dropped connection, a truncated or failed
+ * stream, a timeout before anything was received). A missing key or a bad
+ * request is never retried: asking again cannot help.
+ */
 export const isRetryable = (error: SubqError): boolean =>
-  error.code === "timeout" && error.status === 0
-    ? error.retryable === true
-    : error.status === 429 || error.status >= 500
+  error.status === 429 ||
+  error.status >= 500 ||
+  (error.status === 0 &&
+    (error.code === "network_error" ||
+      error.code === "stream_truncated" ||
+      error.code === "stream_failed" ||
+      // A timeout is replayed only when nothing was received yet: after
+      // stream bytes a retry would duplicate the work and the spend.
+      (error.code === "timeout" && error.retryable === true)))
 
 /**
  * How long to wait before the next attempt (1-based): the API's own

@@ -1,5 +1,5 @@
 import { BunRuntime } from "@effect/platform-bun"
-import { Cause, Effect, Exit, Runtime, Scope } from "effect"
+import { Cause, Effect, Exit, Runtime, Scope, type Semaphore } from "effect"
 import { mkdirSync } from "node:fs"
 import { join } from "node:path"
 import { startLife } from "./life"
@@ -25,6 +25,8 @@ export interface RoomRuntimeOptions {
   readonly hub?: ChatHub
   readonly tail?: LogSink
   readonly chatName?: string
+  /** The world's shared SubQ request limiter, when the room runs under Dark. */
+  readonly limiter?: Semaphore.Semaphore
   /** What the room thinks with; defaults to the local ONNX model, else the hasher. */
   readonly embedder?: Embedder
 }
@@ -40,14 +42,25 @@ export const roomLife = (
   runtime: RoomRuntimeOptions = {},
 ): Effect.Effect<void, never, Scope.Scope> =>
   Effect.gen(function* () {
-    const log = yield* Effect.sync(() => {
+    const jsonl = yield* Effect.sync(() => {
       mkdirSync(room.logs, { recursive: true })
-      return makeEventLog({
-        jsonl: fileSink(join(room.logs, "events.jsonl")),
-        tail: runtime.tail ?? stderrSink,
-        context: { room: room.id },
-      })
+      return fileSink(join(room.logs, "events.jsonl"))
     })
+    const log = makeEventLog({
+      jsonl,
+      tail: runtime.tail ?? stderrSink,
+      context: { room: room.id },
+    })
+
+    // Registered before the mind's own finalizers, so it runs after them: the
+    // shutdown line they emit is drained synchronously, and only then is the
+    // flush timer stopped.
+    yield* Effect.addFinalizer(() =>
+      Effect.gen(function* () {
+        yield* Effect.sync(() => log.flushSync())
+        yield* Effect.promise(() => jsonl.close())
+      }),
+    )
 
     // The embedder is the room's, not the memory's: injected here, loaded
     // once, and released after the mind that uses it.
@@ -99,6 +112,7 @@ export const roomLife = (
       ...(operatorNotes.length === 0 ? {} : { notes: operatorNotes }),
       ...(runtime.hub === undefined ? {} : { hub: runtime.hub }),
       ...(runtime.chatName === undefined ? {} : { chatName: runtime.chatName }),
+      ...(runtime.limiter === undefined ? {} : { limiter: runtime.limiter }),
     })
     yield* Effect.never
   })

@@ -19,6 +19,8 @@ const collect = (): { readonly events: Emitted[]; readonly log: EventLog } => {
         events.push({ type: input.type, data: input.data ?? {} })
       },
       setContext: () => {},
+      flush: async () => {},
+      flushSync: () => {},
     },
   }
 }
