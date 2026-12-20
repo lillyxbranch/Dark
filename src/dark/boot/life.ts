@@ -121,6 +121,12 @@ export interface LifeOptions {
 export const startLife = (options: LifeOptions): Effect.Effect<void, never, Scope.Scope> =>
   Effect.gen(function* () {
     const { log, memory } = options
+    // This boot's place in the room's life. One trace id ties every event and
+    // model call of the boot together; the tick moves as the heartbeat does.
+    let tickNumber = (memory.life()?.livedTicks ?? 0) + 1
+    let bootNumber = (memory.life()?.boots ?? 0) + 1
+    const traceId = Bun.randomUUIDv7()
+    log.setContext({ room: options.roomId, tick: tickNumber, boot: bootNumber, traceId })
     yield* Effect.sync(() =>
       log.emit({ type: "vigil.boot", source: "vigil", data: { room: options.roomId } }),
     )
@@ -152,13 +158,12 @@ export const startLife = (options: LifeOptions): Effect.Effect<void, never, Scop
     const clock: Clock = { now: () => Effect.map(EffectClock.currentTimeMillis, (millis) => new Date(millis)) }
 
     // What every SubQ request carries for tracing: which room, which tick,
-    // which boot. Never a prompt, a key or anything Vigil said or saw.
-    let tickNumber = (memory.life()?.livedTicks ?? 0) + 1
-    let bootNumber = (memory.life()?.boots ?? 0) + 1
+    // which boot, which trace. Never a prompt, a key or anything Vigil said or saw.
     const metadata = (): Record<string, string | number> => ({
       room: options.roomId,
       tick: tickNumber,
       boot: bootNumber,
+      traceId,
     })
 
     // The two SubQ clients behind the harness's ports: Savant thinks the
@@ -418,6 +423,7 @@ export const startLife = (options: LifeOptions): Effect.Effect<void, never, Scop
     const currentLife = () => memory.life() ?? reconciled.life
     tickNumber = reconciled.life.livedTicks + 1
     bootNumber = reconciled.life.boots
+    log.setContext({ tick: tickNumber, boot: bootNumber })
 
     // The room's day is counted in beats lived, never read off the wall.
     const localDay = (): string => localDayName(currentLife().bornAt, currentLife().livedTicks)
@@ -523,6 +529,11 @@ export const startLife = (options: LifeOptions): Effect.Effect<void, never, Scop
 
     const tick = (inputs: readonly PerceivedInput[]) =>
       Effect.gen(function* () {
+        // The tick's identity is its ordinal: a retry keeps it, a lived tick
+        // moves on. It is known before anything is logged, so every event of
+        // the tick - inputs included - carries it in the envelope.
+        tickNumber = currentLife().livedTicks + 1
+        log.setContext({ tick: tickNumber })
         yield* Effect.sync(() => {
           for (const input of inputs) {
             log.emit({ type: "vigil.input", source: "vigil", data: { sense: input.sense, text: input.text } })
@@ -533,8 +544,6 @@ export const startLife = (options: LifeOptions): Effect.Effect<void, never, Scop
         yield* Effect.sync(() => {
           for (const input of inputs) memory.enqueueInbox({ item: input.text, source: input.sense })
         })
-        // The tick's identity is its ordinal: a retry keeps it, a lived tick moves on.
-        tickNumber = currentLife().livedTicks + 1
         const lived = yield* tickOnce({
           memory,
           clock,
@@ -605,6 +614,8 @@ export const startLife = (options: LifeOptions): Effect.Effect<void, never, Scop
             type: "vigil.tick",
             source: "vigil",
             data: {
+              beat: tickNumber,
+              durationMs: lived.outcome.durationMs,
               energy,
               toolCalls: lived.outcome.toolCalls,
               drives: lived.outcome.commit.drives,
@@ -621,6 +632,9 @@ export const startLife = (options: LifeOptions): Effect.Effect<void, never, Scop
                 : {
                     inputTokens: lived.outcome.usage.input,
                     outputTokens: lived.outcome.usage.output,
+                    ...(lived.outcome.usage.reasoning === undefined
+                      ? {}
+                      : { reasoningTokens: lived.outcome.usage.reasoning }),
                     ...(lived.outcome.usage.cached === undefined
                       ? {}
                       : { cachedTokens: lived.outcome.usage.cached }),

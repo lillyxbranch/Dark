@@ -1,4 +1,4 @@
-import type { VigilEvent, VigilEventInput } from "./event"
+import type { EventEnvelope, VigilEvent, VigilEventInput } from "./event"
 import { renderJsonl, renderTail } from "./render"
 
 /** A place log lines can go: stdout, stderr, or a buffer in a test. */
@@ -12,6 +12,12 @@ export interface LogSink {
  */
 export interface EventLog {
   readonly emit: (input: VigilEventInput) => void
+  /**
+   * Move the envelope stamped on every following event. Fields given take
+   * effect, fields omitted keep what the log already carried, so a caller can
+   * advance the tick without restating the room.
+   */
+  readonly setContext: (context: EventEnvelope) => void
 }
 
 export interface EventLogOptions {
@@ -21,20 +27,37 @@ export interface EventLogOptions {
   readonly color?: boolean
   /** Injected clock so tests get deterministic timestamps. */
   readonly now?: () => Date
+  /** The envelope every event starts out stamped with: room, tick, boot, trace. */
+  readonly context?: EventEnvelope
 }
+
+/** Merge a context over another, ignoring the fields it does not name. */
+const merged = (base: EventEnvelope, next: EventEnvelope): EventEnvelope => ({
+  ...base,
+  ...(next.room === undefined ? {} : { room: next.room }),
+  ...(next.tick === undefined ? {} : { tick: next.tick }),
+  ...(next.boot === undefined ? {} : { boot: next.boot }),
+  ...(next.traceId === undefined ? {} : { traceId: next.traceId }),
+})
 
 export const makeEventLog = (options: EventLogOptions): EventLog => {
   const now = options.now ?? (() => new Date())
+  let context: EventEnvelope = options.context ?? {}
   return {
     emit: (input) => {
+      const envelope = merged(context, input.envelope ?? {})
       const event: VigilEvent = {
         ts: now().toISOString(),
         type: input.type,
         source: input.source,
         data: input.data ?? {},
+        ...(Object.keys(envelope).length === 0 ? {} : { envelope }),
       }
       options.jsonl.write(renderJsonl(event))
       options.tail.write(renderTail(event, { color: options.color }))
+    },
+    setContext: (next) => {
+      context = merged(context, next)
     },
   }
 }

@@ -135,6 +135,7 @@ export const darkMain = (options: DarkOptions, runtime: DarkRuntime = {}) =>
           const roomLog = makeEventLog({
             jsonl: fileSink(worldLogPath),
             tail: prefixedSink(roomId, stderrSink),
+            context: { room: roomId },
           })
           yield* Effect.forkScoped(
             superviseRoom(

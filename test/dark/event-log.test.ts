@@ -32,6 +32,32 @@ describe("event log", () => {
       data: { location: "/workspace" },
     })
     expect(events[1]?.data).toEqual({})
+    // No context, no envelope: a bare log stays a bare event.
+    expect(events[0]?.envelope).toBeUndefined()
+  })
+
+  test("stamps every event with the log's context, and follows it as it moves", () => {
+    const jsonl = memorySink()
+    const log = makeEventLog({
+      jsonl,
+      tail: memorySink(),
+      now: fixedClock,
+      context: { room: "room-01", boot: 2, tick: 1, traceId: "trace-01" },
+    })
+
+    log.emit({ type: "vigil.boot", source: "vigil" })
+    // Moving one field keeps the rest: the envelope is the log's, not the call's.
+    log.setContext({ tick: 2 })
+    log.emit({ type: "vigil.tick", source: "vigil", data: { beat: 2 } })
+    // A call may override a field for itself without disturbing the log's context.
+    log.emit({ type: "vigil.input", source: "vigil", envelope: { traceId: "caller-trace" } })
+    log.emit({ type: "vigil.ready", source: "vigil" })
+
+    const events = jsonl.lines().map((line) => JSON.parse(line) as VigilEvent)
+    expect(events[0]?.envelope).toEqual({ room: "room-01", boot: 2, tick: 1, traceId: "trace-01" })
+    expect(events[1]?.envelope).toEqual({ room: "room-01", boot: 2, tick: 2, traceId: "trace-01" })
+    expect(events[2]?.envelope).toEqual({ room: "room-01", boot: 2, tick: 2, traceId: "caller-trace" })
+    expect(events[3]?.envelope).toEqual({ room: "room-01", boot: 2, tick: 2, traceId: "trace-01" })
   })
 
   test("renders the same events readably, one tail line for short events", () => {
@@ -105,22 +131,38 @@ describe("event log", () => {
     expect(painted).toContain("12:34:56.789")
   })
 
-  test("summarizes a tick with its calls, tokens, episode and focus", () => {
+  test("summarizes a tick with its beat, duration, calls, tokens, episode and focus", () => {
     const summary = summarize(
       event("vigil.tick", {
+        beat: 7,
+        durationMs: 1234,
         toolCalls: 9,
         inputTokens: 13188,
         outputTokens: 1012,
+        reasoningTokens: 350,
         episode: "episode:2",
         focus: "thread:4",
         energy: 0.42,
       }),
     )
+    expect(summary).toContain("beat 7")
+    expect(summary).toContain("1.2s")
     expect(summary).toContain("calls 9")
     expect(summary).toContain("tokens 13188/1012")
+    expect(summary).toContain("reasoning 350")
     expect(summary).toContain("episode:2")
     expect(summary).toContain("focus thread:4")
     expect(summary).toContain("need 0.42")
+  })
+
+  test("shows the envelope in the tail when the event carries one", () => {
+    const block = renderTail(
+      { ...event("vigil.input", { sense: "chat", text: "hello" }), envelope: { room: "room-01", tick: 5, boot: 2 } },
+      { color: false, columns: 200 },
+    )
+    expect(block).toContain("room-01")
+    expect(block).toContain("t5")
+    expect(block).toContain("b2")
   })
 
   test("distinguishes breath remaining energy and shows tick start", () => {

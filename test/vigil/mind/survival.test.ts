@@ -194,6 +194,7 @@ describe("survival: one heartbeat with bookkeeping", () => {
               focus: null,
               toolCalls: 0,
               drives: initialDrives,
+              durationMs: 0,
             }
           }),
       }),

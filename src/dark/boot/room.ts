@@ -45,6 +45,7 @@ export const roomLife = (
       return makeEventLog({
         jsonl: fileSink(join(room.logs, "events.jsonl")),
         tail: runtime.tail ?? stderrSink,
+        context: { room: room.id },
       })
     })
 

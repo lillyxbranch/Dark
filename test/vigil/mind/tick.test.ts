@@ -124,6 +124,9 @@ describe("tick: one bounded natural turn of Vigil's life", () => {
     const outcome = await Effect.runPromise(runTick({}, ports(spending)))
 
     expect(outcome.usage).toEqual({ input: 12, output: 3, reasoning: 1, cached: 8 })
+    // The tick measures itself: a whole turn's wall time is always reported.
+    expect(typeof outcome.durationMs).toBe("number")
+    expect(outcome.durationMs).toBeGreaterThanOrEqual(0)
   })
 
   test("autonomic filing records lingering thought, updates loops, and surfaces on next wake", async () => {
