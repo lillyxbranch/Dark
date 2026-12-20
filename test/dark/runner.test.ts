@@ -2,7 +2,7 @@ import { describe, expect, test } from "bun:test"
 import { mkdtempSync, rmSync, statSync } from "node:fs"
 import { tmpdir } from "node:os"
 import { join } from "node:path"
-import { parseRoomArgs } from "../../src/dark/cli/options"
+import { parseDarkArgs, parseRoomArgs } from "../../src/dark/cli/options"
 import { prepareRoom, roomLayout } from "../../src/dark/rooms/layout"
 
 describe("parseRoomArgs", () => {
@@ -117,6 +117,33 @@ describe("parseRoomArgs", () => {
   test("--help asks for usage rather than starting a room", () => {
     expect(parseRoomArgs({ args: ["--help"], env: {} }).kind).toBe("help")
     expect(parseRoomArgs({ args: ["-h"], env: {} }).kind).toBe("help")
+  })
+})
+
+describe("parseDarkArgs", () => {
+  test("--max-concurrent-requests bounds SubQ requests across the whole world", () => {
+    const parsed = parseDarkArgs({ args: ["--max-concurrent-requests", "8"], env: {} })
+    if (parsed.kind !== "dark") throw new Error("expected the world")
+    expect(parsed.options.maxConcurrentRequests).toBe(8)
+
+    const fromEnv = parseDarkArgs({ args: [], env: { DARK_MAX_CONCURRENT_REQUESTS: "3" } })
+    if (fromEnv.kind !== "dark") throw new Error("expected the world")
+    expect(fromEnv.options.maxConcurrentRequests).toBe(3)
+
+    // The flag wins over the environment.
+    const both = parseDarkArgs({ args: ["--max-concurrent-requests=2"], env: { DARK_MAX_CONCURRENT_REQUESTS: "3" } })
+    if (both.kind !== "dark") throw new Error("expected the world")
+    expect(both.options.maxConcurrentRequests).toBe(2)
+
+    // A world with no setting still has a bounded default.
+    const defaulted = parseDarkArgs({ args: [], env: {} })
+    if (defaulted.kind !== "dark") throw new Error("expected the world")
+    expect(defaulted.options.maxConcurrentRequests).toBe(32)
+
+    for (const bad of ["0", "-1", "1.5", "many", ""]) {
+      expect(parseDarkArgs({ args: ["--max-concurrent-requests", bad], env: {} }).kind).toBe("error")
+      expect(parseDarkArgs({ args: [], env: { DARK_MAX_CONCURRENT_REQUESTS: bad } }).kind).toBe("error")
+    }
   })
 })
 

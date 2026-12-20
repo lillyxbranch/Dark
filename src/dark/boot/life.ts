@@ -1,4 +1,4 @@
-import { Cause, Clock as EffectClock, type Duration, Effect, Exit, Queue, Ref, Scope, Stream } from "effect"
+import { Cause, Clock as EffectClock, type Duration, Effect, Exit, Queue, Ref, Scope, Stream, type Semaphore } from "effect"
 import { join } from "node:path"
 import {
   applyPace,
@@ -101,6 +101,8 @@ export interface LifeOptions {
   readonly hub?: ChatHub
   /** Identity this room joins the chat under; defaults to `"Vigil"`. */
   readonly chatName?: string
+  /** The world's shared SubQ request limiter, when the room runs under Dark. */
+  readonly limiter?: Semaphore.Semaphore
   /**
    * The isolate that evaluates parts; defaults to the sandboxed host.
    * Tests inject the in-process fake.
@@ -172,8 +174,14 @@ export const startLife = (options: LifeOptions): Effect.Effect<void, never, Scop
         promptCacheKey: `vigil:${options.roomId}`,
         maxTokens: SAVANT_TICK_MAX_TOKENS,
         metadata,
+        ...(options.limiter === undefined ? {} : { limiter: options.limiter }),
       })
-    const decide = options.decide ?? makeSnap({ metadata })
+    const decide =
+      options.decide ??
+      makeSnap({
+        metadata,
+        ...(options.limiter === undefined ? {} : { limiter: options.limiter }),
+      })
 
     // The subconscious: Snap judges what deserves attention, and the
     // deterministic heuristic takes over whenever Snap cannot answer.

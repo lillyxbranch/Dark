@@ -1,8 +1,9 @@
-import { Effect } from "effect"
+import { Effect, type Semaphore } from "effect"
 import type { Decide, DecisionAnswer, DecisionQuestion } from "../../vigil/mind/subconscious"
 import { asNumber, asRecord, asText, parseJson } from "../../shared/read"
 import {
   CONNECT_TIMEOUT_MS,
+  limited,
   metadataOf,
   parseRetryAfter,
   SubqError,
@@ -127,6 +128,11 @@ export interface SnapOptions extends RetryOptions {
   readonly fetch?: typeof fetch
   /** A few tracing facts (room, tick, boot) attached to every request. */
   readonly metadata?: RequestMetadata
+  /**
+   * The world's request limiter. Every SubQ client in the world shares it;
+   * omitted (a lone room or a test) means requests are not gated.
+   */
+  readonly limiter?: Semaphore.Semaphore
 }
 
 const describe = (cause: unknown): string => (cause instanceof Error ? cause.message : String(cause))
@@ -159,56 +165,59 @@ export const makeSnap = (options: SnapOptions = {}): Decide => {
 
   return (request) =>
     withRetry(
-      Effect.gen(function* () {
-        const apiKey = subqApiKey(options.apiKey)
-        if (apiKey === undefined) {
-          return yield* new SubqError({
-            status: 0,
-            code: "missing_api_key",
-            message: "No SubQ API key: set SUBQ_API_KEY_ALT in the environment.",
-          })
-        }
-        const questions: Record<string, SnapQuestion> = {}
-        for (const question of request.questions) questions[question.name] = snapQuestion(question)
-        const metadata = options.metadata === undefined ? {} : metadataOf(options.metadata())
+      limited(
+        options.limiter,
+        Effect.gen(function* () {
+          const apiKey = subqApiKey(options.apiKey)
+          if (apiKey === undefined) {
+            return yield* new SubqError({
+              status: 0,
+              code: "missing_api_key",
+              message: "No SubQ API key: set SUBQ_API_KEY_ALT in the environment.",
+            })
+          }
+          const questions: Record<string, SnapQuestion> = {}
+          for (const question of request.questions) questions[question.name] = snapQuestion(question)
+          const metadata = options.metadata === undefined ? {} : metadataOf(options.metadata())
 
-        const response = yield* withDeadline(
-          Effect.tryPromise({
-            try: (signal) =>
-              fetchImpl(`${baseUrl}/systemone`, {
-                method: "POST",
-                headers: { authorization: `Bearer ${apiKey}`, "content-type": "application/json" },
-                body: JSON.stringify({
-                  model,
-                  state: request.input.length === 1 ? request.input[0] : request.input,
-                  questions,
-                  ...(Object.keys(metadata).length === 0 ? {} : { metadata }),
+          const response = yield* withDeadline(
+            Effect.tryPromise({
+              try: (signal) =>
+                fetchImpl(`${baseUrl}/systemone`, {
+                  method: "POST",
+                  headers: { authorization: `Bearer ${apiKey}`, "content-type": "application/json" },
+                  body: JSON.stringify({
+                    model,
+                    state: request.input.length === 1 ? request.input[0] : request.input,
+                    questions,
+                    ...(Object.keys(metadata).length === 0 ? {} : { metadata }),
+                  }),
+                  signal,
                 }),
-                signal,
-              }),
-            catch: (cause) => new SubqError({ status: 0, code: "network_error", message: describe(cause) }),
-          }),
-          connectTimeoutMs,
-          () => timeoutError("SubQ did not start answering in time.", true),
-        )
+              catch: (cause) => new SubqError({ status: 0, code: "network_error", message: describe(cause) }),
+            }),
+            connectTimeoutMs,
+            () => timeoutError("SubQ did not start answering in time.", true),
+          )
 
-        if (!response.ok) {
-          const text = yield* Effect.tryPromise({
-            try: () => response.text(),
+          if (!response.ok) {
+            const text = yield* Effect.tryPromise({
+              try: () => response.text(),
+              catch: (cause) =>
+                new SubqError({ status: response.status, code: "unreadable_body", message: describe(cause) }),
+            })
+            return yield* Effect.fail(decisionError(response, text))
+          }
+
+          const raw = yield* Effect.tryPromise({
+            try: () => response.json() as Promise<unknown>,
             catch: (cause) =>
               new SubqError({ status: response.status, code: "unreadable_body", message: describe(cause) }),
           })
-          return yield* Effect.fail(decisionError(response, text))
-        }
-
-        const raw = yield* Effect.tryPromise({
-          try: () => response.json() as Promise<unknown>,
-          catch: (cause) =>
-            new SubqError({ status: response.status, code: "unreadable_body", message: describe(cause) }),
-        })
-        const answers = asRecord(asRecord(raw)?.answers) ?? {}
-        return request.questions.map((question) => snapAnswer(question.name, answers[question.name]))
-      }),
+          const answers = asRecord(asRecord(raw)?.answers) ?? {}
+          return request.questions.map((question) => snapAnswer(question.name, answers[question.name]))
+        }),
+      ),
       options,
     ).pipe(
       Effect.timeout(SNAP_TIMEOUT_MS),

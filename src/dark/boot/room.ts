@@ -1,5 +1,5 @@
 import { BunRuntime } from "@effect/platform-bun"
-import { Cause, Effect, Exit, Runtime, Scope } from "effect"
+import { Cause, Effect, Exit, Runtime, Scope, type Semaphore } from "effect"
 import { mkdirSync } from "node:fs"
 import { join } from "node:path"
 import { startLife } from "./life"
@@ -25,6 +25,8 @@ export interface RoomRuntimeOptions {
   readonly hub?: ChatHub
   readonly tail?: LogSink
   readonly chatName?: string
+  /** The world's shared SubQ request limiter, when the room runs under Dark. */
+  readonly limiter?: Semaphore.Semaphore
   /** What the room thinks with; defaults to the local ONNX model, else the hasher. */
   readonly embedder?: Embedder
 }
@@ -98,6 +100,7 @@ export const roomLife = (
       ...(operatorNotes.length === 0 ? {} : { notes: operatorNotes }),
       ...(runtime.hub === undefined ? {} : { hub: runtime.hub }),
       ...(runtime.chatName === undefined ? {} : { chatName: runtime.chatName }),
+      ...(runtime.limiter === undefined ? {} : { limiter: runtime.limiter }),
     })
     yield* Effect.never
   })
