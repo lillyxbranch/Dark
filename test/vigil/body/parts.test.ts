@@ -286,27 +286,56 @@ describe("parts: the capability-only SDK", () => {
 describe("parts: the shape of a delivered module", () => {
   const manifest = (kind: string): DeliveredManifest => ({ id: "part_a", name: "weather eye", kind })
 
+  const tool = (name: string) => ({
+    name,
+    description: "Do.",
+    handler: () => Effect.succeed({ content: "" }),
+  })
+  const actuator = (name: string, tools: { name: string }[]) => ({
+    part: { kind: "actuator", name, tools },
+  })
+
   test("each kind must really be implemented", () => {
-    expect(validatePartShape(manifest("sense"), { part: { start: () => Effect.void } }).ok).toBe(true)
-    expect(validatePartShape(manifest("sense"), { part: { tools: [] } }).ok).toBe(false)
+    expect(validatePartShape(manifest("sense"), { part: { kind: "sense", start: () => Effect.void } }).ok).toBe(true)
+    expect(validatePartShape(manifest("sense"), { part: { kind: "sense", tools: [] } }).ok).toBe(false)
+
+    expect(validatePartShape(manifest("actuator"), actuator("eye", [tool("eye.look")])).ok).toBe(true)
+    expect(
+      validatePartShape(manifest("actuator"), { part: { kind: "actuator", name: "eye", tools: [] } }).ok,
+    ).toBe(false)
 
     expect(
-      validatePartShape(manifest("actuator"), {
-        part: { tools: [{ name: "eye.look", description: "Look.", handler: () => Effect.succeed({ content: "" }) }] },
+      validatePartShape(manifest("prompt-section"), {
+        part: { kind: "prompt-section", key: "mood", render: () => "calm" },
       }).ok,
     ).toBe(true)
-    expect(validatePartShape(manifest("actuator"), { part: { tools: [] } }).ok).toBe(false)
-
-    expect(validatePartShape(manifest("prompt-section"), { part: { key: "mood", render: () => "calm" } }).ok).toBe(
-      true,
+    expect(validatePartShape(manifest("prompt-section"), { part: { kind: "prompt-section", key: "mood" } }).ok).toBe(
+      false,
     )
-    expect(validatePartShape(manifest("prompt-section"), { part: { key: "mood" } }).ok).toBe(false)
   })
 
   test("a part cannot claim a kind other than its manifest's", () => {
     expect(validatePartShape(manifest("sense"), { part: { kind: "actuator", tools: [] } }).ok).toBe(false)
-    expect(validatePartShape(manifest("shell"), { part: {} }).ok).toBe(false)
+    // A missing kind is not a pass: the manifest's word must be confirmed.
+    expect(validatePartShape(manifest("sense"), { part: { start: () => Effect.void } }).ok).toBe(false)
+    expect(validatePartShape(manifest("shell"), { part: { kind: "shell" } }).ok).toBe(false)
     expect(validatePartShape(manifest("sense"), {}).ok).toBe(false)
+  })
+
+  test("a tool is namespaced by its part and cannot enter the computer's namespace", () => {
+    expect(validatePartShape(manifest("actuator"), actuator("eye", [tool("eye.look")])).ok).toBe(true)
+    expect(validatePartShape(manifest("actuator"), actuator("eye", [tool("computer.power")])).ok).toBe(false)
+    expect(validatePartShape(manifest("actuator"), actuator("eye", [tool("look")])).ok).toBe(false)
+    expect(validatePartShape(manifest("actuator"), actuator("eye", [tool("other.look")])).ok).toBe(false)
+    expect(validatePartShape(manifest("actuator"), actuator("eye", [tool("eye.")])).ok).toBe(false)
+    expect(validatePartShape(manifest("actuator"), actuator("eye", [tool("eye.look"), tool("eye.look")])).ok).toBe(
+      false,
+    )
+  })
+
+  test("a part cannot take an app name the computer already ships", () => {
+    expect(validatePartShape(manifest("actuator"), actuator("notes", [tool("notes.write")])).ok).toBe(false)
+    expect(validatePartShape(manifest("actuator"), actuator("computer", [tool("computer.power")])).ok).toBe(false)
   })
 })
 
@@ -464,6 +493,61 @@ describe("parts: the loader", () => {
     expect(outcome.ok).toBe(true)
     expect(unloaded).toBe(1)
     expect(registry.get("part_eye")?.active).toBe(false)
+  })
+
+  test("a part that would shadow one already worn is refused before it is recorded", async () => {
+    const registry = inMemoryParts()
+    const errors: string[] = []
+    const tool = (name: string) => ({
+      name,
+      description: "Do.",
+      handler: () => Effect.succeed({ content: "" }),
+    })
+    const modules = new Map<string, unknown>([
+      [
+        "/world/inventory/part_mood/index.ts",
+        { part: { kind: "prompt-section", name: "mood", key: "mood", render: () => "calm" } },
+      ],
+      [
+        "/world/inventory/part_mood_again/index.ts",
+        { part: { kind: "prompt-section", name: "mood_again", key: "mood", render: () => "again" } },
+      ],
+      ["/world/inventory/part_eye/index.ts", { part: { kind: "actuator", name: "eye", tools: [tool("eye.look")] } }],
+      [
+        "/world/inventory/part_eye_two/index.ts",
+        { part: { kind: "actuator", name: "eye", tools: [tool("eye.see")] } },
+      ],
+    ])
+    const item = (id: string, kind: string): DeliveredPart => ({
+      manifest: { id, name: id, kind },
+      modulePath: `/world/inventory/${id}/index.ts`,
+      source: `export default {}`,
+    })
+    const loader = makePartLoader({
+      source: sourceOf(
+        item("part_mood", "prompt-section"),
+        item("part_mood_again", "prompt-section"),
+        item("part_eye", "actuator"),
+        item("part_eye_two", "actuator"),
+      ),
+      registry,
+      hooks: { load: () => Effect.void, unload: () => Effect.void },
+      host: inProcessHost({ importModule: async (path) => modules.get(path) }),
+      onError: (_partId, message) => errors.push(message),
+    })
+
+    expect((await Effect.runPromise(loader.activate("part_mood", AT))).ok).toBe(true)
+    const duplicateKey = await Effect.runPromise(loader.activate("part_mood_again", AT))
+    expect(duplicateKey.ok).toBe(false)
+    // Vigil only hears an ordinary in-world line; the real reason goes to the log.
+    if (!duplicateKey.ok) expect(duplicateKey.message).not.toMatch(/prompt|key|shadow/i)
+    expect(registry.get("part_mood_again")).toBeUndefined()
+
+    expect((await Effect.runPromise(loader.activate("part_eye", AT))).ok).toBe(true)
+    expect((await Effect.runPromise(loader.activate("part_eye_two", AT))).ok).toBe(false)
+
+    expect(errors.join("\n")).toContain("prompt section with the key mood")
+    expect(errors.join("\n")).toContain("app named eye")
   })
 })
 
