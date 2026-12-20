@@ -13,6 +13,7 @@ import {
   PACE_OPTIONS,
   RECENT_INPUTS,
   RELEVANCE_LEVELS,
+  SELF_DRIFT_CORROBORATED_THRESHOLD,
   SELF_DRIFT_THRESHOLD,
   UNSURE_NOUL,
   VALENCE_LEVELS,
@@ -276,10 +277,14 @@ export const makeSubconscious = (decide?: Decide): Effect.Effect<Subconscious> =
         if (driftInput.evidence.length === 0 || driftInput.selfModel.trim().length === 0) {
           return { drifted: false, probability: 0, source: "heuristic" as const }
         }
+        // Corroboration is evidence from more than one day: a single window,
+        // however odd, must clear the raised bar on its own.
+        const days = new Set(driftInput.evidence.map((piece) => piece.day).filter((day) => day.length > 0))
+        const corroborated = days.size >= 2
         const answers = yield* ask({
           input: [
             `Current self-model:\n${driftInput.selfModel}`,
-            `Recent evidence:\n${driftInput.evidence.map((line) => `- ${line}`).join("\n")}`,
+            `Recent evidence:\n${driftInput.evidence.map((piece) => `- [${piece.day}] ${piece.text}`).join("\n")}`,
           ],
           questions: [
             {
@@ -298,8 +303,9 @@ export const makeSubconscious = (decide?: Decide): Effect.Effect<Subconscious> =
         if (probability === null) {
           return { drifted: false, probability: 0, source: "heuristic" as const }
         }
+        const threshold = corroborated ? SELF_DRIFT_CORROBORATED_THRESHOLD : SELF_DRIFT_THRESHOLD
         return {
-          drifted: probability >= SELF_DRIFT_THRESHOLD,
+          drifted: probability >= threshold,
           probability,
           source: "snap" as const,
         }

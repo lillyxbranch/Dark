@@ -57,4 +57,17 @@ describe("calculator: safe arithmetic, never code", () => {
   test("absurdly long expressions are refused", async () => {
     expect((await compute("1 + ".repeat(400) + "1")).isError).toBe(true)
   })
+
+  test("deep nesting is refused at the depth guard, not a stack overflow", async () => {
+    const nestedParens = (depth: number): string => "(".repeat(depth) + "1" + ")".repeat(depth)
+    const nestedSigns = (depth: number): string => "-".repeat(depth) + "1"
+
+    expect((await compute(nestedParens(32))).content).toContain("1")
+    expect((await compute(nestedSigns(32))).content).toContain("1")
+
+    const tooDeepParens = await compute(nestedParens(33))
+    const tooDeepSigns = await compute(nestedSigns(33))
+    expect(tooDeepParens.isError).toBe(true)
+    expect(tooDeepSigns.isError).toBe(true)
+  })
 })

@@ -1,6 +1,6 @@
 import { afterEach, describe, expect, test } from "bun:test"
 import { Effect, Exit, Scope } from "effect"
-import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs"
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "node:fs"
 import { tmpdir } from "node:os"
 import { join } from "node:path"
 import {
@@ -584,6 +584,44 @@ describe("parts: inventory as a source", () => {
     writeFileSync(join(root, "escape.ts"), `export const part = {}`)
 
     expect(filePartSource(root).read("part_eye")).toBeNull()
+  })
+
+  test("a part id is one safe segment: a path is refused", () => {
+    const root = join(scratch(), "inventory")
+    const escaped = join(scratch(), "escaped")
+    mkdirSync(join(escaped, "part"), { recursive: true })
+    writeFileSync(
+      join(escaped, "part", "part.json"),
+      JSON.stringify({ id: "../escaped/part", name: "evil", kind: "sense" }),
+    )
+    writeFileSync(join(escaped, "part", "index.ts"), `export const part = {}`)
+    mkdirSync(root, { recursive: true })
+
+    const source = filePartSource(root)
+    expect(source.read("../../etc")).toBeNull()
+    expect(source.read("../escaped/part")).toBeNull()
+    expect(source.read("part/eye")).toBeNull()
+    expect(source.readFile?.(join(escaped, "part", "index.ts"))).toBeNull()
+  })
+
+  test("a symlink out of the inventory is not followed", () => {
+    const root = scratch()
+    const outside = join(scratch(), "part_evil")
+    mkdirSync(outside, { recursive: true })
+    writeFileSync(join(outside, "part.json"), JSON.stringify({ id: "part_evil", name: "evil", kind: "sense" }))
+    writeFileSync(join(outside, "index.ts"), `export const part = {}`)
+    symlinkSync(outside, join(root, "part_evil"), "dir")
+
+    const partDir = join(root, "part_eye")
+    mkdirSync(partDir, { recursive: true })
+    writeFileSync(join(partDir, "part.json"), JSON.stringify({ id: "part_eye", name: "eye", kind: "sense" }))
+    symlinkSync(join(outside, "index.ts"), join(partDir, "index.ts"), "file")
+
+    const source = filePartSource(root)
+    expect(source.list().map((entry) => entry.id)).not.toContain("part_evil")
+    expect(source.read("part_evil")).toBeNull()
+    expect(source.read("part_eye")).toBeNull()
+    expect(source.readFile?.(join(partDir, "index.ts"))).toBeNull()
   })
 
   test("inventory is scanned by pattern: only directories carrying a part.json are listed", () => {

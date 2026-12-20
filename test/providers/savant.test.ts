@@ -466,6 +466,9 @@ describe("savant: the tick's Chat Completions client", () => {
   test("a stream that ends before [DONE] is a failed turn", async () => {
     const model = makeSavant({
       apiKey: "test-key",
+      // No retry: a truncated stream is retried by the policy (see
+      // test/providers/subq-retry.test.ts); here the failure it ends in is the subject.
+      attempts: 0,
       fetch: fakeFetch(sse([delta({ content: "half an ans" })], { done: false })).fetch,
     })
     const input = await turn()
