@@ -116,12 +116,10 @@ export const orderStatusInput = (change: OrderStatusChange): PerceivedInput => (
 export const chatSense = (
   messages: Stream.Stream<BusMessage>,
   computer: ComputerAvailability,
-  selfName?: string,
   onReceive?: (message: BusMessage) => void,
 ): Sense => ({
   name: "chat",
   inputs: messages.pipe(
-    Stream.filter((message) => selfName === undefined || message.from !== selfName),
     Stream.filterEffect(() => computer.appAvailable("chat")),
     Stream.tap((message) => (onReceive === undefined ? Effect.void : Effect.sync(() => onReceive(message)))),
     Stream.map(chatInput),
