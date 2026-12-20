@@ -5,8 +5,9 @@ import { tmpdir } from "node:os"
 import { join } from "node:path"
 import { makeMemory, type Memory } from "../../../src/vigil/mind/memory/store/memory"
 import { sleepJobs } from "../../../src/vigil/mind/sleep/schedule"
-import { decay, nightly, rehearse, weekly } from "../../../src/vigil/mind/sleep/sleep"
-import { fakeSleepModel } from "../../support/sleep"
+import { autoLink, decay, MAX_LINK_PAIRS, nightly, rehearse, weekly } from "../../../src/vigil/mind/sleep/sleep"
+import type { NotePairToJudge } from "../../../src/vigil/mind/subconscious"
+import { fakeSleepModel, type FakeSleepModel } from "../../support/sleep"
 import { testMemory } from "../../support/fixtures"
 import { faultyMemory } from "../../support/faults"
 
@@ -157,6 +158,83 @@ describe("sleep: nightly", () => {
     )
     expect(mind.currentNotes()).toHaveLength(2)
     expect(mind.undistilledEpisodes(10)).toEqual([])
+  })
+})
+
+describe("sleep: linking keeps discovering new notes", () => {
+  test("old linked notes no longer starve new notes, linked pairs are not judged, and a second pass judges nothing", async () => {
+    const mind = memory()
+    const notes = []
+    for (let index = 0; index < 300; index++) {
+      // The oldest notes all talk about the same thing; the newest form private
+      // pairs that share a term only with each other.
+      const term = index < 40 ? "ancient" : `pair${Math.floor((index - 40) / 2)}`
+      notes.push(mind.writeNote({ kind: "fact", subject: `note${index}`, text: `It is about ${term}.` }))
+    }
+    const oldest = notes.slice(0, 40)
+    const linkedPairs = new Set<string>()
+    const pairKey = (left: string, right: string) => [left, right].sort().join("|")
+    let seeded = 0
+    outer: for (let left = 0; left < oldest.length; left++) {
+      for (let right = left + 1; right < oldest.length; right++) {
+        if (seeded >= 256) break outer
+        const from = oldest[left]
+        const to = oldest[right]
+        if (from === undefined || to === undefined) continue
+        mind.link(from.id, to.id, "related")
+        linkedPairs.add(pairKey(from.id, to.id))
+        seeded += 1
+      }
+    }
+    expect(seeded).toBe(256)
+
+    // One newest pair is already linked too: it must never reach the judge.
+    const newestPair = [notes[298], notes[299]] as const
+    if (newestPair[0] === undefined || newestPair[1] === undefined) throw new Error("expected 300 notes")
+    mind.link(newestPair[0].id, newestPair[1].id, "contradicts")
+    linkedPairs.add(pairKey(newestPair[0].id, newestPair[1].id))
+
+    const judged: NotePairToJudge[] = []
+    const judgeLinks = (pairs: readonly NotePairToJudge[]) => {
+      judged.push(...pairs)
+      return Effect.succeed(
+        pairs.map((pair) => ({ key: pair.key, relation: "related" as const, confidence: 0.9 })),
+      )
+    }
+
+    await Effect.runPromise(nightly({ memory: mind, model: fakeSleepModel(), judgeLinks }))
+
+    // New notes are the ones judged - never the old, already-linked ones.
+    expect(judged.length).toBeGreaterThan(0)
+    const oldestIds = new Set(oldest.map((note) => note.id))
+    for (const pair of judged) {
+      expect(oldestIds.has(pair.from.id)).toBe(false)
+      expect(oldestIds.has(pair.to.id)).toBe(false)
+      expect(linkedPairs.has(pairKey(pair.from.id, pair.to.id))).toBe(false)
+    }
+
+    // A second pass over unchanged notes has nothing left to judge.
+    judged.length = 0
+    await Effect.runPromise(nightly({ memory: mind, model: fakeSleepModel(), judgeLinks }))
+    expect(judged).toEqual([])
+  })
+
+  test("the heuristic fallback skips linked pairs", () => {
+    const mind = memory()
+    const first = mind.writeNote({ kind: "fact", subject: "the lamp", text: "The lamp glows warm" })
+    const second = mind.writeNote({ kind: "fact", subject: "the lamp at night", text: "The lamp glows bright" })
+    mind.link(first.id, second.id, "related")
+
+    expect(autoLink(mind)).toEqual([])
+  })
+
+  test("the heuristic fallback links at most MAX_LINK_PAIRS pairs per pass", () => {
+    const mind = memory()
+    for (let index = 0; index < 40; index++) {
+      mind.writeNote({ kind: "fact", subject: `note ${index}`, text: "Shared words here" })
+    }
+
+    expect(autoLink(mind)).toHaveLength(MAX_LINK_PAIRS)
   })
 })
 

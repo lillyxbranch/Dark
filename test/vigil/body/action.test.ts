@@ -148,8 +148,8 @@ describe("action: the computer as Vigil's hands inside a tick", () => {
 
     const turn = model.turns[0]
     expect(turn?.tools.specs.map((spec) => spec.name)).toEqual(["computer.power"])
-    expect(turn?.context).toContain("## Your computer")
-    expect(turn?.context).toContain("It is off")
+    expect(turn?.prompt).toContain("## Your computer")
+    expect(turn?.prompt).toContain("It is off")
   })
 
   test("the next moment carries the discovered apps and what is left of them", async () => {
@@ -167,7 +167,7 @@ describe("action: the computer as Vigil's hands inside a tick", () => {
     const second = scriptedModel({ text: "Still looking." })
     await Effect.runPromise(runTick({}, { ...lived.ports, model: second }))
 
-    const context = second.turns[0]?.context ?? ""
+    const context = second.turns[0]?.prompt ?? ""
     expect(context).toContain("It is on")
     expect(context).toContain("calculator")
     expect(context).toContain("amazon")

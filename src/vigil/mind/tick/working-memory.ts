@@ -197,9 +197,10 @@ const attentionLines = (attention: Attention | null, focusStreak: number): reado
 }
 
 /**
- * The cache-stable prefix sent as `system`: identity, self-model, world,
- * computer, today's page, and attached sections. Because no per-beat counters
- * or drives live here, SubQ's `prompt_cache_key` hits cleanly across turns.
+ * The cache-stable prefix sent as `system`: identity, self-model and the world.
+ * Nothing here changes between beats, so SubQ's `prompt_cache_key` hits cleanly
+ * across turns; the day page, the computer's live state and attached sections
+ * are mutable and live in the volatile moment instead.
  */
 export const renderStableContext = (working: WorkingMemory): string => {
   const lines: string[] = [
@@ -210,19 +211,13 @@ export const renderStableContext = (working: WorkingMemory): string => {
     working.identity.world.description,
     ...working.identity.world.facts.map((fact) => `- ${fact}`),
   ]
-  if (working.computer !== undefined) lines.push("", working.computer)
-  lines.push(
-    "",
-    "## Today",
-    working.dayPage?.page ?? "No page for today yet.",
-    ...working.sections.flatMap((section) => ["", section]),
-  )
   return lines.join("\n")
 }
 
 /**
- * The volatile per-beat state sent in the `user` wake message: moment, drives,
- * note from last self, attention, open loops, tensions, recalls, and inbox.
+ * The volatile per-beat state sent in the `user` wake message: the computer's
+ * live state, today's page and attached sections, moment, drives, note from
+ * last self, attention, open loops, tensions, recalls, and inbox.
  */
 export const renderVolatileMoment = (working: WorkingMemory): string => {
   const { moment } = working
@@ -243,6 +238,11 @@ export const renderVolatileMoment = (working: WorkingMemory): string => {
   const gapPhrase = lost > 0 ? " Some time passed while I was out." : ""
 
   const lines: string[] = [
+    ...(working.computer === undefined ? [] : [working.computer, ""]),
+    "## Today",
+    working.dayPage?.page ?? "No page for today yet.",
+    ...working.sections.flatMap((section) => ["", section]),
+    "",
     "## This moment",
     `It is ${moment.day}. ${wakePhrase}${gapPhrase}`,
     "",

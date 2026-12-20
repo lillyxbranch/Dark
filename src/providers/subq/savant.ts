@@ -100,8 +100,9 @@ export interface SavantOptions extends RetryOptions {
   /** The platform fetch; tests hand in a fake and never touch the network. */
   readonly fetch?: typeof fetch
   /**
-   * One key per Vigil, sent on every request: the shared prefix of its
-   * conversation is then served from cache.
+   * The base key for this Vigil's requests. Each role appends its own suffix -
+   * the turn `:turn`, one-shot generation `:generate` - so a sleep or filing
+   * request never evicts the turn's shared prefix.
    */
   readonly promptCacheKey?: string
   /**
@@ -440,6 +441,10 @@ export const makeSavant = (options: SavantOptions = {}): Savant => {
   const model = options.model ?? SAVANT_MODEL
   const connectTimeoutMs = options.connectTimeoutMs ?? CONNECT_TIMEOUT_MS
   const idleTimeoutMs = options.streamIdleTimeoutMs ?? STREAM_IDLE_TIMEOUT_MS
+  // A cache key is per role, never shared: the turn's long-lived prefix and a
+  // one-shot generation must not compete for the same cache bucket.
+  const cacheKeyOf = (role: "turn" | "generate"): string | undefined =>
+    options.promptCacheKey === undefined ? undefined : `${options.promptCacheKey}:${role}`
 
   const post = (body: Record<string, unknown>): Effect.Effect<Response, SubqError> =>
     Effect.gen(function* () {
@@ -482,6 +487,8 @@ export const makeSavant = (options: SavantOptions = {}): Savant => {
       readonly stream: boolean
       readonly maxTokens?: number
       readonly responseFormat?: ResponseFormat
+      /** The role's cache key; omitted means no caching hint is sent. */
+      readonly cacheKey?: string
     },
     totalTimeoutMs: number,
   ): Effect.Effect<Reply, SubqError> =>
@@ -509,7 +516,7 @@ export const makeSavant = (options: SavantOptions = {}): Savant => {
                   },
                 },
               }),
-          ...(options.promptCacheKey === undefined ? {} : { prompt_cache_key: options.promptCacheKey }),
+          ...(shape.cacheKey === undefined ? {} : { prompt_cache_key: shape.cacheKey }),
           ...(Object.keys(metadata).length === 0 ? {} : { metadata }),
         })
         const streaming = (response.headers.get("content-type") ?? "").includes("text/event-stream")
@@ -550,6 +557,7 @@ export const makeSavant = (options: SavantOptions = {}): Savant => {
             {
               tools,
               stream: true,
+              cacheKey: cacheKeyOf("turn"),
               ...(cap === undefined ? {} : { maxTokens: cap }),
               ...(input.reasoningEffort === undefined ? {} : { effort: input.reasoningEffort }),
             },
@@ -666,6 +674,7 @@ export const makeSavant = (options: SavantOptions = {}): Savant => {
         messages,
         {
           stream: true,
+          cacheKey: cacheKeyOf("generate"),
           ...(generateOptions?.effort === undefined ? {} : { effort: generateOptions.effort }),
           ...(generateOptions?.responseFormat === undefined
             ? {}
