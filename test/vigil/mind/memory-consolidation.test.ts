@@ -1,10 +1,14 @@
 import { describe, expect, test } from "bun:test"
+import { Database } from "bun:sqlite"
+import { mkdtempSync, rmSync } from "node:fs"
+import { tmpdir } from "node:os"
+import { join } from "node:path"
 import { makeMemory } from "../../../src/vigil/mind/memory/store/memory"
 
 const at = (iso: string) => new Date(iso)
 
 describe("memory: days waiting to be slept over", () => {
-  test("a day is unconsolidated until its page is written, and again when new episodes arrive", () => {
+  test("a day waits until its page is written, and a written day is final", () => {
     let now = at("2026-12-19T10:00:00.000Z")
     const memory = makeMemory({ now: () => now })
     memory.writeEpisode({ summary: "morning", ts: "2026-12-19T08:00:00.000Z" })
@@ -17,7 +21,8 @@ describe("memory: days waiting to be slept over", () => {
 
     now = at("2026-12-19T23:00:00.000Z")
     memory.writeEpisode({ summary: "night", ts: "2026-12-19T22:30:00.000Z" })
-    expect(memory.unconsolidatedDays()).toEqual(["2026-12-18", "2026-12-19"])
+    // New episodes do not reopen a day that was already written up.
+    expect(memory.unconsolidatedDays()).toEqual(["2026-12-18"])
   })
 
   test("a day's episodes read back in order and written pages list oldest first", () => {
@@ -34,6 +39,47 @@ describe("memory: days waiting to be slept over", () => {
     ])
     expect(memory.episodesOfDay("2026-12-17")).toEqual([])
     expect(memory.dayPages().map((page) => page.day)).toEqual(["2026-12-18", "2026-12-19"])
+  })
+
+  test("episodes build a running digest and a written page closes the day for good", () => {
+    let now = at("2026-12-19T10:00:00.000Z")
+    const memory = makeMemory({ now: () => now })
+    memory.writeEpisode({ summary: "morning", ts: "2026-12-19T08:00:00.000Z" })
+    memory.writeEpisode({ summary: "noon", ts: "2026-12-19T12:00:00.000Z" })
+
+    // While the day is lived its page grows a line per episode, with no model.
+    expect(memory.dayPage("2026-12-19")?.page).toBe("- morning\n- noon")
+    expect(memory.dayPage("2026-12-19")?.consolidatedAt).toBeNull()
+
+    const written = memory.writeDayPage({ day: "2026-12-19", page: "The day of the lamp." })
+    expect(written.page).toBe("The day of the lamp.")
+    expect(written.consolidatedAt).toBe("2026-12-19T10:00:00.000Z")
+
+    // A late episode still lands in memory, but a closed day's page is final.
+    now = at("2026-12-19T23:00:00.000Z")
+    memory.writeEpisode({ summary: "night", ts: "2026-12-19T22:30:00.000Z" })
+    expect(memory.dayPage("2026-12-19")?.page).toBe("The day of the lamp.")
+    expect(memory.dayPage("2026-12-19")?.episodeCount).toBe(3)
+    expect(memory.unconsolidatedDays()).toEqual([])
+
+    memory.writeDayPage({ day: "2026-12-19", page: "Another telling." })
+    expect(memory.dayPage("2026-12-19")?.page).toBe("The day of the lamp.")
+  })
+
+  test("a page written from a stale episode set is refused, and the next one closes the day", () => {
+    const memory = makeMemory({ now: () => at("2026-12-20T00:00:00.000Z") })
+    const first = memory.writeEpisode({ summary: "morning", ts: "2026-12-19T08:00:00.000Z" })
+    const second = memory.writeEpisode({ summary: "night", ts: "2026-12-19T22:00:00.000Z" })
+
+    // The page was written from the morning only: refusing it keeps the digest
+    // rather than closing the day over an episode it never saw.
+    const stale = memory.writeDayPage({ day: "2026-12-19", page: "Only the morning.", through: first.id })
+    expect(stale.consolidatedAt).toBeNull()
+    expect(stale.page).toBe("- morning\n- night")
+
+    const written = memory.writeDayPage({ day: "2026-12-19", page: "The whole day.", through: second.id })
+    expect(written.consolidatedAt).not.toBeNull()
+    expect(written.page).toBe("The whole day.")
   })
 })
 
@@ -110,13 +156,43 @@ describe("memory: archiving notes", () => {
     expect(memory.currentNotes().map((entry) => entry.id)).toEqual([kept.id])
     expect(memory.recall("lamp", 5)).toEqual([])
 
-    // The belief is still there, just set aside.
+    // The belief is still there, just set aside: never current again.
     const about = memory.rememberAbout("the lamp")
-    expect(about.current.map((entry) => entry.id)).toEqual([note.id])
-    expect(about.current[0]?.archivedAt).toBe("2026-12-19T12:00:00.000Z")
+    expect(about.current).toEqual([])
+    expect(about.history.map((entry) => entry.id)).toEqual([note.id])
+    expect(about.history[0]?.archivedAt).toBe("2026-12-19T12:00:00.000Z")
 
     expect(memory.archiveNote(note.id)?.archivedAt).toBe("2026-12-19T12:00:00.000Z")
     expect(memory.archiveNote("note:999")).toBeNull()
+  })
+
+  test("a lingering note from before the thought moved to harness state is archived, not deleted", () => {
+    const dir = mkdtempSync(join(tmpdir(), "dark-linger-"))
+    try {
+      const file = join(dir, "vigil.db")
+      const first = makeMemory({ filename: file, now: () => at("2026-12-19T12:00:00.000Z") })
+      const note = first.writeNote({
+        kind: "reflection",
+        subject: "still on my mind",
+        text: "Check the lamp first.",
+      })
+      first.close()
+
+      // A room written before the archive migration is still on the old schema version.
+      const raw = new Database(file)
+      raw.run("PRAGMA user_version = 14")
+      raw.close()
+
+      const reopened = makeMemory({ filename: file, now: () => at("2026-12-19T12:00:00.000Z") })
+      const about = reopened.rememberAbout("still on my mind")
+      expect(about.current).toEqual([])
+      expect(about.history.map((entry) => entry.id)).toEqual([note.id])
+      expect(about.history[0]?.archivedAt).not.toBeNull()
+      expect(reopened.recall("lamp check", 5)).toEqual([])
+      reopened.close()
+    } finally {
+      rmSync(dir, { recursive: true, force: true })
+    }
   })
 })
 

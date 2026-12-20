@@ -12,6 +12,7 @@ import {
   type WorkingMemory,
 } from "../../../src/vigil/mind/tick/working-memory"
 import { identityCard, initialDrives } from "../../../src/vigil/mind/identity/card"
+import { LINGER_STATE_KEY } from "../../../src/vigil/mind/tick/tools"
 import { NOW, atMoment, testMemory } from "../../support/fixtures"
 
 
@@ -261,7 +262,7 @@ describe("working memory: what I attend to", () => {
 
   test("stable context excludes per-beat volatile fields so prefix caching hits cleanly", () => {
     const memory = testMemory()
-    memory.writeNote({ kind: "reflection", subject: "still on my mind", text: "Check the lamp first." })
+    memory.writeState(LINGER_STATE_KEY, "Check the lamp first.")
     const working = assemble(memory, { inbox: [{ source: "chat", text: "Nova: hi" }] })
 
     const stable = renderStableContext(working)
@@ -304,15 +305,14 @@ describe("working memory: what I attend to", () => {
 
   test("a changed day page changes only the user message, never the system prefix", () => {
     const memory = testMemory()
-    memory.writeDayPage({ day: "2026-12-19", page: "Morning: the lamp was quiet." })
+    memory.writeEpisode({ summary: "the lamp was quiet", ts: "2026-12-19T08:00:00.000Z" })
     const morning = assemble(memory)
-    memory.writeDayPage({ day: "2026-12-19", page: "Afternoon: the lamp hummed." })
+    memory.writeEpisode({ summary: "the lamp hummed", ts: "2026-12-19T09:00:00.000Z" })
     const afternoon = assemble(memory)
 
     expect(renderStableContext(afternoon)).toBe(renderStableContext(morning))
     expect(renderVolatileMoment(afternoon)).not.toBe(renderVolatileMoment(morning))
-    expect(renderVolatileMoment(afternoon)).toContain("Afternoon: the lamp hummed.")
-    expect(renderVolatileMoment(afternoon)).not.toContain("Morning: the lamp was quiet.")
+    expect(renderVolatileMoment(afternoon)).toContain("the lamp hummed")
   })
 
   test("prompt snapshot: relocating the split leaves the assembled document unchanged", () => {

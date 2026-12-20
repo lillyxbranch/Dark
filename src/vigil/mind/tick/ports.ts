@@ -1,6 +1,6 @@
 import { Data, type Deferred, type Effect } from "effect"
 import type { Computer } from "../../body/computer/computer"
-import type { EpisodeInput, Memory, MemoryId, NoteInput, Thread } from "../memory/store/memory"
+import type { EpisodeInput, Memory, MemoryId, Thread } from "../memory/store/memory"
 import type { DriveLevels } from "../identity/card"
 import type { SelfModel } from "../identity/self-model"
 import type { Moment } from "../rhythm/moment"
@@ -20,7 +20,7 @@ export type MemoryPort = Pick<
   | "episodesOfDay"
   | "recentEpisodes"
   | "contradictions"
-  | "rememberAbout"
+  | "readState"
   | "currentNotes"
   | "recall"
   | "drives"
@@ -29,7 +29,7 @@ export type MemoryPort = Pick<
 /** What applying a tick's commit needs from the mind: the writes it leaves. */
 export type CommitMemoryPort = Pick<
   Memory,
-  "openLoops" | "writeEpisode" | "writeNote" | "openThread" | "updateThread" | "touch" | "writeDrives"
+  "openLoops" | "writeEpisode" | "writeState" | "openThread" | "updateThread" | "touch" | "writeDrives"
 >
 
 /** One call the model asked the harness to make. */
@@ -204,8 +204,11 @@ export interface TurnFiling {
 export interface TickCommit {
   /** The episode the turn lived, if it lived one. */
   readonly episode: EpisodeInput | null
-  /** The lingering note the turn kept for its future self, if any. */
-  readonly note: NoteInput | null
+  /**
+   * The lingering thought the turn kept for its future self, if any. It is a
+   * thought, not a belief: it lives in harness state and is never a note.
+   */
+  readonly linger: string | null
   /** How the turn changed the open loops. */
   readonly openLoops: TurnFiling["openLoops"]
   /** The open loop autonomic filing settled on, to hold and strengthen. */
