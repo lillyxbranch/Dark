@@ -12,6 +12,7 @@ import {
   type WorkingMemory,
 } from "../../../src/vigil/mind/tick/working-memory"
 import { identityCard, initialDrives } from "../../../src/vigil/mind/identity/card"
+import { LINGER_STATE_KEY } from "../../../src/vigil/mind/tick/tools"
 import { NOW, atMoment, testMemory } from "../../support/fixtures"
 
 
@@ -261,7 +262,7 @@ describe("working memory: what I attend to", () => {
 
   test("stable context excludes per-beat volatile fields so prefix caching hits cleanly", () => {
     const memory = testMemory()
-    memory.writeNote({ kind: "reflection", subject: "still on my mind", text: "Check the lamp first." })
+    memory.writeState(LINGER_STATE_KEY, "Check the lamp first.")
     const working = assemble(memory, { inbox: [{ source: "chat", text: "Nova: hi" }] })
 
     const stable = renderStableContext(working)

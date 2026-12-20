@@ -277,8 +277,8 @@ export const makeMemory = (options: MemoryOptions = {}): Memory => {
       )
       return {
         entity,
-        current: notes.filter((note) => note.validTo === null),
-        history: notes.filter((note) => note.validTo !== null),
+        current: notes.filter((note) => note.validTo === null && note.archivedAt === null),
+        history: notes.filter((note) => note.validTo !== null || note.archivedAt !== null),
         episodes,
         links,
       }

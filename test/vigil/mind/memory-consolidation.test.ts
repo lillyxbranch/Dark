@@ -1,4 +1,8 @@
 import { describe, expect, test } from "bun:test"
+import { Database } from "bun:sqlite"
+import { mkdtempSync, rmSync } from "node:fs"
+import { tmpdir } from "node:os"
+import { join } from "node:path"
 import { makeMemory } from "../../../src/vigil/mind/memory/store/memory"
 
 const at = (iso: string) => new Date(iso)
@@ -152,13 +156,43 @@ describe("memory: archiving notes", () => {
     expect(memory.currentNotes().map((entry) => entry.id)).toEqual([kept.id])
     expect(memory.recall("lamp", 5)).toEqual([])
 
-    // The belief is still there, just set aside.
+    // The belief is still there, just set aside: never current again.
     const about = memory.rememberAbout("the lamp")
-    expect(about.current.map((entry) => entry.id)).toEqual([note.id])
-    expect(about.current[0]?.archivedAt).toBe("2026-12-19T12:00:00.000Z")
+    expect(about.current).toEqual([])
+    expect(about.history.map((entry) => entry.id)).toEqual([note.id])
+    expect(about.history[0]?.archivedAt).toBe("2026-12-19T12:00:00.000Z")
 
     expect(memory.archiveNote(note.id)?.archivedAt).toBe("2026-12-19T12:00:00.000Z")
     expect(memory.archiveNote("note:999")).toBeNull()
+  })
+
+  test("a lingering note from before the thought moved to harness state is archived, not deleted", () => {
+    const dir = mkdtempSync(join(tmpdir(), "dark-linger-"))
+    try {
+      const file = join(dir, "vigil.db")
+      const first = makeMemory({ filename: file, now: () => at("2026-12-19T12:00:00.000Z") })
+      const note = first.writeNote({
+        kind: "reflection",
+        subject: "still on my mind",
+        text: "Check the lamp first.",
+      })
+      first.close()
+
+      // A room written before the archive migration is still on the old schema version.
+      const raw = new Database(file)
+      raw.run("PRAGMA user_version = 14")
+      raw.close()
+
+      const reopened = makeMemory({ filename: file, now: () => at("2026-12-19T12:00:00.000Z") })
+      const about = reopened.rememberAbout("still on my mind")
+      expect(about.current).toEqual([])
+      expect(about.history.map((entry) => entry.id)).toEqual([note.id])
+      expect(about.history[0]?.archivedAt).not.toBeNull()
+      expect(reopened.recall("lamp check", 5)).toEqual([])
+      reopened.close()
+    } finally {
+      rmSync(dir, { recursive: true, force: true })
+    }
   })
 })
 

@@ -6,6 +6,7 @@ import { join } from "node:path"
 import { makeMemory, type Memory } from "../../../src/vigil/mind/memory/store/memory"
 import { sleepJobs } from "../../../src/vigil/mind/sleep/schedule"
 import { autoLink, decay, MAX_LINK_PAIRS, nightly, rehearse, weekly } from "../../../src/vigil/mind/sleep/sleep"
+import { LINGER_NOTE_SUBJECT } from "../../../src/vigil/mind/tick/tools"
 import type { NotePairToJudge } from "../../../src/vigil/mind/subconscious"
 import { fakeSleepModel, type FakeSleepModel } from "../../support/sleep"
 import { semanticFixtureEmbedder, testMemory } from "../../support/fixtures"
@@ -320,6 +321,14 @@ describe("sleep: linking keeps discovering new notes", () => {
     expect(autoLink(mind)).toEqual([])
   })
 
+  test("the lingering thought is never linked, however much it shares", () => {
+    const mind = memory()
+    mind.writeNote({ kind: "reflection", subject: LINGER_NOTE_SUBJECT, text: "The lamp glows warm" })
+    mind.writeNote({ kind: "fact", subject: "the lamp", text: "The lamp glows warm" })
+
+    expect(autoLink(mind)).toEqual([])
+  })
+
   test("the heuristic fallback links at most MAX_LINK_PAIRS pairs per pass", () => {
     const mind = memory()
     for (let index = 0; index < 40; index++) {
@@ -353,10 +362,11 @@ describe("sleep: decay", () => {
     expect(model.gistCalls.map((memory) => memory.id)).toEqual([old.id])
 
     // Nothing was deleted: the compressed episode still recalls (as its gist),
-    // and the archived note is still a readable belief.
+    // and the archived note is still a readable belief - just not a current one.
     expect(mind.dayPage("2026-10-01")?.episodeCount).toBe(1)
     expect(mind.recall("road", 10).map((hit) => hit.id).sort()).toEqual([old.id, fresh.id].sort())
-    expect(mind.rememberAbout("old belief").current.map((note) => note.id)).toEqual([staleNote.id])
+    expect(mind.rememberAbout("old belief").current).toEqual([])
+    expect(mind.rememberAbout("old belief").history.map((note) => note.id)).toEqual([staleNote.id])
 
     // A second pass over the same mind finds nothing left to wear away.
     const again = await Effect.runPromise(decay({ memory: mind, model }))

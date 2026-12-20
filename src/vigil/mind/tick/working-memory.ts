@@ -8,7 +8,7 @@ import { feelDrive } from "../limbic/drives"
 import type { Moment } from "../rhythm/moment"
 import type { MemoryPort } from "./ports"
 import { perceptionText, renderPerceptions, type Perception } from "../perception/senses"
-import { LINGER_NOTE_SUBJECT } from "./tools"
+import { LINGER_STATE_KEY } from "./tools"
 
 /** How much of each memory layer one moment may carry: working memory is bounded. */
 export const MAX_THREADS = 10
@@ -38,7 +38,7 @@ export interface WorkingMemory {
   readonly tensions: readonly Contradiction[]
   /** One-line recent emotional trajectory from the last few episodes, if >= 2 exist. */
   readonly emotionalArc: string | null
-  /** Latest note Vigil left for its future self via rest.note, if any. */
+  /** Latest lingering thought Vigil kept for its future self, if any. */
   readonly lastSelfNote: string | null
   /** How many consecutive beats the current focus has been held. */
   readonly focusStreak: number
@@ -76,7 +76,7 @@ export interface AssembleInput {
   readonly moment: Moment
   readonly memory: Pick<
     MemoryPort,
-    "openLoops" | "dayPage" | "contradictions" | "recentEpisodes" | "rememberAbout"
+    "openLoops" | "dayPage" | "contradictions" | "recentEpisodes" | "readState"
   >
   /** The current self-model version, pinned ahead of everything else. */
   readonly selfModel?: SelfVersion | null
@@ -125,7 +125,10 @@ export const assembleWorkingMemory = (input: AssembleInput): WorkingMemory => {
     .sort((a, b) => a.order - b.order || a.key.localeCompare(b.key))
     .map((section) => section.render({ moment: input.moment, drives: input.drives, inbox: inboxText }).trim())
     .filter((text) => text.length > 0)
-  const lastSelfNote = input.memory.rememberAbout(LINGER_NOTE_SUBJECT).current[0]?.text ?? null
+  // The lingering thought is a thought, not a belief: it lives in harness
+  // state for one moment, and an empty or missing value means it was let go.
+  const kept = input.memory.readState(LINGER_STATE_KEY)?.trim() ?? ""
+  const lastSelfNote = kept.length === 0 ? null : kept
   return {
     identity: input.identity,
     selfModel: input.selfModel ?? null,

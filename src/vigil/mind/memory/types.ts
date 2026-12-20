@@ -206,7 +206,7 @@ export interface EntityMemory {
   readonly entity: string
   /** The current belief(s) about the entity. */
   readonly current: readonly Note[]
-  /** Superseded versions, newest first - what was believed before. */
+  /** Superseded versions and set-aside notes, newest first - what was believed before. */
   readonly history: readonly Note[]
   readonly episodes: readonly Episode[]
   readonly links: readonly Link[]
