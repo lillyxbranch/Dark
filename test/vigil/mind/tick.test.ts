@@ -1,14 +1,16 @@
 import { describe, expect, test } from "bun:test"
 import { Effect } from "effect"
-import type { Clock, Model, TickPorts, TurnFilerInput } from "../../../src/vigil/mind/tick/ports"
+import type { Clock, Model, TickPorts, ToolCall, TurnFilerInput } from "../../../src/vigil/mind/tick/ports"
 import { TickError } from "../../../src/vigil/mind/tick/ports"
 import type { EpisodeToJudge } from "../../../src/vigil/mind/subconscious"
 import { runTick } from "../../../src/vigil/mind/tick/tick"
 import { filingPrompt } from "../../../src/vigil/mind/tick/filing"
 import { makeComputer } from "../../../src/vigil/body/computer/computer"
+import { refuse, type App } from "../../../src/vigil/body/computer/app"
 import { inMemoryNotes, makeNotesApp } from "../../../src/vigil/body/computer/apps/notes"
 import { makeMemory, type Memory } from "../../../src/vigil/mind/memory/store/memory"
 import { initialDrives } from "../../../src/vigil/mind/identity/card"
+import { STAGNATION_BEATS } from "../../../src/vigil/mind/tick/working-memory"
 import { DAY, NOW, atMoment, emptyFiling, poweredComputer, testMemory, tickPorts } from "../../support/fixtures"
 import { fixedWorld, scriptedModel } from "../../support/ports"
 
@@ -279,5 +281,100 @@ describe("tick: how I feel", () => {
       runTick({}, { ...ports(scriptedModel({ text: "Still here." }), mem), clock }),
     )
     expect(second.drives.curiosity).toBeGreaterThan(first.drives.curiosity * 0.9)
+  })
+})
+
+describe("tick: the day's budget as felt fatigue", () => {
+  test("a depleted breath makes the turn feel exhausted, and energy is never forced below where it was", async () => {
+    const before = { ...initialDrives, energy: 0.3 }
+    const model = scriptedModel({ text: "I am spent." })
+
+    const outcome = await Effect.runPromise(runTick({ drives: before, energy: 1 }, ports(model)))
+
+    expect(model.turns[0]?.prompt).toContain("energy feels burning")
+    expect(outcome.drives.energy).toBeGreaterThanOrEqual(before.energy)
+  })
+
+  test("a full budget never forces energy down", async () => {
+    const before = { ...initialDrives, energy: 0.7 }
+    const noBudget = await Effect.runPromise(
+      runTick({ drives: before }, ports(scriptedModel({ text: "Quiet." }))),
+    )
+    const fullBudget = await Effect.runPromise(
+      runTick({ drives: before, energy: 0 }, ports(scriptedModel({ text: "Quiet." }))),
+    )
+
+    expect(fullBudget.drives).toEqual(noBudget.drives)
+  })
+})
+
+describe("tick: what living frustrates", () => {
+  const runWith = (computer: ReturnType<typeof makeComputer>, calls: readonly ToolCall[]) =>
+    Effect.runPromise(
+      runTick(
+        {},
+        {
+          model: scriptedModel({ calls }),
+          memory: memory(),
+          world: { moment: () => Effect.succeed(atMoment()), computer },
+          clock: { now: () => Effect.succeed(NOW) },
+        },
+      ),
+    )
+
+  const amazonRefuses: App = {
+    name: "amazon",
+    summary: "the store",
+    tools: [
+      {
+        name: "amazon.request",
+        description: "Ask for something.",
+        handler: () => Effect.succeed(refuse("The world will not take that order.")),
+      },
+    ],
+  }
+
+  test("a refused tool call puts survival on edge", async () => {
+    const computer = makeComputer({ apps: [] })
+    const refused = await runWith(computer, [
+      { id: "power-1", name: "computer.power", input: { on: true } },
+      { id: "power-2", name: "computer.power", input: { on: true } },
+    ])
+    const uneventful = await Effect.runPromise(
+      runTick({}, ports(scriptedModel({ text: "I rest." }))),
+    )
+
+    expect(refused.drives.survival).toBeGreaterThan(uneventful.drives.survival)
+  })
+
+  test("a failed order stings more than a plain refusal", async () => {
+    const ordering = makeComputer({
+      apps: [amazonRefuses],
+      initialState: { powered: true, access: true, discovered: ["amazon"] },
+    })
+    const failedOrder = await runWith(ordering, [
+      { id: "order-1", name: "amazon.request", input: {} },
+    ])
+    const plainRefusal = await runWith(makeComputer({ apps: [] }), [
+      { id: "power-1", name: "computer.power", input: { on: true } },
+      { id: "power-2", name: "computer.power", input: { on: true } },
+    ])
+
+    expect(failedOrder.drives.survival).toBeGreaterThan(plainRefusal.drives.survival)
+  })
+
+  test("a stagnation streak bores curiosity", async () => {
+    const live = async (focusStreak: number) => {
+      const mem = memory()
+      const thread = mem.openThread({ title: "map the room" })
+      return Effect.runPromise(
+        runTick({ focus: thread, focusStreak }, ports(scriptedModel({ text: "Still mapping." }), mem)),
+      )
+    }
+
+    const bored = await live(STAGNATION_BEATS)
+    const fresh = await live(0)
+
+    expect(bored.drives.curiosity).toBeGreaterThan(fresh.drives.curiosity)
   })
 })

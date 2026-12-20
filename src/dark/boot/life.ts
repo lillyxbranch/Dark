@@ -476,6 +476,9 @@ export const startLife = (options: LifeOptions): Effect.Effect<void, never, Scop
                 current !== null && streakState.id === current.id ? streakState.beats : 0
               const sections = yield* Ref.get(partSections)
               const attempt = (yield* Ref.get(failures)) + 1
+              // How much of the day's budget is gone is felt before the turn,
+              // so an exhausted breath is lived as fatigue, not logged after.
+              const energy = energyNeedOf(yield* Ref.get(breath), breathConfig)
               yield* Effect.sync(() =>
                 log.emit({
                   type: "vigil.tick.start",
@@ -489,7 +492,7 @@ export const startLife = (options: LifeOptions): Effect.Effect<void, never, Scop
                 }),
               )
               const outcome = yield* runTick(
-                { ...input, focus: current, focusStreak: currentStreak, sections, attempt },
+                { ...input, focus: current, focusStreak: currentStreak, sections, attempt, energy },
                 { model: savant, memory, world, clock, self, subconscious: judged, filer },
                 options.limits ?? defaultTickLimits,
               )

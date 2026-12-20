@@ -1,5 +1,6 @@
 import { describe, expect, test } from "bun:test"
 import { DRIVE_NAMES, bootstrap, identityCard, initialDrives } from "../../../src/vigil/mind/identity/card"
+import { feelDrive } from "../../../src/vigil/mind/limbic/drives"
 
 describe("identity card", () => {
   test("names Vigil as the entity and Dark as the world it lives in", () => {
@@ -15,6 +16,11 @@ describe("identity card", () => {
       expect(level).toBeGreaterThanOrEqual(0)
       expect(level).toBeLessThanOrEqual(1)
     }
+  })
+
+  test("is born neither burning nor aching: the first moment is not already a crisis", () => {
+    expect(feelDrive(initialDrives.energy)).not.toBe("burning")
+    expect(feelDrive(initialDrives.energy)).not.toBe("aching")
   })
 
   test("bootstraps with empty memory and zero goals", () => {

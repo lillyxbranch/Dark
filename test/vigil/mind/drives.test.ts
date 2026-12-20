@@ -1,8 +1,12 @@
 import { describe, expect, test } from "bun:test"
 import {
+  MAX_FRUSTRATION_PER_TICK,
   MAX_RELIEF_PER_TICK,
   drift,
+  equilibriumOf,
   feelDrive,
+  frustrate,
+  frustrationOf,
   normalizeLevels,
   satisfactionOf,
   satisfy,
@@ -10,6 +14,7 @@ import {
   valenceOf,
 } from "../../../src/vigil/mind/limbic/drives"
 import { DRIVE_NAMES, type DriveLevels } from "../../../src/vigil/mind/identity/card"
+import type { BreathPace } from "../../../src/vigil/mind/rhythm/breathing"
 
 const base: DriveLevels = { survival: 0.5, energy: 0.5, curiosity: 0.5, coherence: 0.5, social: 0.5 }
 const levels = (overrides: Partial<DriveLevels> = {}): DriveLevels => ({ ...base, ...overrides })
@@ -98,6 +103,9 @@ const actions = (overrides: Partial<TickActions> = {}): TickActions => ({
   journaled: false,
   noted: false,
   focused: false,
+  refused: 0,
+  failedOrders: 0,
+  stagnated: false,
   ...overrides,
 })
 
@@ -114,8 +122,8 @@ describe("drives: what living satisfies", () => {
     expect(relief.social).toBeGreaterThan(0)
   })
 
-  test("recalling a memory eases curiosity", () => {
-    expect(satisfactionOf(actions({ recalled: 1 })).curiosity).toBeGreaterThan(0)
+  test("a memory that merely surfaced is no relief: only use will be", () => {
+    expect(satisfactionOf(actions({ recalled: 5 }))).toEqual(satisfactionOf(actions()))
   })
 
   test("writing my journal and a note eases coherence", () => {
@@ -126,6 +134,14 @@ describe("drives: what living satisfies", () => {
     )
   })
 
+  test("journaling is no contact: it leaves loneliness exactly where it was", () => {
+    expect(satisfactionOf(actions({ journaled: true })).social).toBe(0)
+  })
+
+  test("only what came in from outside eases social", () => {
+    expect(satisfactionOf(actions({ perceived: 1 })).social).toBeGreaterThan(0)
+  })
+
   test("following a focus eases curiosity", () => {
     expect(satisfactionOf(actions({ focused: true })).curiosity).toBeGreaterThan(0)
   })
@@ -133,6 +149,52 @@ describe("drives: what living satisfies", () => {
   test("one turn can only relieve so much", () => {
     const relief = satisfactionOf(actions({ perceived: 100, recalled: 100, focused: true }))
     expect(relief.curiosity).toBe(MAX_RELIEF_PER_TICK)
+  })
+})
+
+describe("drives: what living frustrates", () => {
+  test("a refused call rattles survival and curiosity", () => {
+    const spike = frustrationOf(actions({ refused: 1 }))
+    expect(spike.survival).toBeGreaterThan(0)
+    expect(spike.curiosity).toBeGreaterThan(0)
+  })
+
+  test("a failed order stings more than a plain refusal", () => {
+    expect(frustrationOf(actions({ failedOrders: 1 })).survival ?? 0).toBeGreaterThan(
+      frustrationOf(actions({ refused: 1 })).survival ?? 0,
+    )
+  })
+
+  test("circling a stale thread bores curiosity", () => {
+    expect(frustrationOf(actions({ stagnated: true })).curiosity).toBeGreaterThan(0)
+  })
+
+  test("frustration has a ceiling per tick", () => {
+    const spike = frustrationOf(actions({ refused: 100, failedOrders: 100, stagnated: true }))
+    expect(spike.survival ?? 0).toBe(MAX_FRUSTRATION_PER_TICK)
+    expect(spike.curiosity ?? 0).toBe(MAX_FRUSTRATION_PER_TICK)
+  })
+  test("frustration raises a need toward 1 instead of lowering it", () => {
+    const before = levels({ survival: 0.5 })
+    const after = frustrate(before, { survival: 0.2 })
+    expect(after.survival).toBeGreaterThan(before.survival)
+    expect(frustrate(levels({ survival: 1 }), { survival: 1 }).survival).toBe(1)
+    expect(frustrate(before, { survival: -1 }).survival).toBe(before.survival)
+  })
+})
+
+describe("drives: the quiet fixed point", () => {
+  const paces: readonly BreathPace[] = ["eager", "steady", "quiet"]
+
+  test("resting intensity stays inside the living band at every pace", () => {
+    for (const pace of paces) {
+      expect(equilibriumOf(pace)).toBeGreaterThanOrEqual(0.35)
+      expect(equilibriumOf(pace)).toBeLessThanOrEqual(0.75)
+    }
+  })
+
+  test("a quicker pace rests lower than a slow one", () => {
+    expect(equilibriumOf("eager")).toBeLessThan(equilibriumOf("quiet"))
   })
 })
 

@@ -46,8 +46,8 @@ export const makeTickTools = (options: TickToolsOptions): Effect.Effect<TickTool
       })),
     ]
 
-    const record = (name: string, input: unknown, result: string): Effect.Effect<void> =>
-      Ref.update(actions, (prev) => [...prev, { name, input, result }])
+    const record = (name: string, input: unknown, result: string, isError = false): Effect.Effect<void> =>
+      Ref.update(actions, (prev) => [...prev, { name, input, result, ...(isError ? { isError: true } : {}) }])
 
     const execute: ToolExecute = (call: ToolCall) =>
       Effect.gen(function* () {
@@ -67,15 +67,18 @@ export const makeTickTools = (options: TickToolsOptions): Effect.Effect<TickTool
             call.name,
             call.input,
             outcome.content ?? (outcome.output === undefined ? "Done." : JSON.stringify(outcome.output)),
+            outcome.isError === true,
           )
           return outcome
         }
         const computer = options.computer
         if (computer === undefined || !computer.tools().some((tool) => tool.name === call.name)) {
-          return yield* new TickError({
+          const error = new TickError({
             reason: "unknown-tool",
             message: `There is no tool named "${call.name}".`,
           })
+          yield* record(call.name, call.input, error.message, true)
+          return yield* error
         }
         const outcome = yield* computer
           .invoke(call, {
@@ -89,8 +92,9 @@ export const makeTickTools = (options: TickToolsOptions): Effect.Effect<TickTool
                 ? new TickError({ reason: "cancelled", message: error.message })
                 : new TickError({ reason: "unknown-tool", message: error.message }),
             ),
+            Effect.tapError((error) => record(call.name, call.input, error.message, true)),
           )
-        yield* record(call.name, call.input, outcome.content)
+        yield* record(call.name, call.input, outcome.content, outcome.isError === true)
         return outcome
       })
 

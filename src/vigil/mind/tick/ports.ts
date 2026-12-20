@@ -92,6 +92,8 @@ export interface TurnAction {
   /** The arguments the call was made with, as the model sent them. */
   readonly input: unknown
   readonly result: string
+  /** The world refused it or it failed; the model saw why and moved on. */
+  readonly isError?: boolean
 }
 
 /** The tools of one bounded turn: purely external world/computer tools. */
