@@ -13,7 +13,7 @@ import {
   restoreBreath,
   spend,
 } from "../../vigil/mind/rhythm/breathing"
-import { makeTurnFiler } from "../../vigil/mind/tick/filing"
+import { fourthWallLeakEvent, makeTurnFiler } from "../../vigil/mind/tick/filing"
 import { heartbeat } from "../../vigil/mind/rhythm/heartbeat"
 import { makeInbox } from "../../vigil/mind/perception/inbox"
 import { localDayName, momentAt } from "../../vigil/mind/rhythm/moment"
@@ -511,8 +511,10 @@ export const startLife = (options: LifeOptions): Effect.Effect<void, never, Scop
     const lifeScope = yield* Effect.scope
 
     // Autonomic post-tick filer: low-effort structured pass after each natural beat.
-    const filer = makeTurnFiler((prompt, format, opts) =>
-      savant.generate(prompt, { responseFormat: format, effort: opts.effort }),
+    // A leak of the machinery's language is logged for the harness, never shown to Vigil.
+    const filer = makeTurnFiler(
+      (prompt, format, opts) => savant.generate(prompt, { responseFormat: format, effort: opts.effort }),
+      (leak) => log.emit(fourthWallLeakEvent(leak)),
     )
 
     // Sleep model is built before the tick loop so continuous mini-consolidation

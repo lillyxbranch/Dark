@@ -10,6 +10,7 @@ import { makeComputer } from "../../src/vigil/body/computer/computer"
 import { defaultLimitRules, makeLimits } from "../../src/vigil/body/computer/limits"
 import { inMemoryParts, registryBody } from "../../src/vigil/body/parts/loader"
 import { bootstrap, identityCard, initialDrives } from "../../src/vigil/mind/identity/card"
+import { filingPrompt, fourthWallLeaks } from "../../src/vigil/mind/tick/filing"
 import { assembleWorkingMemory, renderWorkingMemory } from "../../src/vigil/mind/tick/working-memory"
 
 /**
@@ -126,5 +127,29 @@ describe("experiment invariants: fourth wall & pure emergence", () => {
 
     expect(FOURTH_WALL_LEAKS.test(rendered)).toBe(false)
     expect(/\b(survival|energy|curiosity|coherence|social)\s*[:=]\s*0\.\d+/i.test(rendered)).toBe(false)
+  })
+
+  test("the filer's prompt forbids the machinery's words and its prose is watched for them", () => {
+    const prompt = filingPrompt({
+      thought: "",
+      actions: [],
+      inbox: [],
+      openLoops: [],
+      currentFocus: null,
+      recalls: [],
+    })
+
+    // The prompt names every word it forbids, so the filer cannot mistake silence for a gap.
+    for (const word of ["open loops", "beats", "tools", "episodes", "prompts", "models", "tokens"]) {
+      expect(prompt).toContain(`"${word}"`)
+    }
+
+    // What the filer writes back is Vigil's memory: harness jargon in it is a leak.
+    expect(fourthWallLeaks("I filed my open loops after three beats using the tools.")).toEqual([
+      "open loops",
+      "beats",
+      "tools",
+    ])
+    expect(fourthWallLeaks("The lamp was warm and the room was quiet.")).toEqual([])
   })
 })
