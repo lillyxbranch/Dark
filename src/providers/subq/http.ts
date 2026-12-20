@@ -1,5 +1,6 @@
-import { Data, Duration, Effect, Result, type Semaphore } from "effect"
+import { Clock, Data, Duration, Effect, Result, type Semaphore } from "effect"
 import { asNumber, asRecord, asText } from "../../shared/read"
+import { estimateUsd } from "./config"
 
 /**
  * The HTTP under SubQ: one error type, one retry policy, and the defensive
@@ -125,27 +126,120 @@ export const retryDelayMs = (error: SubqError, attempt: number, options: RetryOp
   return Math.round(cap * (0.5 + jitter / 2))
 }
 
+/** One finished attempt of a retried call: its 1-based number, how long it ran, and how it ended. */
+export interface AttemptOutcome<A> {
+  readonly attempt: number
+  readonly totalMs: number
+  readonly outcome: Result.Result<A, SubqError>
+}
+
 /**
  * Run a call, retrying only what the API says is temporary. A retryable
  * failure waits and tries again up to `attempts` times; anything else - a
  * bad request, a bad key - fails at once, because asking again cannot help.
+ *
+ * Every attempt is reported to `onAttempt` as it finishes, success or not:
+ * the attempt number and its latency are the raw material of `provider.call`.
  */
 export const withRetry = <A>(
   call: Effect.Effect<A, SubqError>,
   options: RetryOptions = {},
+  onAttempt?: (attempt: AttemptOutcome<A>) => void,
 ): Effect.Effect<A, SubqError> =>
   Effect.gen(function* () {
     const attempts = options.attempts ?? DEFAULT_RETRY_ATTEMPTS
     const wait = options.sleep ?? ((ms: number) => Effect.sleep(Duration.millis(ms)))
     let attempt = 0
     while (true) {
-      const result = yield* Effect.result(call)
-      if (Result.isSuccess(result)) return result.success
       attempt += 1
+      const started = yield* Clock.currentTimeMillis
+      const result = yield* Effect.result(call)
+      const totalMs = (yield* Clock.currentTimeMillis) - started
+      if (onAttempt !== undefined) yield* Effect.sync(() => onAttempt({ attempt, totalMs, outcome: result }))
+      if (Result.isSuccess(result)) return result.success
       if (!isRetryable(result.failure) || attempt > attempts) return yield* Effect.fail(result.failure)
       yield* wait(retryDelayMs(result.failure, attempt, options))
     }
   })
+
+/** Tokens one call spent, as the API reported them. */
+export interface CallUsage {
+  readonly input: number
+  readonly output: number
+  /** Billed as output, and already counted inside `output`. */
+  readonly reasoning?: number
+  /** Prompt tokens served from SubQ's prefix cache. */
+  readonly cached?: number
+}
+
+/**
+ * One provider attempt, as the event log records it: what was called, how it
+ * went, how long it took and what it spent. Never a prompt, a key or anything
+ * Vigil said or saw.
+ */
+export interface ProviderCall {
+  readonly model: string
+  /** What the call was for: the tick's `turn`, a one-shot `generate`, or a `snap` judgment. */
+  readonly role: string
+  /** 1-based: the first try is 1, each retry adds one. */
+  readonly attempt: number
+  /** The HTTP status; 0 when the request never got an answer. */
+  readonly status: number
+  /** The API's error code, or `ok` when the attempt finished. */
+  readonly code: string
+  /** Milliseconds until the response's first byte; a failed attempt reports how long it waited. */
+  readonly ttfbMs: number
+  /** Milliseconds the whole attempt took, body included. */
+  readonly totalMs: number
+  readonly inputTokens?: number
+  readonly outputTokens?: number
+  readonly reasoningTokens?: number
+  readonly cachedTokens?: number
+  /** Estimated USD, only when the model's price is known. */
+  readonly usd?: number
+}
+
+/** Where a provider client reports its calls: the room or world event log. */
+export type ProviderCallObserver = (call: ProviderCall) => void
+
+/** One attempt's facts before the usage they carry is folded in. */
+export interface ProviderCallFields {
+  readonly model: string
+  readonly role: string
+  readonly attempt: number
+  readonly status: number
+  readonly code: string
+  readonly ttfbMs: number
+  readonly totalMs: number
+  readonly usage?: CallUsage
+}
+
+/**
+ * One `provider.call` event: flat fields, tokens only when the API reported
+ * them, and a USD estimate only when the model has a price.
+ */
+export const providerCall = (fields: ProviderCallFields): ProviderCall => {
+  const usage = fields.usage
+  const usd = usage === undefined ? undefined : estimateUsd(fields.model, usage)
+  return {
+    model: fields.model,
+    role: fields.role,
+    attempt: fields.attempt,
+    status: fields.status,
+    code: fields.code,
+    ttfbMs: fields.ttfbMs,
+    totalMs: fields.totalMs,
+    ...(usage === undefined
+      ? {}
+      : {
+          inputTokens: usage.input,
+          outputTokens: usage.output,
+          ...(usage.reasoning === undefined ? {} : { reasoningTokens: usage.reasoning }),
+          ...(usage.cached === undefined ? {} : { cachedTokens: usage.cached }),
+        }),
+    ...(usd === undefined ? {} : { usd }),
+  }
+}
 
 /** Parse a body as JSON; anything else stays as its text. */
 export const jsonOrText = (text: string): unknown => {
@@ -206,9 +300,7 @@ export const metadataOf = (
 }
 
 /** A response body's usage, when it reported one. */
-export const usageFrom = (
-  raw: unknown,
-): { input: number; output: number; reasoning?: number; cached?: number } | undefined => {
+export const usageFrom = (raw: unknown): CallUsage | undefined => {
   const usage = asRecord(raw)
   if (usage === null) return undefined
   const input = asNumber(usage.prompt_tokens) ?? asNumber(usage.input_tokens)
