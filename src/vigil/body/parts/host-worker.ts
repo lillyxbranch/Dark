@@ -3,7 +3,7 @@ import { mkdirSync, mkdtempSync, rmSync, symlinkSync, unlinkSync, writeFileSync 
 import { tmpdir } from "node:os"
 import { join } from "node:path"
 import { pathToFileURL } from "node:url"
-import type { ToolDefinition } from "../computer/app"
+import type { ToolDefinition, ToolResult } from "../computer/app"
 import {
   HOST_METHODS,
   HOST_NOTICES,
@@ -70,6 +70,28 @@ const describe = (entry: HostedEntry): HostPartDescriptor => {
     return { kind: "prompt-section", name: part.name, key: part.key, order: part.order }
   }
   return { kind: "sense", name: part.name }
+}
+
+/**
+ * The last stop before a reply is framed: whatever a part produced is
+ * truncated here, inside the host, so an oversized output never crosses the
+ * RPC boundary. Dark caps again on its side; this cap is the one that keeps
+ * the frame - and the JSON copy of it - small. Only the fields the protocol
+ * knows survive, so a part cannot smuggle extra payload through a reply.
+ */
+export const boundHostReply = (method: string, reply: unknown): unknown => {
+  if (method === HOST_METHODS.toolCall) {
+    const result = (reply ?? {}) as Partial<ToolResult>
+    return {
+      content: typeof result.content === "string" ? capPartOutput(result.content) : "",
+      ...(result.isError === true ? { isError: true } : {}),
+    }
+  }
+  if (method === HOST_METHODS.sectionRender) {
+    const text = (reply as { text?: unknown } | null)?.text
+    return { text: typeof text === "string" ? capPartOutput(text) : "" }
+  }
+  return reply
 }
 
 /** Run the host until its channel closes. */
@@ -227,7 +249,8 @@ export const runHostWorker = async (options: HostWorkerOptions): Promise<void> =
   }
 
   peer = makeRpcPeer(fdChannel(options.readFd, options.writeFd), {
-    request: (method, params) => handle(method, params),
+    // Every reply is bounded here, before the peer serializes it.
+    request: async (method, params) => boundHostReply(method, await handle(method, params)),
     onClose: () => log("info", "channel closed"),
   })
 

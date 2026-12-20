@@ -3,6 +3,7 @@ import { existsSync, statSync } from "node:fs"
 import { join, resolve } from "node:path"
 import type { ToolDefinition, ToolResult } from "../computer/app"
 import { refuse } from "../computer/app"
+import { startHeapWatchdog, type HeapWatchdog } from "./heap-watchdog"
 import type { PartHost, HostLoad } from "./host"
 import {
   HOST_METHODS,
@@ -49,8 +50,15 @@ export interface SandboxHostLimits {
   readonly cpuSeconds?: number
   /** Largest file a part may write (bytes). */
   readonly fileSize?: number
+  /** Open file descriptors the host may hold. */
+  readonly openFiles?: number
   /** Processes the sandbox may add for the room's user. */
   readonly processes?: number
+  /**
+   * Resident memory the host process tree may reach (bytes). The watchdog
+   * kills the host and quarantines what was running when it is crossed.
+   */
+  readonly heapBytes?: number
 }
 
 export interface SandboxHostOptions {
@@ -82,7 +90,11 @@ export const SANDBOX_DEFAULTS = {
   addressSpace: 4 * 1024 * 1024 * 1024,
   cpuSeconds: 3_600,
   fileSize: 16 * 1024 * 1024,
+  openFiles: 1_024,
   processes: 16_384,
+  // Eight times the measured footprint of a host running the valid-part
+  // corpus: generous for honest parts, far below the address-space ceiling.
+  heapBytes: 512 * 1024 * 1024,
   loadTimeoutMs: 5_000,
   callTimeoutMs: 2_500,
   renderTimeoutMs: 1_000,
@@ -117,6 +129,8 @@ interface Session {
   readonly proc: Bun.Subprocess
   readonly peer: RpcPeer
   readonly diagnostics: () => string
+  /** Watches the process tree's memory; stopped when the session is killed. */
+  readonly watchdog: HeapWatchdog
 }
 
 interface HostedEntry {
@@ -147,6 +161,8 @@ class SandboxedHost implements PartHost {
   readonly unavailableReason?: string
   private readonly options: SandboxHostOptions
   private readonly entries = new Map<string, HostedEntry>()
+  /** Parts with a request outstanding on the host, by call count. */
+  private readonly inFlight = new Map<string, number>()
   private session: Session | null = null
   private generation = 0
   private lastHandledGeneration = 0
@@ -202,14 +218,13 @@ class SandboxedHost implements PartHost {
       return { ok: false, reason: reasonOf(cause), unavailable: true }
     }
     try {
-      const descriptor = (await withTimeout(
-        session.peer.request(HOST_METHODS.load, {
-          partId,
-          manifest: delivered.manifest,
-          source: delivered.source,
-        } satisfies HostLoadParams),
+      const descriptor = await this.request<HostPartDescriptor>(
+        session,
+        partId,
+        HOST_METHODS.load,
+        { partId, manifest: delivered.manifest, source: delivered.source } satisfies HostLoadParams,
         this.loadTimeoutMs,
-      )) as HostPartDescriptor
+      )
       const part = this.proxyPart(partId, descriptor)
       this.entries.set(partId, { partId, delivered, part, emit: null, senseStarted: false })
       this.log({ event: "host.part.loaded", partId })
@@ -237,7 +252,7 @@ class SandboxedHost implements PartHost {
     const session = this.session
     if (session === null || session.proc.exitCode !== null) return
     try {
-      await withTimeout(session.peer.request(HOST_METHODS.unload, { partId }), this.callTimeoutMs)
+      await this.request(session, partId, HOST_METHODS.unload, { partId }, this.callTimeoutMs)
     } catch (cause) {
       if (cause instanceof RpcRemoteError) return
       await this.crash(session.generation, null, reasonOf(cause))
@@ -254,10 +269,13 @@ class SandboxedHost implements PartHost {
       return ""
     }
     try {
-      const result = (await withTimeout(
-        session.peer.request(HOST_METHODS.sectionRender, { partId, state }),
+      const result = await this.request<{ text?: unknown }>(
+        session,
+        partId,
+        HOST_METHODS.sectionRender,
+        { partId, state },
         this.renderTimeoutMs,
-      )) as { text?: unknown }
+      )
       const text = capPartOutput(typeof result.text === "string" ? result.text : "")
       this.log({ event: "host.section.rendered", partId, detail: { bytes: Buffer.byteLength(text) } })
       return text
@@ -284,10 +302,13 @@ class SandboxedHost implements PartHost {
       return refuse("This item stopped responding.")
     }
     try {
-      const result = (await withTimeout(
-        session.peer.request(HOST_METHODS.toolCall, { partId, toolName, input, at } satisfies HostToolCallParams),
+      const result = await this.request<ToolResult>(
+        session,
+        partId,
+        HOST_METHODS.toolCall,
+        { partId, toolName, input, at } satisfies HostToolCallParams,
         this.callTimeoutMs,
-      )) as ToolResult
+      )
       if (typeof result !== "object" || result === null || typeof result.content !== "string") {
         return refuse("This item stopped responding.")
       }
@@ -344,7 +365,7 @@ class SandboxedHost implements PartHost {
       return false
     }
     try {
-      await withTimeout(session.peer.request(HOST_METHODS.senseStart, { partId }), this.callTimeoutMs)
+      await this.request(session, partId, HOST_METHODS.senseStart, { partId }, this.callTimeoutMs)
       return true
     } catch (cause) {
       if (!(cause instanceof RpcRemoteError)) {
@@ -404,6 +425,40 @@ class SandboxedHost implements PartHost {
     return this.options.renderTimeoutMs ?? SANDBOX_DEFAULTS.renderTimeoutMs
   }
 
+  private get heapLimitBytes(): number {
+    return this.options.limits?.heapBytes ?? SANDBOX_DEFAULTS.heapBytes
+  }
+
+  /**
+   * A request to the host, remembered as running on `partId` until it settles.
+   * If the host dies or is killed meanwhile, those parts are the ones to blame.
+   */
+  private async request<A>(
+    session: Session,
+    partId: string,
+    method: string,
+    params: unknown,
+    timeoutMs: number,
+  ): Promise<A> {
+    this.beginCall(partId)
+    try {
+      return (await withTimeout(session.peer.request(method, params), timeoutMs)) as A
+    } finally {
+      this.endCall(partId)
+    }
+  }
+
+  private beginCall(partId: string): void {
+    this.inFlight.set(partId, (this.inFlight.get(partId) ?? 0) + 1)
+  }
+
+  private endCall(partId: string): void {
+    const count = this.inFlight.get(partId)
+    if (count === undefined) return
+    if (count > 1) this.inFlight.set(partId, count - 1)
+    else this.inFlight.delete(partId)
+  }
+
   private log(event: PartHostLog): void {
     this.options.onLog?.(event)
   }
@@ -437,6 +492,7 @@ class SandboxedHost implements PartHost {
         `--as=${limits.addressSpace ?? SANDBOX_DEFAULTS.addressSpace}`,
         `--cpu=${limits.cpuSeconds ?? SANDBOX_DEFAULTS.cpuSeconds}`,
         `--fsize=${limits.fileSize ?? SANDBOX_DEFAULTS.fileSize}`,
+        `--nofile=${limits.openFiles ?? SANDBOX_DEFAULTS.openFiles}`,
         `--nproc=${limits.processes ?? SANDBOX_DEFAULTS.processes}`,
         "--",
       )
@@ -518,11 +574,17 @@ class SandboxedHost implements PartHost {
         void this.crash(generation, null, reason)
       },
     })
+    const watchdog = startHeapWatchdog({
+      rootPid: proc.pid,
+      limitBytes: this.heapLimitBytes,
+      onExceeded: (rss, peak) => this.onHeapExceeded(generation, rss, peak),
+    })
     session = {
       generation,
       proc,
       peer,
       diagnostics: () => `${stdout.text}${stderr.text}`.trim(),
+      watchdog,
     }
     this.session = session
     this.log({
@@ -556,6 +618,7 @@ class SandboxedHost implements PartHost {
   }
 
   private async killSession(session: Session): Promise<void> {
+    session.watchdog.stop()
     session.peer.close("the part host is being restarted")
     try {
       process.kill(-session.proc.pid, "SIGKILL")
@@ -575,10 +638,37 @@ class SandboxedHost implements PartHost {
   }
 
   /**
+   * The host's process tree crossed the heap ceiling: it is killed and what
+   * was running is quarantined. With nothing in flight every attached part is
+   * suspect (a runaway sense owns no request); with nothing attached either,
+   * the ceiling is below the host's own footprint and a restart cannot help.
+   */
+  private onHeapExceeded(generation: number, rss: number, peak: number): void {
+    const limit = this.heapLimitBytes
+    this.log({ event: "host.memory.exceeded", detail: { generation, rss, peak, limit } })
+    const suspects = this.inFlight.size > 0 ? [...this.inFlight.keys()] : [...this.entries.keys()]
+    if (suspects.length === 0) {
+      this.log({ event: "host.memory.baseline", detail: { generation, rss, limit } })
+      return
+    }
+    void this.crash(generation, suspects, `the part host exceeded its memory limit (${rss} bytes)`)
+  }
+
+  /**
    * The host hung or died: kill its process group, quarantine the part that
    * was running, start a fresh host and restore every other attached part.
    */
-  private async crash(generation: number, culprit: string | null, reason: string): Promise<void> {
+  private async crash(
+    generation: number,
+    culprit: string | readonly string[] | null,
+    reason: string,
+  ): Promise<void> {
+    // Captured synchronously: a dying host rejects its calls in this same
+    // turn, and those parts must still count as the ones that were running.
+    const running = [...this.inFlight.keys()]
+    this.inFlight.clear()
+    const blamed = culprit === null ? running : typeof culprit === "string" ? [culprit] : culprit
+
     const quarantined = await this.exclusive(async () => {
       const notices: { partId: string; reason: string }[] = []
       if (generation <= this.lastHandledGeneration) return notices
@@ -588,12 +678,11 @@ class SandboxedHost implements PartHost {
       this.session = null
       if (session !== null) await this.killSession(session)
 
-      if (culprit !== null) {
-        const entry = this.entries.get(culprit)
-        if (entry !== undefined) {
-          this.entries.delete(culprit)
-          notices.push({ partId: culprit, reason })
-        }
+      for (const partId of blamed) {
+        const entry = this.entries.get(partId)
+        if (entry === undefined) continue
+        this.entries.delete(partId)
+        notices.push({ partId, reason })
       }
 
       await this.restore(notices)
