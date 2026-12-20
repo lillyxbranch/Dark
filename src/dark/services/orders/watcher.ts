@@ -1,6 +1,6 @@
 import { Effect, Queue, Stream } from "effect"
-import { existsSync, watch, type FSWatcher } from "node:fs"
 import { readJsonState } from "../../../shared/read"
+import { watchBursts, type WatchFactory } from "../../../shared/watch"
 
 /**
  * Every status an order can carry, as the builder writes them.
@@ -120,6 +120,8 @@ export interface OrderStatusWatchOptions {
   readonly pollEvery?: number
   /** Optional directory to watch with `fs.watch` for instant status updates. */
   readonly watchDir?: string
+  /** The operating system's directory watcher; tests supply a fake. */
+  readonly watch?: WatchFactory
   /**
    * Optional delivery gate (e.g. amazon open + notifications on). When false,
    * unseen status changes stay pending instead of being dropped, so enabling
@@ -149,33 +151,27 @@ const saveSeen = (store: OrderStatusWatchOptions["store"], seen: ReadonlyMap<str
 }
 
 /**
- * Watch order files and publish every status change. Uses `fs.watch` signaling
- * a race-free `Queue.dropping(1)` when a directory is provided (falling back
- * to periodic scans) and never advances `seen` while `canDeliver` is false, so
- * notifications turned on later receive every update that arrived while off.
+ * Watch order files and publish every status change. Uses `fs.watch` bursts
+ * (debounced and coalesced per directory) when a directory is provided,
+ * falling back to periodic scans, and never advances `seen` while
+ * `canDeliver` is false, so notifications turned on later receive every
+ * update that arrived while off.
  */
 export const watchOrderStatus = (
   options: OrderStatusWatchOptions,
 ): Effect.Effect<never> =>
   Effect.gen(function* () {
     let seen = loadSeen(options.store)
-    const signal = yield* Queue.dropping<void>(1)
-
-    let watcher: FSWatcher | undefined
-    const ensureWatcher = () => {
-      if (watcher !== undefined || options.watchDir === undefined || !existsSync(options.watchDir)) return
-      try {
-        watcher = watch(options.watchDir, () => {
-          Queue.offerUnsafe(signal, undefined)
-        })
-      } catch {
-        watcher = undefined
-      }
-    }
+    const bursts =
+      options.watchDir === undefined
+        ? undefined
+        : yield* watchBursts({
+            directory: options.watchDir,
+            ...(options.watch === undefined ? {} : { watch: options.watch }),
+          })
 
     yield* Effect.forever(
       Effect.gen(function* () {
-        ensureWatcher()
         const deliverable = options.canDeliver === undefined ? true : yield* options.canDeliver()
         if (deliverable) {
           const diff = orderStatusChanges(seen, options.source.listOrders())
@@ -187,14 +183,13 @@ export const watchOrderStatus = (
         }
         yield* Effect.raceFirst(
           Effect.sleep(options.pollEvery ?? 5_000),
-          Queue.take(signal),
+          bursts === undefined ? Effect.never : bursts.awaitBurst(),
         )
       }),
     ).pipe(
       Effect.ensuring(
         Effect.sync(() => {
-          watcher?.close()
-          watcher = undefined
+          bursts?.close()
         }),
       ),
     )
