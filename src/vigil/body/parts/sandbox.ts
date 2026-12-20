@@ -34,6 +34,7 @@ export const PART_SDK_EXPORTS: readonly string[] = [
   "defineSense",
   "numberField",
   "ok",
+  "partSdk",
   "refuse",
   "stringListField",
   "textField",

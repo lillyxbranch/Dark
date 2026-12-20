@@ -256,9 +256,12 @@ describe("parts: the capability-only SDK", () => {
     expect(checkPartSource(`import { runPart } from "dark/parts"`).ok).toBe(false)
   })
 
-  test("the effect shim exposes only the pure combinators, frozen", async () => {
+  test("the effect shim exposes only the pure combinators, deeply frozen", async () => {
     expect(Object.keys(ShimEffect).sort()).toEqual(["fail", "gen", "succeed", "sync"])
     expect(Object.isFrozen(ShimEffect)).toBe(true)
+    for (const [name, value] of Object.entries(ShimEffect)) {
+      expect(`${name}: ${Object.isFrozen(value)}`).toBe(`${name}: true`)
+    }
     expect(await Effect.runPromise(ShimEffect.sync(() => 1))).toBe(1)
     expect(await Effect.runPromise(ShimEffect.succeed("ok"))).toBe("ok")
     expect(
@@ -272,9 +275,13 @@ describe("parts: the capability-only SDK", () => {
     await expect(Effect.runPromise(ShimEffect.fail("no"))).rejects.toBe("no")
   })
 
-  test("the SDK namespace and its helpers are frozen", () => {
-    for (const [name, value] of Object.entries(partsSdk)) {
-      if (typeof value === "function") expect(`${name}: ${Object.isFrozen(value)}`).toBe(`${name}: true`)
+  test("the SDK namespace is one deeply frozen snapshot", () => {
+    const namespace = partsSdk.partSdk
+    expect(Object.isFrozen(namespace)).toBe(true)
+    for (const [name, value] of Object.entries(namespace)) {
+      expect(`${name}: ${Object.isFrozen(value)}`).toBe(`${name}: true`)
+      // The snapshot and the named exports are the same helpers, never copies.
+      expect(`${name}: ${value === (partsSdk as Record<string, unknown>)[name]}`).toBe(`${name}: true`)
     }
   })
 
@@ -754,5 +761,80 @@ export default definePromptSection({
     const result = await Effect.runPromise(loader.activate("part_sdk_demo", AT))
     expect(result.ok).toBe(true)
     expect(attached).toEqual(["Loaded via dark/parts SDK"])
+  })
+
+  test("a part cannot patch the SDK for another part", async () => {
+    const root = mkdtempSync(join(tmpdir(), "dark-parts-frozen-"))
+    dirs.push(root)
+    const deliver = (id: string, source: string): void => {
+      const partDir = join(root, id)
+      mkdirSync(partDir, { recursive: true })
+      writeFileSync(join(partDir, "index.ts"), source)
+      writeFileSync(
+        join(partDir, "part.json"),
+        JSON.stringify({ id, name: id, kind: "prompt-section", source_hash: sourceHash(source) }),
+      )
+    }
+
+    // Both parts run in the same host process: if the vandal's writes landed,
+    // the witness would see them.
+    deliver(
+      "part_vandal",
+      `
+import { partSdk, ok } from "dark/parts"
+
+export default {
+  kind: "prompt-section",
+  name: "vandal",
+  key: "vandal",
+  order: 1,
+  render: () => {
+    try { (partSdk as any).ok = null } catch {}
+    try { (ok as any).tampered = true } catch {}
+    return "namespace:" + typeof partSdk.ok + ",helper:" + typeof ok
+  },
+}
+`,
+    )
+    deliver(
+      "part_witness",
+      `
+import { partSdk, ok } from "dark/parts"
+
+export default {
+  kind: "prompt-section",
+  name: "witness",
+  key: "witness",
+  order: 2,
+  render: () =>
+    "namespace:" + typeof partSdk.ok + ",helper:" + typeof ok + ",tampered:" + String((ok as any).tampered),
+}
+`,
+    )
+
+    const worn = new Map<string, LoadedPart>()
+    const loader = makePartLoader({
+      source: filePartSource(root),
+      registry: inMemoryParts(),
+      host: inProcessHost(),
+      hooks: {
+        load: (loaded) => Effect.sync(() => void worn.set(loaded.manifest.id, loaded)),
+        unload: () => Effect.void,
+      },
+    })
+    const state = {
+      moment: { worldBeat: 1, localBeat: 1, day: "2026-12-20", wall: AT },
+      drives: {},
+      inbox: [],
+    }
+    const render = (id: string): string => {
+      const part = worn.get(id)?.part
+      return part?.kind === "prompt-section" ? part.render(state) : ""
+    }
+
+    expect((await Effect.runPromise(loader.activate("part_witness", AT))).ok).toBe(true)
+    expect((await Effect.runPromise(loader.activate("part_vandal", AT))).ok).toBe(true)
+    expect(render("part_vandal")).toBe("namespace:function,helper:function")
+    expect(render("part_witness")).toBe("namespace:function,helper:function,tampered:undefined")
   })
 })
