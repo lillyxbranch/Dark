@@ -153,6 +153,25 @@ describe("breathing: self-throttling", () => {
       defaultBreathConfig.floorMs,
     )
   })
+
+  test("no hard daily stop is configured by default: an exhausted day still breathes", () => {
+    // The default shape has a soft budget, not a stop: there is no "stop at N"
+    // setting, only the throttle's floor and multiple.
+    expect(Object.keys(defaultBreathConfig).sort()).toEqual([
+      "baseMs",
+      "ceilingMs",
+      "costPerTick",
+      "dailyBudget",
+      "floorMs",
+      "growth",
+      "maxThrottle",
+    ])
+    const farPast = spend(firstBreath(TODAY), 100 * defaultBreathConfig.dailyBudget)
+    expect(energyOf(farPast)).toBe(0)
+    // Fully throttled is the slowest it gets - a finite wait, never a stop.
+    expect(Number.isFinite(intervalOf(farPast))).toBe(true)
+    expect(intervalOf(farPast)).toBe(defaultBreathConfig.baseMs * defaultBreathConfig.maxThrottle)
+  })
 })
 
 describe("breathing: waking again after a restart", () => {

@@ -161,6 +161,20 @@ describe("memory: links", () => {
       rel: "explains",
     })
   })
+
+  test("unlinked note pairs are newest first and skip a linked pair in either direction, whatever its relation", () => {
+    const memory = makeMemory()
+    const first = memory.writeNote({ kind: "fact", subject: "one", text: "The first" })
+    const second = memory.writeNote({ kind: "fact", subject: "two", text: "The second" })
+    const third = memory.writeNote({ kind: "fact", subject: "three", text: "The third" })
+    memory.link(third.id, first.id, "duplicate")
+
+    expect(memory.recentNotes(10).map((note) => note.id)).toEqual([third.id, second.id, first.id])
+    expect(memory.unlinkedNotePairs(10)).toEqual([
+      { from: second.id, to: third.id },
+      { from: first.id, to: second.id },
+    ])
+  })
 })
 
 describe("memory: hybrid recall", () => {

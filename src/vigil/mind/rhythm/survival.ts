@@ -1,9 +1,9 @@
 import { Duration, Effect } from "effect"
 import type { InboxItem, LifeRecord, Memory } from "../memory/store/memory"
 import { INBOX_CAPACITY } from "../perception/inbox"
-import type { Clock, TickError } from "../tick/ports"
+import type { Clock, CommitMemoryPort, TickError } from "../tick/ports"
 import type { Perception } from "../perception/senses"
-import type { TickInput, TickOutcome } from "../tick/tick"
+import { applyTickCommit, type TickInput, type TickOutcome, type TickWrites } from "../tick/tick"
 import { MAX_INBOX } from "../tick/working-memory"
 
 /**
@@ -119,8 +119,8 @@ export const wake = (input: WakeInput): Effect.Effect<Waking> =>
     return { ...reconciled, backlog: input.memory.pendingInbox(INBOX_CAPACITY) }
   })
 
-/** What surviving one tick needs from the mind. */
-export type LifeMemoryPort = SurvivalMemoryPort & Pick<Memory, "advanceLife">
+/** What surviving one tick needs from the mind: its commit writes, all in one step. */
+export type LifeMemoryPort = SurvivalMemoryPort & CommitMemoryPort & Pick<Memory, "advanceLife" | "transaction">
 
 export interface TickOnceInput {
   readonly memory: LifeMemoryPort
@@ -139,6 +139,8 @@ export interface TickOnceInput {
 /** What one survived tick leaves behind. */
 export interface LivedTick {
   readonly outcome: TickOutcome
+  /** What the applied commit wrote, with the ids only the store can give. */
+  readonly written: TickWrites
   /** The life after the tick: advanced only if it was lived. */
   readonly life: LifeRecord
 }
@@ -174,9 +176,17 @@ export const tickOnce = (input: TickOnceInput): Effect.Effect<LivedTick, TickErr
       ),
     )
     const now = yield* input.clock.now()
-    const life = input.memory.advanceLife({
-      consumed: backlog.map((entry) => entry.id),
-      life: liveTick(input.life, now),
+    // One durable step: everything the turn left behind and the survival that
+    // lived it land together, so a crash keeps neither half.
+    const { written, life } = input.memory.transaction(() => {
+      const written = applyTickCommit(input.memory, outcome.commit)
+      const life = input.memory.advanceLife({
+        consumed: backlog.map((entry) => entry.id),
+        life: liveTick(input.life, now),
+      })
+      return { written, life }
     })
-    return { outcome, life }
+    // Filing's chosen loop is the focus; once held, it carries its real id and touch.
+    const focus = outcome.commit.focus === null ? outcome.focus : (written.thread ?? outcome.focus)
+    return { outcome: { ...outcome, focus }, written, life }
   })

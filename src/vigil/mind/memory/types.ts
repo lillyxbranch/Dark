@@ -94,6 +94,12 @@ export interface Link {
   readonly rel: string
 }
 
+/** Two notes a linking pass might connect: no link exists between them yet. */
+export interface NotePair {
+  readonly from: MemoryId
+  readonly to: MemoryId
+}
+
 /** An unresolved contradiction between two notes that are both still current. */
 export interface Contradiction {
   readonly from: Note
@@ -253,7 +259,12 @@ export interface Memory {
   readonly openThread: (input: ThreadInput) => Thread
   readonly updateThread: (id: MemoryId, patch: ThreadPatch) => Thread | null
   readonly rememberAbout: (entity: string) => EntityMemory
-  readonly recall: (query: string, k: number) => readonly RecallHit[]
+  /**
+   * The k memories most worth waking to, for one query or many cues at once.
+   * Many cues are searched separately and shared fairly, so no one cue fills
+   * every slot; a memory found by two cues is returned once.
+   */
+  readonly recall: (query: string | readonly string[], k: number) => readonly RecallHit[]
   readonly openLoops: () => readonly Thread[]
   readonly dayPage: (day: string) => DayPage | null
   readonly writeDayPage: (input: DayPageInput) => DayPage
@@ -275,6 +286,13 @@ export interface Memory {
   readonly archiveNote: (id: MemoryId) => Note | null
   /** Notes currently in play: valid and not archived, oldest first. */
   readonly currentNotes: () => readonly Note[]
+  /** The newest current notes first, bounded - what a linking pass considers. */
+  readonly recentNotes: (limit: number) => readonly Note[]
+  /**
+   * Pairs of the newest current notes with no link between them yet - either
+   * direction, any relation - newest pair first.
+   */
+  readonly unlinkedNotePairs: (noteLimit: number) => readonly NotePair[]
   /** Active contradictions where both linked notes are still current and unarchived. */
   readonly contradictions: (limit?: number) => readonly Contradiction[]
   /** Most recent episodes, newest first. */
@@ -319,6 +337,12 @@ export interface Memory {
   readonly computerNoteTitles: () => readonly string[]
   /** Total character length across all computer notes. */
   readonly computerNotesLength: () => number
+  /**
+   * Run a synchronous group of memory work as one durable step: either every
+   * write inside it happens or none does. Nested calls join the outer step, so
+   * a commit can call `advanceLife` and still land atomically.
+   */
+  readonly transaction: <A>(body: () => A) => A
   /** Append one chat transcript message. */
   readonly appendChatMessage: (entry: { readonly from: string; readonly text: string; readonly ts: string }) => void
   /** Read the latest chat messages, oldest first. */

@@ -3,7 +3,7 @@ import { Effect } from "effect"
 import type { Clock, Model, TickPorts, ToolCall, TurnFilerInput } from "../../../src/vigil/mind/tick/ports"
 import { TickError } from "../../../src/vigil/mind/tick/ports"
 import type { EpisodeToJudge } from "../../../src/vigil/mind/subconscious"
-import { runTick } from "../../../src/vigil/mind/tick/tick"
+import { applyTickCommit, runTick } from "../../../src/vigil/mind/tick/tick"
 import { filingPrompt } from "../../../src/vigil/mind/tick/filing"
 import { makeComputer } from "../../../src/vigil/body/computer/computer"
 import { refuse, type App } from "../../../src/vigil/body/computer/app"
@@ -24,9 +24,10 @@ describe("tick: one bounded natural turn of Vigil's life", () => {
     const outcome = await Effect.runPromise(
       runTick({}, ports(scriptedModel({ text: "I found the lamp." }), mem)),
     )
+    const written = applyTickCommit(mem, outcome.commit)
 
-    expect(outcome.episode?.summary).toBe("I found the lamp.")
-    expect(outcome.episode?.importance).toBe(5)
+    expect(written.episode?.summary).toBe("I found the lamp.")
+    expect(written.episode?.importance).toBe(5)
     expect(outcome.toolCalls).toBe(0)
     expect(episodes(mem)).toBe(1)
   })
@@ -37,7 +38,7 @@ describe("tick: one bounded natural turn of Vigil's life", () => {
 
     const outcome = await Effect.runPromise(runTick({}, ports(truncated, mem)))
 
-    expect(outcome.episode?.summary).toContain("cut off")
+    expect(applyTickCommit(mem, outcome.commit).episode?.summary).toContain("cut off")
     expect(episodes(mem)).toBe(1)
   })
 
@@ -80,6 +81,22 @@ describe("tick: one bounded natural turn of Vigil's life", () => {
     expect(turn?.prompt).toContain("a knock")
     expect(turn?.tools.specs).toEqual([])
     expect(turn?.prompt).toContain("You wake.")
+  })
+
+  test("across two steps a changing day page changes the user message, never the system prefix", async () => {
+    const mem = memory()
+    mem.writeDayPage({ day: DAY, page: "Morning: the lamp was quiet." })
+    const morning = scriptedModel({ text: "One." })
+    await Effect.runPromise(runTick({}, ports(morning, mem)))
+
+    mem.writeDayPage({ day: DAY, page: "Afternoon: the lamp hummed." })
+    const afternoon = scriptedModel({ text: "Two." })
+    await Effect.runPromise(runTick({}, ports(afternoon, mem)))
+
+    expect(afternoon.turns[0]?.context).toBe(morning.turns[0]?.context)
+    expect(morning.turns[0]?.prompt).toContain("Morning: the lamp was quiet.")
+    expect(afternoon.turns[0]?.prompt).toContain("Afternoon: the lamp hummed.")
+    expect(afternoon.turns[0]?.prompt).not.toContain("Morning: the lamp was quiet.")
   })
 
   test("the effort the turn is asked for follows what holds me", async () => {
@@ -129,9 +146,10 @@ describe("tick: one bounded natural turn of Vigil's life", () => {
         },
       ),
     )
+    const written = applyTickCommit(mem, outcome.commit)
 
-    expect(outcome.note?.text).toBe("the lamp is worth a second look")
-    expect(outcome.thread?.id).toBe(lamp.id)
+    expect(written.note?.text).toBe("the lamp is worth a second look")
+    expect(written.thread?.id).toBe(lamp.id)
     expect(mem.openLoops().map((t) => t.title)).toEqual(["the lamp"])
 
     const next = scriptedModel({ text: "Looking again." })
@@ -200,23 +218,197 @@ describe("tick: one bounded natural turn of Vigil's life", () => {
     const episode = mem.writeEpisode({ summary: "I found the lamp." })
     const before = mem.rememberAbout("lamp").episodes.find((entry) => entry.id === episode.id)?.accessCount ?? 0
 
-    await Effect.runPromise(
+    const outcome = await Effect.runPromise(
       runTick({ inbox: [{ source: "operator", text: "lamp" }] }, ports(scriptedModel({ text: "Thinking of it." }), mem)),
     )
+    applyTickCommit(mem, outcome.commit)
 
     const after = mem.rememberAbout("lamp").episodes.find((entry) => entry.id === episode.id)?.accessCount ?? 0
     expect(after).toBeGreaterThan(before)
   })
 })
 
+describe("tick: one recall, shared fairly", () => {
+  test("two inputs with disjoint memories both appear in working memory", async () => {
+    const mem = memory()
+    mem.writeEpisode({ summary: "the lamp flickered", ts: "2026-12-19T10:00:00.000Z" })
+    mem.writeEpisode({ summary: "the ocean roared", ts: "2026-12-19T10:00:00.000Z" })
+    const model = scriptedModel({ text: "Heard both." })
+
+    await Effect.runPromise(
+      runTick(
+        {
+          inbox: [
+            { source: "operator", text: "lamp" },
+            { source: "operator", text: "ocean" },
+          ],
+        },
+        ports(model, mem),
+      ),
+    )
+
+    const prompt = model.turns[0]?.prompt ?? ""
+    expect(prompt).toContain("the lamp flickered")
+    expect(prompt).toContain("the ocean roared")
+  })
+
+  test("prompt snapshot: what Vigil wakes to with two cues sharing one recall", async () => {
+    const mem = memory()
+    mem.writeEpisode({ summary: "the lamp flickered", ts: "2026-12-19T10:00:00.000Z" })
+    mem.writeEpisode({ summary: "the ocean roared", ts: "2026-12-19T10:00:00.000Z" })
+    const model = scriptedModel({ text: "Heard both." })
+
+    await Effect.runPromise(
+      runTick(
+        {
+          inbox: [
+            { source: "operator", text: "lamp" },
+            { source: "operator", text: "ocean" },
+          ],
+        },
+        ports(model, mem),
+      ),
+    )
+
+    expect(model.turns[0]?.prompt).toMatchSnapshot()
+  })
+
+  test("memory is recalled once per tick, however many cues it hears", async () => {
+    const mem = memory()
+    const calls: (string | readonly string[])[] = []
+    const spied = {
+      ...mem,
+      recall: (query: string | readonly string[], k: number) => {
+        calls.push(query)
+        return mem.recall(query, k)
+      },
+    }
+
+    await Effect.runPromise(
+      runTick(
+        {
+          inbox: [
+            { source: "operator", text: "lamp" },
+            { source: "operator", text: "ocean" },
+          ],
+        },
+        tickPorts(scriptedModel({ text: "Heard them." }), { memory: spied }),
+      ),
+    )
+
+    expect(calls).toHaveLength(1)
+    expect(calls[0]).toEqual(["lamp", "ocean"])
+  })
+
+  test("quiet beats free-associate from the loudest drive", async () => {
+    const mem = memory()
+    mem.writeEpisode({ summary: "A quiet spark of curiosity in the room." })
+    const model = scriptedModel({ text: "Wondering." })
+
+    await Effect.runPromise(
+      runTick(
+        { drives: { ...initialDrives, curiosity: 0.9, energy: 0.2 } },
+        ports(model, mem),
+      ),
+    )
+
+    expect(model.turns[0]?.prompt).toContain("## What comes to mind")
+    expect(model.turns[0]?.prompt).toContain("A quiet spark of curiosity in the room.")
+  })
+
+  test("Snap judges the same pool working memory draws from", async () => {
+    const mem = memory()
+    mem.writeEpisode({ summary: "the lamp flickered", ts: "2026-12-19T10:00:00.000Z" })
+    mem.writeEpisode({ summary: "the ocean roared", ts: "2026-12-19T10:00:00.000Z" })
+    const judged: string[][] = []
+
+    await Effect.runPromise(
+      runTick(
+        {
+          inbox: [
+            { source: "operator", text: "lamp" },
+            { source: "operator", text: "ocean" },
+          ],
+        },
+        {
+          ...ports(scriptedModel({ text: "Thinking." }), mem),
+          subconscious: {
+            judgeEpisode: () =>
+              Effect.succeed({ importance: 5, source: "heuristic" as const, valenceSource: "heuristic" as const }),
+            judgeTick: (tick) => {
+              judged.push((tick.recalls ?? []).map((hit) => hit.text))
+              return Effect.succeed({
+                effortSource: "heuristic" as const,
+                attentionSource: "heuristic" as const,
+                relevance: {},
+              })
+            },
+          },
+        },
+      ),
+    )
+
+    expect(judged[0]).toContain("the lamp flickered")
+    expect(judged[0]).toContain("the ocean roared")
+  })
+})
+
+describe("tick: Snap reweights recall", () => {
+  test("an abstention halves instead of zeroing: a strong memory Snap passed on still outranks a weak one it liked", async () => {
+    const mem = memory()
+    mem.writeEpisode({ summary: "the bright lamp", importance: 10, ts: "2026-12-19T10:00:00.000Z" })
+    mem.writeEpisode({ summary: "the faint ocean", importance: 1, ts: "2026-12-19T10:00:00.000Z" })
+    const model = scriptedModel({ text: "Weighing." })
+    let lampId = ""
+    let oceanId = ""
+    for (const hit of mem.recall(["lamp", "ocean"], 20)) {
+      if (hit.text === "the bright lamp") lampId = hit.id
+      if (hit.text === "the faint ocean") oceanId = hit.id
+    }
+    expect(lampId).not.toBe("")
+    expect(oceanId).not.toBe("")
+
+    await Effect.runPromise(
+      runTick(
+        {
+          inbox: [
+            { source: "operator", text: "lamp" },
+            { source: "operator", text: "ocean" },
+          ],
+        },
+        {
+          ...ports(model, mem),
+          subconscious: {
+            judgeEpisode: () =>
+              Effect.succeed({ importance: 5, source: "heuristic" as const, valenceSource: "heuristic" as const }),
+            judgeTick: () =>
+              Effect.succeed({
+                effortSource: "heuristic" as const,
+                attentionSource: "heuristic" as const,
+                relevance: {},
+                recallScores: { [lampId]: 0, [oceanId]: 1 },
+              }),
+          },
+        },
+      ),
+    )
+
+    const prompt = model.turns[0]?.prompt ?? ""
+    expect(prompt).toContain("the bright lamp")
+    expect(prompt).toContain("the faint ocean")
+    expect(prompt.indexOf("the bright lamp")).toBeLessThan(prompt.indexOf("the faint ocean"))
+  })
+})
+
 describe("tick: Snap subconscious judgments", () => {
   test("judgeEpisode scores importance and valence from the filed episode and inbox context", async () => {
     const asked: EpisodeToJudge[] = []
+    const mem = memory()
     const outcome = await Effect.runPromise(
       runTick(
         { inbox: [{ source: "chat", text: "Nova: did you see the lamp?" }] },
         {
-          ...ports(scriptedModel({ text: "I found the lamp." })),
+          ...ports(scriptedModel({ text: "I found the lamp." }), mem),
           subconscious: {
             judgeEpisode: (episode) =>
               Effect.sync(() => {
@@ -228,8 +420,9 @@ describe("tick: Snap subconscious judgments", () => {
       ),
     )
 
-    expect(outcome.episode?.importance).toBe(8)
-    expect(outcome.episode?.valence).toBe(0.5)
+    const written = applyTickCommit(mem, outcome.commit)
+    expect(written.episode?.importance).toBe(8)
+    expect(written.episode?.valence).toBe(0.5)
     expect(outcome.valenceSource).toBe("snap")
     expect(asked).toEqual([{ text: "I found the lamp.", context: ["Chat: Nova: did you see the lamp?"] }])
   })
@@ -273,14 +466,15 @@ describe("tick: how I feel", () => {
     const first = await Effect.runPromise(
       runTick({}, { ...ports(scriptedModel({ text: "I found the lamp." }), mem), clock }),
     )
+    applyTickCommit(mem, first.commit)
 
-    expect(mem.drives()).toEqual({ levels: first.drives, updatedAt: NOW.toISOString() })
+    expect(mem.drives()).toEqual({ levels: first.commit.drives, updatedAt: NOW.toISOString() })
 
     at = new Date(NOW.getTime() + 10 * 60_000)
     const second = await Effect.runPromise(
       runTick({}, { ...ports(scriptedModel({ text: "Still here." }), mem), clock }),
     )
-    expect(second.drives.curiosity).toBeGreaterThan(first.drives.curiosity * 0.9)
+    expect(second.commit.drives.curiosity).toBeGreaterThan(first.commit.drives.curiosity * 0.9)
   })
 })
 
@@ -292,7 +486,7 @@ describe("tick: the day's budget as felt fatigue", () => {
     const outcome = await Effect.runPromise(runTick({ drives: before, energy: 1 }, ports(model)))
 
     expect(model.turns[0]?.prompt).toContain("energy feels burning")
-    expect(outcome.drives.energy).toBeGreaterThanOrEqual(before.energy)
+    expect(outcome.commit.drives.energy).toBeGreaterThanOrEqual(before.energy)
   })
 
   test("a full budget never forces energy down", async () => {
@@ -304,7 +498,7 @@ describe("tick: the day's budget as felt fatigue", () => {
       runTick({ drives: before, energy: 0 }, ports(scriptedModel({ text: "Quiet." }))),
     )
 
-    expect(fullBudget.drives).toEqual(noBudget.drives)
+    expect(fullBudget.commit.drives).toEqual(noBudget.commit.drives)
   })
 })
 
@@ -344,7 +538,7 @@ describe("tick: what living frustrates", () => {
       runTick({}, ports(scriptedModel({ text: "I rest." }))),
     )
 
-    expect(refused.drives.survival).toBeGreaterThan(uneventful.drives.survival)
+    expect(refused.commit.drives.survival).toBeGreaterThan(uneventful.commit.drives.survival)
   })
 
   test("a failed order stings more than a plain refusal", async () => {
@@ -360,7 +554,7 @@ describe("tick: what living frustrates", () => {
       { id: "power-2", name: "computer.power", input: { on: true } },
     ])
 
-    expect(failedOrder.drives.survival).toBeGreaterThan(plainRefusal.drives.survival)
+    expect(failedOrder.commit.drives.survival).toBeGreaterThan(plainRefusal.commit.drives.survival)
   })
 
   test("a stagnation streak bores curiosity", async () => {
@@ -375,6 +569,6 @@ describe("tick: what living frustrates", () => {
     const bored = await live(STAGNATION_BEATS)
     const fresh = await live(0)
 
-    expect(bored.drives.curiosity).toBeGreaterThan(fresh.drives.curiosity)
+    expect(bored.commit.drives.curiosity).toBeGreaterThan(fresh.commit.drives.curiosity)
   })
 })
