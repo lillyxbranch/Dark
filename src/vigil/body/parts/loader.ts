@@ -1,7 +1,8 @@
 import { CryptoHasher } from "bun"
 import { Cause, Effect, Exit, type Scope } from "effect"
 import { readFileSync } from "node:fs"
-import { join } from "node:path"
+import { isAbsolute, join } from "node:path"
+import { resolveInside, safeSegment } from "../../../shared/path"
 import * as partsSdk from "./sdk"
 import type { ToolDefinition } from "../computer/app"
 import type { PartHost } from "./host"
@@ -30,6 +31,7 @@ export {
   type SourceCheck,
 } from "./sandbox"
 export { validatePartShape, type PartShape } from "./validate"
+export { safeOrderId, safeSegment } from "../../../shared/path"
 
 /**
  * The parts I wear.
@@ -181,7 +183,7 @@ const safeEntry = (main: string | undefined): string | null => {
   const entry = main ?? "index.ts"
   if (entry.length === 0 || entry.startsWith("/") || entry.includes("\0")) return null
   const segments = entry.split(/[\\/]/)
-  if (segments.some((segment) => segment === "..")) return null
+  if (segments.some((segment) => segment === "" || segment === "." || segment === "..")) return null
   return segments.join("/")
 }
 
@@ -189,15 +191,18 @@ export const filePartSource = (inventoryDir: string): PartSource => {
   /** Every delivered manifest file, in directory-name order; an unreadable inventory is empty. */
   const manifestFiles = (): string[] => {
     try {
-      return [...new Bun.Glob("*/part.json").scanSync({ cwd: inventoryDir, dot: true, followSymlinks: true })].sort()
+      return [...new Bun.Glob("*/part.json").scanSync({ cwd: inventoryDir, dot: true, followSymlinks: false })].sort()
     } catch {
       return []
     }
   }
 
+  /** Read one file of the inventory, refusing anything that resolves outside it. */
   const readFile = (path: string): string | null => {
+    const inside = resolveInside(inventoryDir, isAbsolute(path) ? path : join(inventoryDir, path))
+    if (inside === null) return null
     try {
-      return readFileSync(path, "utf8")
+      return readFileSync(inside, "utf8")
     } catch {
       return null
     }
@@ -206,17 +211,24 @@ export const filePartSource = (inventoryDir: string): PartSource => {
   return {
     list: () =>
       manifestFiles().flatMap((file) => {
-        const manifest = readJson<DeliveredManifest>(join(inventoryDir, file))
-        return manifest === null || typeof manifest.id !== "string" ? [] : [manifest]
+        const manifestPath = resolveInside(inventoryDir, join(inventoryDir, file))
+        if (manifestPath === null) return []
+        const manifest = readJson<DeliveredManifest>(manifestPath)
+        return manifest === null || typeof manifest.id !== "string" || !safeSegment(manifest.id) ? [] : [manifest]
       }),
 
     read: (partId) => {
+      // The id names a directory: one safe segment or nothing is read at all.
+      if (!safeSegment(partId)) return null
       const directory = join(inventoryDir, partId)
-      const manifest = readJson<DeliveredManifest>(join(directory, "part.json"))
+      const manifestPath = resolveInside(inventoryDir, join(directory, "part.json"))
+      if (manifestPath === null) return null
+      const manifest = readJson<DeliveredManifest>(manifestPath)
       if (manifest === null || manifest.id !== partId) return null
       const entry = safeEntry(manifest.main)
       if (entry === null) return null
       const modulePath = join(directory, entry)
+      if (resolveInside(inventoryDir, modulePath) === null) return null
       const source = readFile(modulePath)
       if (source === null) return null
       // The manifest's word about its source is checked, never trusted.
