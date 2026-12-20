@@ -95,7 +95,7 @@ At `t = 0`, Vigil wakes with only:
 - Room facts: *"I am in a small sealed room. There is no way out of it. There is a computer in front of me."*
 - Empty memory, zero goals, computer powered off (`computer.power` is the only visible tool).
 
-Powering on wakes the machine but leaves the screen blank: no app is named until it has been opened. Opening an app by name discovers it and registers its tools live mid-turn (immediately available on the next model request in the same turn); opening a name that is not there is how Vigil finds out. Notifications are off by default.
+Powering on wakes the machine and shows the names of the apps installed, but their capabilities stay hidden: an app's tools do not exist until it has been opened. Opening an app by name registers its tools live mid-turn (immediately available on the next model request in the same turn); opening a name that is not there is refused in-world. Notifications are off by default.
 
 **No shell. No arbitrary filesystem access. No internet.** Vigil's only external hands are the computer's apps and delivered parts.
 

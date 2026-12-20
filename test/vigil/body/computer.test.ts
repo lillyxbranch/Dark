@@ -51,7 +51,7 @@ describe("computer: my hands, discovered", () => {
     expect(computer.prompt(at)).toContain("It is on")
   })
 
-  test("four apps installed and none opened: no names in the prompt, no list on power-on", async () => {
+  test("four apps installed and none opened: names are visible, tools are not", async () => {
     const four: App[] = ["calculator", "notes", "chat", "amazon"].map((name) => ({
       name,
       summary: `the ${name} app`,
@@ -63,16 +63,16 @@ describe("computer: my hands, discovered", () => {
     expect(woke.isError).toBeUndefined()
     const prompt = computer.prompt(at)
     for (const app of four) {
-      expect(woke.content).not.toContain(app.name)
-      expect(prompt).not.toContain(app.name)
+      expect(woke.content).toContain(app.name)
+      expect(prompt).toContain(app.name)
     }
-    expect(prompt).toContain("Nothing is on the screen")
+    // Names are shown, but the tools behind them do not exist until each is opened.
+    expect(names(computer)).not.toContain("notes.list")
 
     await invoke(computer, "computer.open", { app: "notes" })
-    expect(computer.prompt(at)).toContain("notes")
-    for (const hidden of ["calculator", "chat", "amazon"]) {
-      expect(computer.prompt(at)).not.toContain(hidden)
-    }
+    expect(computer.prompt(at)).toContain("- notes: the notes app")
+    expect(computer.prompt(at)).toContain("- chat")
+    expect(computer.prompt(at)).not.toContain("- chat:")
   })
 
   test("opening one app discovers just that app and registers its tools", async () => {
@@ -85,26 +85,26 @@ describe("computer: my hands, discovered", () => {
     expect(names(computer)).toContain("calculator.compute")
     expect(names(computer)).not.toContain("notes.list")
     expect(computer.discovered()).toEqual(["calculator"])
-    expect(computer.prompt(at)).toContain("calculator")
-    expect(computer.prompt(at)).not.toContain("notes")
+    expect(computer.prompt(at)).toContain("- calculator:")
+    // The other app is named, but its capability stays hidden until opened.
+    expect(computer.prompt(at)).toContain("- notes")
+    expect(computer.prompt(at)).not.toContain("- notes:")
 
     await invoke(computer, "computer.open", { app: "notes" })
     expect(computer.discovered()).toEqual(["calculator", "notes"])
     expect(names(computer)).toContain("notes.list")
   })
 
-  test("help names only the apps I have opened", async () => {
+  test("help names every app, opened or not", async () => {
     const { computer } = make()
     await invoke(computer, "computer.power", { on: true })
 
     const before = await invoke(computer, "computer.help")
-    expect(before.content).not.toContain("calculator")
-    expect(before.content).not.toContain("notes")
+    expect(before.content).toContain("Apps here: calculator, notes.")
 
     await invoke(computer, "computer.open", { app: "notes" })
     const after = await invoke(computer, "computer.help")
-    expect(after.content).toContain("notes")
-    expect(after.content).not.toContain("calculator")
+    expect(after.content).toContain("Apps here: calculator, notes.")
   })
 
   test("an app is discovered only while the computer is on, and only if it exists", async () => {

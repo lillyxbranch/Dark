@@ -18,11 +18,12 @@ import {
  * The computer: one machine, its apps, and what of it I have discovered.
  *
  * At boot it is off and the only interface is its power toggle. Powering it on
- * makes the machine's own controls reachable - nothing else: each app is
- * opened by name, one at a time, and only then registers its tools. Powering it
- * off takes the tools away without unlearning them. Access and notifications
- * are mine to toggle once it is on. Every call - taken or refused - is
- * reported, and a call is interrupted the moment it is cancelled.
+ * shows the names of the apps installed and makes the machine's own controls
+ * reachable - but their capabilities stay hidden: each app is opened by name,
+ * one at a time, and only then registers its tools. Powering it off takes the
+ * tools away without unlearning them. Access and notifications are mine to
+ * toggle once it is on. Every call - taken or refused - is reported, and a call
+ * is interrupted the moment it is cancelled.
  */
 
 export interface ComputerCall {
@@ -157,14 +158,19 @@ export const makeComputer = (options: ComputerOptions = {}): Computer => {
         revision += 1
         notifyState()
         if (!on) return ok("The screen goes dark.")
-        return ok("The computer hums to life. Its screen is blank until I open something.")
+        const installed = apps.map((app) => app.name)
+        return ok(
+          installed.length === 0
+            ? "The computer hums to life. Its screen is blank until I open something."
+            : `The computer hums to life. Its apps wait on the screen: ${installed.join(", ")}.`,
+        )
       }),
   }
 
   /**
-   * Discovery is one app at a time: the machine has apps installed, but I only
-   * learn one by opening it - and only while the computer is on. There is no
-   * list of what exists: opening a name that is not there is how I find out.
+   * Discovery is one app at a time: the machine shows which apps are installed,
+   * but I only learn what one can do by opening it - and only while the computer
+   * is on. Opening a name that is not there is refused like any other wall.
    */
   const openTool: ToolDefinition = {
     name: "computer.open",
@@ -236,8 +242,8 @@ export const makeComputer = (options: ComputerOptions = {}): Computer => {
           summary: "the machine in front of me",
           tools: all().filter((tool) => tool.name.startsWith("computer.")),
         })
-        const icons = apps.filter((app) => discovered.has(app.name)).map((app) => app.name)
-        return ok(icons.length === 0 ? base : `${base}\n\nApps on the screen: ${icons.join(", ")}.`)
+        const here = apps.map((app) => app.name)
+        return ok(here.length === 0 ? base : `${base}\n\nApps here: ${here.join(", ")}.`)
       }),
   }
 
@@ -251,8 +257,11 @@ export const makeComputer = (options: ComputerOptions = {}): Computer => {
     lines.push("There is a computer in front of me. It is on.")
     lines.push(access ? "It is mine to use." : "My access to it is off.")
     const known = apps.filter((app) => discovered.has(app.name))
-    if (known.length > 0) {
-      lines.push("Its apps:", ...known.map((app) => `- ${app.name}: ${app.summary}`))
+    if (apps.length > 0) {
+      lines.push(
+        "Its apps:",
+        ...apps.map((app) => (discovered.has(app.name) ? `- ${app.name}: ${app.summary}` : `- ${app.name}`)),
+      )
     } else {
       lines.push("Nothing is on the screen.")
     }
