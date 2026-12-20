@@ -58,6 +58,12 @@ export interface AssembleComputerOptions {
   readonly hub?: ChatHub
   /** Identity this room joins the chat under; defaults to `"Vigil"`. */
   readonly chatName?: string
+  /**
+   * Whether the Amazon app and its order feed exist in this room. Defaults to
+   * true for direct callers; the Dark world passes its own setting (off by
+   * default) so the fulfillment service can be left out entirely.
+   */
+  readonly amazon?: boolean
 }
 
 export const assembleComputer = (
@@ -100,7 +106,9 @@ export const assembleComputer = (
         makeCalculatorApp(),
         makeNotesApp({ store: notes }),
         makeChatApp({ bus, from: options.chatName ?? "Vigil", limits, log: chatLog }),
-        makeAmazonApp({ world: amazonWorld, room: options.roomId, parts: options.parts, limits }),
+        ...(options.amazon ?? true
+          ? [makeAmazonApp({ world: amazonWorld, room: options.roomId, parts: options.parts, limits })]
+          : []),
       ],
       initialState: readComputerState(options.memory),
       onStateChange: (state) => options.memory.writeState(COMPUTER_STATE_KEY, JSON.stringify(state)),
@@ -111,18 +119,21 @@ export const assembleComputer = (
     })
 
     // The order-status feed: instant fs.watch + lossless delivery gated on
-    // amazon availability and notifications being enabled.
+    // amazon availability and notifications being enabled. No Amazon app means
+    // no orders to watch.
     const orderFeed = yield* makeOrderStatusFeed()
-    yield* watchOrderStatus({
-      source: { listOrders: () => amazonWorld.listOrders() },
-      feed: orderFeed,
-      watchDir: ordersDir,
-      store: options.memory,
-      canDeliver: () =>
-        Effect.sync(
-          () => computer.power() && computer.discovered().includes("amazon") && computer.notifications(),
-        ),
-    }).pipe(Effect.forkScoped)
+    if (options.amazon ?? true) {
+      yield* watchOrderStatus({
+        source: { listOrders: () => amazonWorld.listOrders() },
+        feed: orderFeed,
+        watchDir: ordersDir,
+        store: options.memory,
+        canDeliver: () =>
+          Effect.sync(
+            () => computer.power() && computer.discovered().includes("amazon") && computer.notifications(),
+          ),
+      }).pipe(Effect.forkScoped)
+    }
 
     return { computer, bus, chatLog, notes, amazonWorld, orderFeed, limits }
   })

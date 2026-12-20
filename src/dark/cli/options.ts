@@ -75,7 +75,7 @@ Options:
   --capacity <n>       how many rooms the world holds (default: ${DEFAULT_ROOM_CAPACITY}; env DARK_ROOM_CAPACITY)
   --max-concurrent-requests <n>
                        SubQ requests in flight across the world (default: ${DEFAULT_MAX_CONCURRENT_REQUESTS}; env DARK_MAX_CONCURRENT_REQUESTS)
-  --no-amazon          run rooms without the Amazon fulfillment service
+  --amazon             run the Amazon fulfillment service (off by default)
   --only-amazon        run only the Amazon fulfillment service (no rooms)
   --once               with --only-amazon, process pending orders once and exit
   --note <text>        leave a note in the booted room inbox (repeatable)
@@ -94,7 +94,7 @@ export const parseDarkArgs = (input: ParseInput): ParsedDark => {
   let dataDir: string | undefined
   let capacity: string | undefined
   let maxConcurrentRequests: string | undefined
-  let amazon = true
+  let amazon = false
   let onlyAmazon = false
   let once = false
   const rooms: string[] = []
@@ -107,6 +107,10 @@ export const parseDarkArgs = (input: ParseInput): ParsedDark => {
     const inline = equals === -1 ? undefined : arg.slice(equals + 1)
 
     if (option === "-h" || option === "--help") return { kind: "help" }
+    if (option === "--amazon") {
+      amazon = true
+      continue
+    }
     if (option === "--no-amazon") {
       amazon = false
       continue

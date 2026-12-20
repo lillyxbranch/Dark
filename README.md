@@ -46,13 +46,14 @@ test/                         hermetic tests mirrored under dark/, vigil/, provi
 
 ```sh
 bun install
-bun run dark          # boots Amazon + all rooms in ./world/rooms/ (or creates room-01)
+bun run dark          # boots all rooms in ./world/rooms/ (or creates room-01); add --amazon for the shop
 bun test
 bun run typecheck
 ```
 
-`bun run dark` starts the world as a single Bun process running Amazon and all configured
-rooms as concurrent supervised Effect fibers sharing a live `ChatHub`.
+`bun run dark` starts the world as a single Bun process running all configured
+rooms as concurrent supervised Effect fibers sharing a live `ChatHub`. The Amazon
+fulfillment service runs only with `--amazon` (off by default).
 
 ### Embedding model
 
@@ -76,7 +77,8 @@ test skips cleanly when the model is absent.
 | `--data <dir>` | `DARK_DATA_DIR` | `<world>/rooms/<id>` | override data dir when booting one room |
 | `--capacity <n>` | `DARK_ROOM_CAPACITY` | `100` | how many rooms the world holds |
 | `--max-concurrent-requests <n>` | `DARK_MAX_CONCURRENT_REQUESTS` | `32` | SubQ requests in flight across the world |
-| `--no-amazon` | | | run rooms without the Amazon fulfillment service |
+| `--amazon` | | off | run the Amazon fulfillment service |
+| `--no-amazon` | | | kept for compatibility; Amazon is off by default |
 | `--only-amazon` | | | run only the Amazon fulfillment service (no rooms) |
 | `--once` | | | with `--only-amazon`, process pending orders once and exit |
 | `--note <text>` | | | leave a note in the booted room inbox (repeatable) |

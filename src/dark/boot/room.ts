@@ -21,6 +21,8 @@ export interface RoomRuntimeOptions {
   readonly limiter?: Semaphore.Semaphore
   /** What the room thinks with; defaults to the local ONNX model, else the hasher. */
   readonly embedder?: Embedder
+  /** Whether the Amazon app (and its order feed) exists in this room; off unless the world runs it. */
+  readonly amazon?: boolean
 }
 
 /**
@@ -117,6 +119,7 @@ export const roomLife = (
       ...(runtime.hub === undefined ? {} : { hub: runtime.hub }),
       ...(runtime.chatName === undefined ? {} : { chatName: runtime.chatName }),
       ...(runtime.limiter === undefined ? {} : { limiter: runtime.limiter }),
+      ...(runtime.amazon === undefined ? {} : { amazon: runtime.amazon }),
       onStopped: Deferred.succeed(stopped, undefined).pipe(Effect.asVoid),
     })
     yield* Deferred.await(stopped)

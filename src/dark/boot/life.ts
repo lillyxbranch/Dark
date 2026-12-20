@@ -118,6 +118,11 @@ export interface LifeOptions {
   /** The world's shared SubQ request limiter, when the room runs under Dark. */
   readonly limiter?: Semaphore.Semaphore
   /**
+   * Whether the Amazon app and its order feed exist in this room. The world
+   * decides (off by default); a bare life keeps the old always-on behavior.
+   */
+  readonly amazon?: boolean
+  /**
    * The isolate that evaluates parts; defaults to the sandboxed host.
    * Tests inject the in-process fake.
    */
@@ -270,6 +275,7 @@ export const startLife = (options: LifeOptions): Effect.Effect<void, never, Scop
       roomId: options.roomId,
       worldDir: options.worldDir,
       parts,
+      amazon: options.amazon ?? true,
       ...(options.hub === undefined ? {} : { hub: options.hub }),
       ...(options.chatName === undefined ? {} : { chatName: options.chatName }),
     })

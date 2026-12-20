@@ -193,6 +193,7 @@ export const darkMain = (options: DarkOptions, runtime: DarkRuntime = {}) =>
               startRoom(layout, {
                 hub,
                 limiter,
+                amazon: options.amazon,
                 tail: prefixedSink(roomId, stderrSink),
                 ...(multiRoom ? { chatName: roomId } : {}),
               }),
