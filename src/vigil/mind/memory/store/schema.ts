@@ -208,6 +208,16 @@ const migrations: readonly (readonly string[])[] = [
        SET archived_at = strftime('%Y-%m-%dT%H:%M:%fZ', 'now')
      WHERE subject = 'still on my mind' AND archived_at IS NULL`,
   ],
+  // v16: the cold archive - raw episode detail set aside when an episode is
+  // compressed, so the hot tables keep only summary and gist. Memory reads it
+  // back by id, on demand; nothing in the hot path joins it.
+  [
+    `CREATE TABLE IF NOT EXISTS episode_archive (
+       episode_id INTEGER PRIMARY KEY,
+       detail TEXT NOT NULL DEFAULT '',
+       archived_at TEXT NOT NULL
+     )`,
+  ],
 ]
 
 /**
@@ -289,6 +299,10 @@ export const openMemoryDatabase = (filename: string): Database => {
     // right durability trade for a mind that can lose one tick on power loss.
     db.run("PRAGMA journal_mode = WAL")
     db.run("PRAGMA synchronous = NORMAL")
+    // Incremental auto-vacuum lets maintenance give freed pages back to the
+    // filesystem a few at a time instead of rewriting the whole file. It only
+    // takes on creation; an older file is converted by its first maintenance.
+    db.run("PRAGMA auto_vacuum = INCREMENTAL")
     migrate(db)
     if (release !== null) roomLocks.set(db, release)
     return db

@@ -32,6 +32,10 @@ export interface EpisodeRow {
   readonly gist: string | null
   readonly distilled_at: string | null
   readonly compressed_at: string | null
+  /** The work this episode records; unique when set. */
+  readonly work_key: string | null
+  /** The raw detail read back from the cold archive, when the row was compressed. */
+  readonly archived_detail?: string | null
 }
 
 export interface NoteRow {
@@ -138,7 +142,9 @@ export const toEpisode = (row: EpisodeRow): Episode => ({
   day: row.day,
   kind: row.kind,
   summary: row.summary,
-  detail: row.detail,
+  // A compressed episode keeps its raw detail in the cold archive; the hot
+  // column is empty and the archived copy is what a reader gets.
+  detail: row.detail.length > 0 ? row.detail : (row.archived_detail ?? ""),
   importance: row.importance,
   valence: row.valence,
   strength: row.strength,

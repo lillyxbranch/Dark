@@ -5,7 +5,7 @@ import type { EventLog } from "../logging/event-log"
 import type { DayPage, Episode, Memory } from "../../vigil/mind/memory/store/memory"
 import type { SelfModel } from "../../vigil/mind/identity/self-model"
 import type { SleepModel } from "../../vigil/mind/sleep/model"
-import { decay, nightly, rehearse, weekly } from "../../vigil/mind/sleep/sleep"
+import { decay, nightly, rehearse, sweep, weekly } from "../../vigil/mind/sleep/sleep"
 
 /** Last local day index that ran full day-rollover sleep consolidation. */
 export const LAST_SLEEP_DAY_KEY = "sleep.last_day"
@@ -107,6 +107,15 @@ export const makeConsolidator = (deps: ConsolidationDeps) =>
                 data: { reflection: weeklyReport.reflection, merged: weeklyReport.merged, trigger },
               })
             }
+            // Housekeeping closes the night: what expired is forgotten, what
+            // was archived is compacted, and the file is checkpointed and
+            // vacuumed so it stays bounded.
+            const maintenance = sweep(deps.memory, new Date())
+            deps.log.emit({
+              type: "vigil.sleep.maintenance",
+              source: "vigil",
+              data: { ...maintenance, trigger },
+            })
             deps.memory.writeState(LAST_SLEEP_DAY_KEY, String(dayIndex))
           }
 

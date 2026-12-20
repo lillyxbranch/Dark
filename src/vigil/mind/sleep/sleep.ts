@@ -1,6 +1,6 @@
 import { Effect } from "effect"
 import type { LinkJudgment, NotePairToJudge } from "../subconscious"
-import type { Episode, Link, Memory, MemoryId, Note } from "../memory/store/memory"
+import type { Episode, Link, MaintenanceReport, Memory, MemoryId, Note } from "../memory/store/memory"
 import { cosineSimilarity } from "../memory/retrieval/embedding"
 import { termsOf } from "../../../shared/text"
 import { LINGER_NOTE_SUBJECT } from "../tick/tools"
@@ -141,6 +141,19 @@ export interface NightlyReport {
     readonly source: "snap" | "heuristic"
   }
 }
+
+/** How long consumed inbox rows and chat lines are kept before the sweep. */
+export const RETENTION_DAYS = 30
+
+const DAY_MS = 24 * 60 * 60 * 1_000
+
+/**
+ * The housekeeping pass that follows consolidation: forget what is older than
+ * the retention window, shed embeddings recall can no longer reach, finish the
+ * archive move, and checkpoint and vacuum the file so it stays bounded.
+ */
+export const sweep = (memory: Memory, at: Date): MaintenanceReport =>
+  memory.maintain(new Date(at.getTime() - RETENTION_DAYS * DAY_MS).toISOString())
 
 /**
  * The episodes one extracted note names as its sources, or the whole batch

@@ -195,6 +195,22 @@ export interface DayPage {
   readonly consolidatedAt: string | null
 }
 
+/** What one housekeeping sweep of the memory file reclaimed. */
+export interface MaintenanceReport {
+  /** Consumed inbox rows deleted; pending rows are never touched. */
+  readonly inboxPruned: number
+  /** Chat transcript messages deleted. */
+  readonly chatPruned: number
+  /** Embeddings dropped from memories recall can no longer reach. */
+  readonly embeddingsDropped: number
+  /** Compressed episode details moved out of the hot tables into the archive. */
+  readonly detailsArchived: number
+  /** Bytes the live tables and their indexes occupy. */
+  readonly hotBytes: number
+  /** Bytes the cold archive occupies. */
+  readonly archiveBytes: number
+}
+
 /** One part of my body as the mind records it: attached or not, and since when. */
 export interface PartState {
   readonly partId: string
@@ -370,6 +386,13 @@ export interface Memory {
   readonly appendChatMessage: (entry: { readonly from: string; readonly text: string; readonly ts: string }) => void
   /** Read the latest chat messages, oldest first. */
   readonly recentChatMessages: (limit: number) => readonly { readonly from: string; readonly text: string; readonly ts: string }[]
+  /**
+   * Housekeeping: forget inbox rows consumed and chat lines read before
+   * `before`, drop embeddings nothing can reach any more, move compressed
+   * detail into the cold archive, then checkpoint the write-ahead log and hand
+   * free pages back to the filesystem. Returns what it reclaimed.
+   */
+  readonly maintain: (before: string) => MaintenanceReport
   /**
    * Fold the write-ahead log back into the database file when nothing blocks
    * it. Called after consolidation's write burst; safe at any time.

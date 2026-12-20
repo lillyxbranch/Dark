@@ -18,7 +18,7 @@ import { closeMemoryDatabase, openMemoryDatabase } from "./schema"
 import { makeStateStore } from "./state"
 import { BEATS_PER_DAY } from "../../rhythm/moment"
 import { clamp } from "../../../../shared/text"
-import type { Memory, MemoryOptions } from "../types"
+import type { MaintenanceReport, Memory, MemoryOptions } from "../types"
 
 export * from "../types"
 export { parseMemoryId, toFtsFallbackQuery, toFtsQuery }
@@ -33,6 +33,34 @@ const spacingFactor = (beat: number | null, lastAccessBeat: number | null, acces
   const gap = Math.max(0, beat - lastAccessBeat)
   return gap / (gap + BEATS_PER_DAY)
 }
+
+/** Freed pages one maintenance pass hands back to the filesystem. */
+export const VACUUM_PAGES = 1_000
+
+/** FTS5 pages one maintenance pass merges, dropping deleted text from the index. */
+export const FTS_MERGE_PAGES = 1_000
+
+/** Legacy compressed details one maintenance pass moves into the archive. */
+export const LEGACY_ARCHIVE_LIMIT = 1_000
+
+/** Smallest waste worth a full compaction, whatever the file size. */
+export const VACUUM_WASTE_MIN = 256 * 1024
+
+/**
+ * A file may carry this share of its size as reclaimable waste before one
+ * full compaction pays for itself. Tying the threshold to the file keeps the
+ * amortised cost of compaction constant as the archive grows.
+ */
+export const VACUUM_WASTE_SHARE = 8
+
+/**
+ * Every episode as readers see it: the hot row, with the raw detail joined in
+ * from the cold archive when compression moved it there.
+ */
+const EPISODE_SELECT = `
+  SELECT e.*, a.detail AS archived_detail
+  FROM episodes e LEFT JOIN episode_archive a ON a.episode_id = e.id
+`
 
 export const makeMemory = (options: MemoryOptions = {}): Memory => {
   const db = openMemoryDatabase(options.filename ?? ":memory:")
@@ -51,8 +79,8 @@ export const makeMemory = (options: MemoryOptions = {}): Memory => {
     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
     RETURNING id
   `)
-  const episodeByWork = db.prepare(`SELECT * FROM episodes WHERE work_key = ?`)
-  const getEpisode = db.prepare(`SELECT * FROM episodes WHERE id = ?`)
+  const episodeByWork = db.prepare(`${EPISODE_SELECT} WHERE e.work_key = ?`)
+  const getEpisode = db.prepare(`${EPISODE_SELECT} WHERE e.id = ?`)
   // Keyword recall reads only what it ranks on - never `detail`.
   const searchEpisodes = db.prepare(`
     SELECT e.id, e.summary, e.gist, e.importance, e.access_count, e.last_access, e.local_beat, e.last_access_beat
@@ -93,7 +121,7 @@ export const makeMemory = (options: MemoryOptions = {}): Memory => {
     UPDATE episodes
     SET access_count = access_count + 1, last_access = ?, last_access_beat = ?,
         strength = strength + (1 - strength) / (2 + access_count) * ?
-    WHERE id = ? RETURNING *
+    WHERE id = ? RETURNING id
   `)
   const touchNote = db.prepare(`
     UPDATE notes
@@ -145,15 +173,23 @@ export const makeMemory = (options: MemoryOptions = {}): Memory => {
       AND EXISTS (SELECT 1 FROM episodes e WHERE e.day = d.day)
     ORDER BY d.day
   `)
-  const episodesOfDayStmt = db.prepare(`SELECT * FROM episodes WHERE day = ? ORDER BY id`)
+  const episodesOfDayStmt = db.prepare(`${EPISODE_SELECT} WHERE e.day = ? ORDER BY e.id`)
   const allDayPagesStmt = db.prepare(`SELECT * FROM days WHERE consolidated_at IS NOT NULL ORDER BY day`)
-  const undistilledStmt = db.prepare(`SELECT * FROM episodes WHERE distilled_at IS NULL ORDER BY id LIMIT ?`)
+  const undistilledStmt = db.prepare(`${EPISODE_SELECT} WHERE e.distilled_at IS NULL ORDER BY e.id LIMIT ?`)
   const markDistilledStmt = db.prepare(
     `UPDATE episodes SET distilled_at = ? WHERE id = ? AND distilled_at IS NULL`,
   )
+  // Compressing sets the gist and moves the raw detail out of the hot row: the
+  // archive keeps it readable by id, and the embedding (which recall can no
+  // longer use) is dropped outright.
+  const archiveEpisodeStmt = db.prepare(`
+    INSERT INTO episode_archive (episode_id, detail, archived_at)
+    SELECT id, detail, ? FROM episodes WHERE id = ? AND compressed_at IS NULL
+    ON CONFLICT(episode_id) DO NOTHING
+  `)
   const compressStmt = db.prepare(`
-    UPDATE episodes SET gist = ?, compressed_at = ?
-    WHERE id = ? AND compressed_at IS NULL RETURNING *
+    UPDATE episodes SET gist = ?, compressed_at = ?, detail = '', embedding = NULL
+    WHERE id = ? AND compressed_at IS NULL RETURNING id
   `)
   const archiveStmt = db.prepare(`
     UPDATE notes SET archived_at = ? WHERE id = ? AND archived_at IS NULL RETURNING *
@@ -183,12 +219,114 @@ export const makeMemory = (options: MemoryOptions = {}): Memory => {
     )
     ORDER BY b.id DESC, a.id DESC
   `)
-  const recentEpisodesStmt = db.prepare(`SELECT * FROM episodes ORDER BY id DESC LIMIT ?`)
+  const recentEpisodesStmt = db.prepare(`${EPISODE_SELECT} ORDER BY e.id DESC LIMIT ?`)
   const activeContradictionsStmt = db.prepare(`
     SELECT from_id, to_id FROM links
     WHERE rel = 'contradicts'
     ORDER BY created DESC, from_id, to_id
   `)
+
+  // --- Housekeeping: forget what expired, shed what recall can't reach,
+  // complete the archive move, then give the file back its free pages. ---
+  const legacyCompressedDetail = db.prepare(`
+    SELECT id, detail FROM episodes WHERE compressed_at IS NOT NULL AND detail <> '' LIMIT ?
+  `)
+  const archiveLegacyDetail = db.prepare(`
+    INSERT OR IGNORE INTO episode_archive (episode_id, detail, archived_at) VALUES (?, ?, ?)
+  `)
+  const clearLegacyDetail = db.prepare(`UPDATE episodes SET detail = '', embedding = NULL WHERE id = ?`)
+  const pruneInboxStmt = db.prepare(`DELETE FROM inbox WHERE consumed_at IS NOT NULL AND consumed_at < ?`)
+  const pruneChatStmt = db.prepare(`DELETE FROM chat_messages WHERE ts < ?`)
+  const dropEpisodeEmbeddings = db.prepare(
+    `UPDATE episodes SET embedding = NULL WHERE embedding IS NOT NULL AND compressed_at IS NOT NULL`,
+  )
+  const dropNoteEmbeddings = db.prepare(`
+    UPDATE notes SET embedding = NULL
+    WHERE embedding IS NOT NULL AND (valid_to IS NOT NULL OR archived_at IS NOT NULL)
+  `)
+  const checkpointStmt = db.prepare(`PRAGMA wal_checkpoint(TRUNCATE)`)
+  const autoVacuumStmt = db.prepare(`PRAGMA auto_vacuum`)
+  const freelistStmt = db.prepare(`PRAGMA freelist_count`)
+  const pageCountStmt = db.prepare(`PRAGMA page_count`)
+  const pageSizeStmt = db.prepare(`PRAGMA page_size`)
+  // A merge folds FTS segments together and drops the entries deletions left
+  // behind; bounded, so one pass never rewrites the whole index.
+  const mergeFtsStmt = db.prepare(
+    `INSERT INTO episodes_fts(episodes_fts, rank) VALUES('merge', ${FTS_MERGE_PAGES})`,
+  )
+  const hotStatsStmt = db.prepare(`
+    SELECT COALESCE(SUM(pgsize), 0) AS allocated, COALESCE(SUM(payload), 0) AS payload
+    FROM dbstat WHERE name NOT LIKE 'episode_archive%'
+  `)
+  const hotBytesStmt = db.prepare(`
+    SELECT COALESCE(SUM(pgsize), 0) AS bytes FROM dbstat WHERE name NOT LIKE 'episode_archive%'
+  `)
+  const archiveBytesStmt = db.prepare(`
+    SELECT COALESCE(SUM(pgsize), 0) AS bytes FROM dbstat WHERE name LIKE 'episode_archive%'
+  `)
+
+  const maintain = (before: string): MaintenanceReport => {
+    const at = now().toISOString()
+    // Finish the archive move for episodes compressed before it existed,
+    // bounded so one huge old room cannot stall the night.
+    const detailsArchived = db.transaction(() => {
+      const rows = legacyCompressedDetail.all(LEGACY_ARCHIVE_LIMIT) as { id: number; detail: string }[]
+      for (const row of rows) {
+        archiveLegacyDetail.run(row.id, row.detail, at)
+        clearLegacyDetail.run(row.id)
+      }
+      return rows.length
+    })()
+    const inboxPruned = pruneInboxStmt.run(before).changes
+    const chatPruned = pruneChatStmt.run(before).changes
+    const embeddingsDropped =
+      dropEpisodeEmbeddings.run().changes + dropNoteEmbeddings.run().changes
+
+    // Deleted rows leave their words in the search index until its segments
+    // are merged: do that first, then fold the write-ahead log back into the
+    // file. A reader holding an old snapshot can make the checkpoint busy; the
+    // next pass will get it - nothing here is worth blocking a night over.
+    mergeFtsStmt.run()
+    checkpointStmt.get()
+    const free = (freelistStmt.get() as { freelist_count: number }).freelist_count
+    const autoVacuum = (autoVacuumStmt.get() as { auto_vacuum: number }).auto_vacuum
+    let compacted = false
+    if (autoVacuum !== 2) {
+      // A file from before incremental auto-vacuum: convert it once, but only
+      // when there is something to reclaim.
+      if (free > 0) {
+        db.run("PRAGMA auto_vacuum = INCREMENTAL")
+        db.run("VACUUM")
+        compacted = true
+      }
+    } else {
+      db.run(`PRAGMA incremental_vacuum(${VACUUM_PAGES})`)
+    }
+
+    // Incremental vacuum only returns whole free pages at the end of the file.
+    // When a hot row shrinks in place (detail moved out, embedding dropped) its
+    // page stays allocated, half empty, and nothing short of a compaction can
+    // give that space back. Do it once the waste is a real share of the file,
+    // never for a few scattered pages.
+    const stats = hotStatsStmt.get() as { allocated: number; payload: number }
+    const waste = stats.allocated - stats.payload
+    const fileBytes =
+      (pageCountStmt.get() as { page_count: number }).page_count *
+      (pageSizeStmt.get() as { page_size: number }).page_size
+    if (!compacted && waste > Math.max(VACUUM_WASTE_MIN, fileBytes / VACUUM_WASTE_SHARE)) {
+      db.run("VACUUM")
+      checkpointStmt.get()
+    }
+
+    return {
+      inboxPruned,
+      chatPruned,
+      embeddingsDropped,
+      detailsArchived,
+      hotBytes: (hotBytesStmt.get() as { bytes: number }).bytes,
+      archiveBytes: (archiveBytesStmt.get() as { bytes: number }).bytes,
+    }
+  }
 
   const recallStore = makeRecallStore({ db, now, localBeat, embed, searchEpisodes, searchNotes })
   const stateStore = makeStateStore(db, now)
@@ -296,7 +434,8 @@ export const makeMemory = (options: MemoryOptions = {}): Memory => {
         const existing = getEpisode.get(parsed.rowId) as EpisodeRow | null
         if (existing === null) return null
         const spacing = spacingFactor(beat, existing.last_access_beat, existing.access_count)
-        return toEpisode(touchEpisode.get(at, beat, spacing, parsed.rowId) as EpisodeRow)
+        const touched = touchEpisode.get(at, beat, spacing, parsed.rowId) as { id: number } | null
+        return touched === null ? null : toEpisode(getEpisode.get(touched.id) as EpisodeRow)
       }
       if (parsed.type === "thread") {
         const row = touchThread.get(at, parsed.rowId) as ThreadRow | null
@@ -369,9 +508,13 @@ export const makeMemory = (options: MemoryOptions = {}): Memory => {
     compressEpisode: (id, gist) => {
       const parsed = parseMemoryId(id)
       if (parsed === null || parsed.type !== "episode") return null
-      const row = compressStmt.get(gist, now().toISOString(), parsed.rowId) as EpisodeRow | null
-      if (row !== null) return toEpisode(row)
-      // Already compressed (or never existed): hand back what is there.
+      const at = now().toISOString()
+      // The gist and the archive move land together: a crash can never lose
+      // the detail or leave a compressed row without its gist.
+      db.transaction(() => {
+        archiveEpisodeStmt.run(at, parsed.rowId)
+        compressStmt.get(gist, at, parsed.rowId)
+      })()
       const existing = getEpisode.get(parsed.rowId) as EpisodeRow | null
       return existing === null ? null : toEpisode(existing)
     },
@@ -434,6 +577,8 @@ export const makeMemory = (options: MemoryOptions = {}): Memory => {
       limit <= 0 ? [] : (recentEpisodesStmt.all(limit) as EpisodeRow[]).map(toEpisode),
 
     ...stateStore,
+
+    maintain,
 
     // One durable step around any group of writes; bun:sqlite nests inner
     // groups as savepoints, so a commit may call advanceLife inside it.

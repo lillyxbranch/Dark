@@ -114,6 +114,32 @@ describe("consolidation: one run at a time, and never stuck after a failure", ()
     expect(await Effect.runPromise(program)).toContain("a day to sleep over")
   })
 
+  test("housekeeping closes the night: expired chat is swept, fresh chat stays", async () => {
+    const program = Effect.scoped(
+      Effect.gen(function* () {
+        const memory = testMemory()
+        memory.writeEpisode({ summary: "a day to sleep over", ts: NOW.toISOString() })
+        memory.appendChatMessage({ from: "other", text: "an old line", ts: "2000-01-01T00:00:00.000Z" })
+        memory.appendChatMessage({ from: "other", text: "a fresh line", ts: NOW.toISOString() })
+        const consolidate = yield* makeConsolidator({
+          memory,
+          sleepModel: fakeSleepModel(),
+          subconscious,
+          self: makeSelfModel({ memory }),
+          log: { emit: () => {}, setContext: () => {}, flush: async () => {}, flushSync: () => {} },
+          scope: yield* Effect.scope,
+          semaphore: yield* Semaphore.make(1),
+        })
+
+        yield* consolidate(BEATS_PER_DAY, DAY)
+        yield* waitFor(Effect.sync(() => memory.recentChatMessages(10).length === 1))
+        return memory.recentChatMessages(10).map((entry) => entry.text)
+      }),
+    )
+
+    expect(await Effect.runPromise(program)).toEqual(["a fresh line"])
+  })
+
   test("the day being lived is never written up, even when a rollover triggers sleep", async () => {
     const program = Effect.scoped(
       Effect.gen(function* () {
