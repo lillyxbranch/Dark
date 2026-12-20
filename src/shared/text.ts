@@ -15,7 +15,7 @@ export const wordsOf = (text: string): readonly string[] => text.toLowerCase().m
 /** Words too common to say anything about what a text is about. */
 export const STOPWORDS: ReadonlySet<string> = new Set([
   "the", "a", "an", "and", "or", "but", "if", "then", "to", "of", "in", "on", "at", "for", "with", "is", "are",
-  "was", "were", "be", "been", "it", "its", "this", "that", "these", "those", "i", "me", "my", "you", "your",
+  "was", "were", "be", "been", "am", "it", "its", "this", "that", "these", "those", "i", "me", "my", "you", "your",
   "we", "our", "they", "them", "their", "he", "she", "his", "her", "as", "by", "from", "not", "no", "yes", "do",
   "does", "did", "so", "what", "when", "where", "who", "how", "why", "about", "into", "over", "under", "again",
   "just", "now", "have", "has", "had", "will", "would", "can", "could", "should", "may", "might", "must",

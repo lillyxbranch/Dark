@@ -9,6 +9,7 @@
   "description": "Dark - a sealed world where Vigil lives and grows.",
   "scripts": {
     "dark": "bun run src/main.ts",
+    "embedding:fetch": "bun run src/dark/cli/fetch-embedding-model.ts",
     "test": "mkdir -p .scratch && TMPDIR=\"$PWD/.scratch\" bun test",
     "typecheck": "bunx tsc --noEmit",
     "check": "bun run typecheck && bun run test"
@@ -16,7 +17,8 @@
   "dependencies": {
     "@effect/platform-bun": "4.1.0",
     "acorn": "8.15.0",
-    "effect": "4.1.0"
+    "effect": "4.1.0",
+    "onnxruntime-node": "^1.31.1"
   },
   "devDependencies": {
     "@types/bun": "^1.5.0",
