@@ -120,7 +120,7 @@ export const darkMain = (options: DarkOptions, runtime: DarkRuntime = {}) =>
           jsonl: worldJsonl,
           tail: prefixedSink("amazon", stderrSink),
         })
-        const savant = makeSavant({ metadata: () => ({ role: "amazon" }), limiter })
+        const savant = makeSavant({ metadata: () => ({ role: "amazon" }), limiter, log: amazonLog })
         const snap = makeSnap({ metadata: () => ({ role: "amazon" }), limiter })
 
         yield* Effect.sync(() =>

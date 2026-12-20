@@ -177,6 +177,7 @@ export const startLife = (options: LifeOptions): Effect.Effect<void, never, Scop
         maxTokens: SAVANT_TICK_MAX_TOKENS,
         metadata,
         ...(options.limiter === undefined ? {} : { limiter: options.limiter }),
+        log,
       })
     const decide =
       options.decide ??
