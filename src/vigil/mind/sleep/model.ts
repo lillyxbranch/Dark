@@ -24,6 +24,8 @@ export interface ExtractedNote {
   readonly kind: Extract<NoteKind, "fact" | "reflection" | "skill">
   readonly subject: string
   readonly text: string
+  /** Positions in the episode batch this note came from; absent when the model named none. */
+  readonly sourceEpisodeIndices?: readonly number[]
 }
 
 /**
