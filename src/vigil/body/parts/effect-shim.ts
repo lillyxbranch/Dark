@@ -14,8 +14,8 @@ import { Effect as effect } from "effect"
  * away from another part.
  */
 export const Effect = Object.freeze({
-  sync: effect.sync,
-  succeed: effect.succeed,
-  fail: effect.fail,
-  gen: effect.gen,
+  sync: Object.freeze(effect.sync),
+  succeed: Object.freeze(effect.succeed),
+  fail: Object.freeze(effect.fail),
+  gen: Object.freeze(effect.gen),
 })

@@ -3,7 +3,7 @@ import { Cause, Effect, Exit, type Scope } from "effect"
 import { readFileSync } from "node:fs"
 import { isAbsolute, join } from "node:path"
 import { resolveInside, safeSegment } from "../../../shared/path"
-import * as partsSdk from "./sdk"
+import { partSdk } from "./sdk"
 import type { ToolDefinition } from "../computer/app"
 import type { PartHost } from "./host"
 import { checkPartSource } from "./sandbox"
@@ -311,9 +311,10 @@ let sdkPluginRegistered = false
 export const registerPartsSdkPlugin = (): void => {
   if (sdkPluginRegistered) return
   sdkPluginRegistered = true
-  // A part sees a frozen copy of the namespace: it can neither replace a
-  // constructor for itself nor patch one for another part.
-  const frozenSdk = Object.freeze({ ...partsSdk })
+  // A part sees the deeply frozen SDK snapshot: it can neither replace a
+  // constructor for itself nor patch one for another part. The snapshot is a
+  // plain object because a module namespace can never be frozen.
+  const frozenSdk = Object.freeze({ ...partSdk, partSdk })
   Bun.plugin({
     name: "dark-parts-sdk",
     setup(build) {

@@ -83,6 +83,29 @@ const frozenRefuse = Object.freeze(refuse)
 const frozenStringListField = Object.freeze(stringListField)
 const frozenTextField = Object.freeze(textField)
 
+/**
+ * The whole runtime surface as one deeply frozen snapshot.
+ *
+ * A module namespace object cannot be frozen (its bindings are always reported
+ * writable, though assigning to them throws), so the SDK also hands out this
+ * plain object: it is what the host serves and what a part can hold as "the
+ * SDK". Every helper in it is the same frozen value as the named export, so a
+ * part can neither replace one for itself nor patch one for another part.
+ */
+export const partSdk = Object.freeze({
+  booleanField: frozenBooleanField,
+  contentField: frozenContentField,
+  createBoundedStore: frozenCreateBoundedStore,
+  defineActuator,
+  definePromptSection,
+  defineSense,
+  numberField: frozenNumberField,
+  ok: frozenOk,
+  refuse: frozenRefuse,
+  stringListField: frozenStringListField,
+  textField: frozenTextField,
+})
+
 export {
   frozenBooleanField as booleanField,
   frozenContentField as contentField,
