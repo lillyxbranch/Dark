@@ -6,6 +6,7 @@ import * as partsSdk from "./sdk"
 import type { ToolDefinition } from "../computer/app"
 import type { PartHost } from "./host"
 import { checkPartSource } from "./sandbox"
+import { shadowedBy } from "./validate"
 
 export {
   MAX_PART_SOURCE_BYTES,
@@ -29,7 +30,7 @@ export {
   type PartGuardOptions,
   type SourceCheck,
 } from "./sandbox"
-export { validatePartShape, type PartShape } from "./validate"
+export { shadowedBy, validatePartShape, type PartShadow, type PartShape } from "./validate"
 
 /**
  * The parts I wear.
@@ -354,6 +355,18 @@ export const makePartLoader = (options: PartLoaderOptions): PartLoader => {
         }
       }
       const part = hosted.value.part
+
+      // A part extends the body, it never replaces a piece of it: a shadowed
+      // app, tool or prompt key is refused before anything is recorded.
+      const shadow = shadowedBy(
+        part,
+        [...loaded.values()].map((worn) => worn.part),
+      )
+      if (shadow !== null) {
+        yield* options.host.unload(partId).pipe(Effect.catchCause(() => Effect.void))
+        options.onError?.(partId, `Part ${partId} was refused: ${shadow.reason}.`)
+        return { ok: false, message: shadow.message }
+      }
 
       options.registry.set(partId, true, at)
       const record = options.registry.get(partId) ?? { partId, active: true, activatedAt: at }
