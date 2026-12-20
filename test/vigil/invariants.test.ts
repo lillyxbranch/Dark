@@ -1,7 +1,7 @@
 import { describe, expect, test } from "bun:test"
 import { Effect } from "effect"
 import { VAGUE_UNAVAILABLE_NOTES } from "../../src/dark/services/amazon/admissibility"
-import { makeLoopbackBus } from "../../src/dark/services/chat/bus"
+import { makeChatHub } from "../../src/dark/services/chat/bus"
 import { displayOrderStatus, makeAmazonApp, type AmazonWorld } from "../../src/vigil/body/computer/apps/amazon"
 import { makeCalculatorApp } from "../../src/vigil/body/computer/apps/calculator"
 import { inMemoryChatLog, makeChatApp } from "../../src/vigil/body/computer/apps/chat"
@@ -51,7 +51,8 @@ describe("experiment invariants: fourth wall & pure emergence", () => {
     const tools = await Effect.runPromise(
       Effect.scoped(
         Effect.gen(function* () {
-          const bus = yield* makeLoopbackBus()
+          const hub = yield* makeChatHub()
+          const bus = yield* hub.join("Vigil")
           const limits = makeLimits(defaultLimitRules)
           const computer = makeComputer({
             apps: [

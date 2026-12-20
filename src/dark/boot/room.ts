@@ -7,8 +7,9 @@ import { makeEventLog, type LogSink } from "../logging/event-log"
 import { fileSink, stderrSink } from "../logging/sinks"
 import { localEmbedder } from "../../vigil/mind/memory/retrieval/embedding"
 import { makeMemory } from "../../vigil/mind/memory/store/memory"
+import type { Memory } from "../../vigil/mind/memory/store/memory"
 import type { RoomLayout } from "../rooms/layout"
-import type { LoopbackBus } from "../services/chat/bus"
+import type { ChatHub } from "../services/chat/bus"
 
 /**
  * SIGINT/SIGTERM are the documented ways to stop a room, and a graceful stop
@@ -20,7 +21,7 @@ const cleanInterruptTeardown: Runtime.Teardown = (exit, onExit) => {
 }
 
 export interface RoomRuntimeOptions {
-  readonly bus?: LoopbackBus
+  readonly hub?: ChatHub
   readonly tail?: LogSink
   readonly chatName?: string
 }
@@ -60,11 +61,15 @@ export const roomMain = (
         }),
       )
 
-      const memory = yield* Effect.acquireRelease(
+      const memory: Memory = yield* Effect.acquireRelease(
         Effect.sync(() =>
           makeMemory({
             filename: room.database,
             embedder: localEmbedder,
+            // Memory ages in the same local beats the room lives: the life
+            // record is its clock. Read lazily - the record is reconciled
+            // later, when startLife wakes.
+            localBeat: (): number => memory.life()?.livedTicks ?? 0,
           }),
         ),
         (mind) => Effect.sync(() => mind.close()),
@@ -76,7 +81,7 @@ export const roomMain = (
         roomId: room.id,
         worldDir: room.world,
         ...(operatorNotes.length === 0 ? {} : { notes: operatorNotes }),
-        ...(runtime.bus === undefined ? {} : { bus: runtime.bus }),
+        ...(runtime.hub === undefined ? {} : { hub: runtime.hub }),
         ...(runtime.chatName === undefined ? {} : { chatName: runtime.chatName }),
       })
       yield* Effect.never

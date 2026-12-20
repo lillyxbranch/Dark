@@ -25,6 +25,10 @@ export interface EpisodeRow {
   readonly strength: number
   readonly access_count: number
   readonly last_access: string
+  /** The room's local beat this episode was written at; null before v14. */
+  readonly local_beat: number | null
+  /** The local beat it was last touched at; null before v14. */
+  readonly last_access_beat: number | null
   readonly gist: string | null
   readonly distilled_at: string | null
   readonly compressed_at: string | null
@@ -45,6 +49,10 @@ export interface NoteRow {
   readonly source_ids: string
   readonly access_count: number
   readonly last_access: string
+  /** The room's local beat this note was written at; null before v14. */
+  readonly local_beat: number | null
+  /** The local beat it was last touched at; null before v14. */
+  readonly last_access_beat: number | null
 }
 
 export interface ThreadRow {
@@ -104,6 +112,7 @@ export const toEpisode = (row: EpisodeRow): Episode => ({
   strength: row.strength,
   accessCount: row.access_count,
   lastAccess: row.last_access,
+  lastAccessBeat: row.last_access_beat,
   gist: row.gist,
   distilledAt: row.distilled_at,
   compressedAt: row.compressed_at,
@@ -117,6 +126,8 @@ export const toNote = (row: NoteRow): Note => ({
   text: row.text,
   strength: row.strength,
   accessCount: row.access_count,
+  lastAccess: row.last_access,
+  lastAccessBeat: row.last_access_beat,
   validFrom: row.valid_from,
   validTo: row.valid_to,
   archivedAt: row.archived_at,

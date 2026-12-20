@@ -9,13 +9,13 @@ import { runTick } from "../../../src/vigil/mind/tick/tick"
 import type { App, CallRecord } from "../../../src/vigil/body/computer/app"
 import { fileAmazonWorld, makeAmazonApp } from "../../../src/vigil/body/computer/apps/amazon"
 import { makeCalculatorApp } from "../../../src/vigil/body/computer/apps/calculator"
-import { makeChatApp } from "../../../src/vigil/body/computer/apps/chat"
+import { inMemoryChatLog, makeChatApp } from "../../../src/vigil/body/computer/apps/chat"
 import { inMemoryNotes, makeNotesApp } from "../../../src/vigil/body/computer/apps/notes"
 import { makeComputer } from "../../../src/vigil/body/computer/computer"
 import { makeLimits } from "../../../src/vigil/body/computer/limits"
 import { inMemoryParts, registryBody } from "../../../src/vigil/body/parts/loader"
 import { makeMemory } from "../../../src/vigil/mind/memory/store/memory"
-import { makeLoopbackBus, type LoopbackBus } from "../../../src/dark/services/chat/bus"
+import { makeChatHub, type Bus } from "../../../src/dark/services/chat/bus"
 import { fixedClock, scriptedModel } from "../../support/ports"
 import { NOW, atMoment, testMemory } from "../../support/fixtures"
 
@@ -31,7 +31,8 @@ interface Room {
   readonly ports: TickPorts
   readonly calls: CallRecord[]
   readonly notes: ReturnType<typeof inMemoryNotes>
-  readonly chat: LoopbackBus
+  readonly chat: Bus
+  readonly chatLog: ReturnType<typeof inMemoryChatLog>
   readonly ordersDir: string
 }
 
@@ -45,7 +46,13 @@ const room = (extraApps: readonly App[] = []): Room => {
 
   const calls: CallRecord[] = []
   const notes = inMemoryNotes()
-  const chat = Effect.runSync(makeLoopbackBus())
+  const chat = Effect.runSync(
+    Effect.gen(function* () {
+      const hub = yield* makeChatHub()
+      return yield* hub.join("Vigil")
+    }),
+  )
+  const chatLog = inMemoryChatLog()
   const limits = makeLimits({
     "amazon.request": { perDay: 3, cooldownBeats: 10, label: "orders" },
     "chat.send": { perDay: 10, label: "messages" },
@@ -54,7 +61,7 @@ const room = (extraApps: readonly App[] = []): Room => {
     apps: [
       makeCalculatorApp(),
       makeNotesApp({ store: notes }),
-      makeChatApp({ bus: chat, from: "Vigil", limits }),
+      makeChatApp({ bus: chat, from: "Vigil", limits, log: chatLog }),
       makeAmazonApp({
         world: fileAmazonWorld({ ordersDir, inventoryDir }),
         room: "room-07",
@@ -77,6 +84,7 @@ const room = (extraApps: readonly App[] = []): Room => {
     calls,
     notes,
     chat,
+    chatLog,
     ordersDir,
   }
 }
@@ -104,7 +112,7 @@ describe("action: the computer as Vigil's hands inside a tick", () => {
     expect(outcome.toolCalls).toBe(9)
     expect(outcome.episode?.summary).toBe("I used my hands today.")
     expect(lived.notes.get("lamp")).toBe("the lamp hums")
-    expect(lived.chat.said().map((message) => message.text)).toEqual(["hello from room-07"])
+    expect(lived.chatLog.recent().map((entry) => entry.text)).toEqual(["hello from room-07"])
     expect(lived.calls.map((record) => record.name)).toEqual([
       "computer.power",
       "computer.open",

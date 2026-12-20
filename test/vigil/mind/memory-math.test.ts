@@ -13,12 +13,19 @@ import {
   rerankScore,
   retention,
   stabilityDays,
+  wallAgeInDays,
 } from "../../../src/vigil/mind/memory/retrieval/ranking"
 
 describe("memory ranking", () => {
-  test("age is measured in days and never negative", () => {
-    expect(ageInDays("2026-12-19T00:00:00.000Z", new Date("2026-12-20T00:00:00.000Z"))).toBe(1)
-    expect(ageInDays("2026-12-21T00:00:00.000Z", new Date("2026-12-20T00:00:00.000Z"))).toBe(0)
+  test("age is measured in local days and never negative", () => {
+    expect(ageInDays(0, 48)).toBe(1)
+    expect(ageInDays(24, 48)).toBe(0.5)
+    expect(ageInDays(48, 0)).toBe(0)
+  })
+
+  test("wall age is the fallback for memories from before beats", () => {
+    expect(wallAgeInDays("2026-12-19T00:00:00.000Z", new Date("2026-12-20T00:00:00.000Z"))).toBe(1)
+    expect(wallAgeInDays("2026-12-21T00:00:00.000Z", new Date("2026-12-20T00:00:00.000Z"))).toBe(0)
   })
 
   test("recency shrinks with age", () => {

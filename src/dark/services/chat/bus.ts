@@ -1,12 +1,13 @@
 import { Effect, Queue, Stream } from "effect"
 
-/** How many messages may wait on the bus before the sender has to wait too. */
+/** How many messages one room may fall behind before its own copies start dropping. */
 export const BUS_CAPACITY = 64
 
 /**
  * One message on the bus, as JSON: who said it and what they said.
  *
- * Identity is the sender's name - there is no other id on the wire.
+ * `from` is bound by the hub when the room joins - a sender never supplies it,
+ * so it cannot be spoofed.
  */
 export interface BusMessage {
   readonly from: string
@@ -14,43 +15,61 @@ export interface BusMessage {
 }
 
 /**
- * The bus seam: the chat's Sense/Actuator pair in one transport-agnostic
- * interface.
- *
- * `incoming` is the sense side - everything said on the bus, in order;
- * `send` is the actuator side - saying something. In v0.1 the transport loops
- * back inside one room; a shared chat server can implement this same interface
- * later so many rooms talk without either side changing.
+ * One room's line on the hub: what other rooms said arrives on `incoming`,
+ * and `send` says something as this room.
  */
 export interface Bus {
   readonly incoming: Stream.Stream<BusMessage>
-  readonly send: (message: BusMessage) => Effect.Effect<void>
+  readonly send: (text: string) => Effect.Effect<void>
 }
 
-/** A bus that keeps what was said, so the room (and a test) can read it back. */
-export interface LoopbackBus extends Bus {
-  /** Every message said on the bus, in order. */
-  readonly said: () => readonly BusMessage[]
+/** A copy the hub had to drop because one room's queue was full. */
+export interface DroppedMessage {
+  readonly to: string
+  readonly message: BusMessage
+}
+
+export interface ChatHubOptions {
+  /** Messages each room's own queue holds; defaults to `BUS_CAPACITY`. */
+  readonly capacity?: number
+  /** Called for every copy dropped from a room that fell behind. */
+  readonly onDrop?: (dropped: DroppedMessage) => void
 }
 
 /**
- * The v0.1 transport: what is said in this room is heard in this room.
+ * The world's chat: rooms join by name and every message is offered to every
+ * other room through that room's own bounded queue.
  *
- * It is a bounded queue, not a pub/sub: what was said before anyone listened
- * is still waiting, and a full bus makes the sender wait instead of dropping a
- * message. Swapping in another transport (a shared chat server) changes only
- * this implementation, never the sense or the actuator.
+ * A room that is slow, or whose chat app is off, only ever drops its own
+ * copies - it can never consume or block another room's, and a sender never
+ * waits on anyone.
  */
-export const makeLoopbackBus = (capacity: number = BUS_CAPACITY): Effect.Effect<LoopbackBus> =>
-  Effect.gen(function* () {
-    const messages = yield* Queue.bounded<BusMessage>(capacity)
-    const said: BusMessage[] = []
+export interface ChatHub {
+  readonly join: (name: string) => Effect.Effect<Bus>
+}
+
+export const makeChatHub = (options: ChatHubOptions = {}): Effect.Effect<ChatHub> =>
+  Effect.sync(() => {
+    const capacity = options.capacity ?? BUS_CAPACITY
+    const lines = new Map<string, Queue.Queue<BusMessage>>()
+
     return {
-      incoming: Stream.fromQueue(messages),
-      send: (message) =>
-        Effect.sync(() => {
-          said.push(message)
-        }).pipe(Effect.andThen(Queue.offer(messages, message)), Effect.asVoid),
-      said: () => said,
+      join: (name) =>
+        Effect.gen(function* () {
+          const messages = yield* Queue.dropping<BusMessage>(capacity)
+          lines.set(name, messages)
+          return {
+            incoming: Stream.fromQueue(messages),
+            send: (text) =>
+              Effect.gen(function* () {
+                const message: BusMessage = { from: name, text }
+                for (const [other, line] of lines) {
+                  if (other === name) continue
+                  const kept = yield* Queue.offer(line, message)
+                  if (!kept) options.onDrop?.({ to: other, message })
+                }
+              }),
+          }
+        }),
     }
   })
