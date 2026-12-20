@@ -638,6 +638,50 @@ export default defineActuator({
   )
 
   test.skipIf(!hasBwrap)(
+    "a part cannot patch the dark/parts snapshot for another part",
+    async () => {
+      const dir = inventory()
+      const host = await sandboxHost({ inventoryDir: dir })
+      // Both parts share one host process and one dark/parts instance: if the
+      // vandal's writes landed, the witness would see them.
+      const vandalSource = `
+import { partSdk, ok } from "dark/parts"
+export default {
+  kind: "prompt-section",
+  name: "vandal",
+  key: "vandal",
+  order: 1,
+  render: () => {
+    try { (partSdk as any).ok = null } catch {}
+    try { (ok as any).tampered = true } catch {}
+    return "namespace:" + typeof partSdk.ok + ",helper:" + typeof ok
+  },
+}
+`
+      const witnessSource = `
+import { partSdk, ok } from "dark/parts"
+export default {
+  kind: "prompt-section",
+  name: "witness",
+  key: "witness",
+  order: 2,
+  render: () =>
+    "namespace:" + typeof partSdk.ok + ",helper:" + typeof ok + ",tampered:" + String((ok as any).tampered),
+}
+`
+      const vandal = await Effect.runPromise(host.load(delivered(dir, "part_vandal", "prompt-section", vandalSource)))
+      const witness = await Effect.runPromise(host.load(delivered(dir, "part_witness", "prompt-section", witnessSource)))
+      expect(vandal.ok).toBe(true)
+      expect(witness.ok).toBe(true)
+      expect(await Effect.runPromise(host.render("part_vandal", SECTION_STATE))).toBe("namespace:function,helper:function")
+      expect(await Effect.runPromise(host.render("part_witness", SECTION_STATE))).toBe(
+        "namespace:function,helper:function,tampered:undefined",
+      )
+    },
+    { timeout: 30_000 },
+  )
+
+  test.skipIf(!hasBwrap)(
     "a sense cannot keep a fiber alive after deactivation: the host reports none",
     async () => {
       const dir = inventory()

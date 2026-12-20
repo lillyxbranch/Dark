@@ -17,6 +17,7 @@ import {
   type HostToolCallParams,
 } from "./host-protocol"
 import { capPartOutput, type Part } from "./loader"
+import { partSdk } from "./sdk"
 import { fdChannel, makeRpcPeer, RPC_ERRORS, type RpcPeer } from "./rpc"
 import { validatePartShape } from "./validate"
 
@@ -133,9 +134,18 @@ export const runHostWorker = async (options: HostWorkerOptions): Promise<void> =
     join(darkPackage, "package.json"),
     JSON.stringify({ name: "dark", type: "module", exports: { "./parts": "./parts.ts" } }),
   )
+  // A live `export *` would republish the SDK's bindings; instead every binding
+  // here is the host's deeply frozen snapshot. A module namespace cannot itself
+  // be frozen, so the snapshot object is what a part holds as "the SDK".
+  const sdkUrl = pathToFileURL(join(repoRoot, "src", "vigil", "body", "parts", "sdk.ts")).href
   writeFileSync(
     join(darkPackage, "parts.ts"),
-    `export * from ${JSON.stringify(pathToFileURL(join(repoRoot, "src", "vigil", "body", "parts", "sdk.ts")).href)}\n`,
+    [
+      `import { partSdk as snapshot } from ${JSON.stringify(sdkUrl)}`,
+      `export { snapshot as partSdk }`,
+      `export const { ${Object.keys(partSdk).join(", ")} } = snapshot`,
+      "",
+    ].join("\n"),
   )
 
   const entries = new Map<string, HostedEntry>()

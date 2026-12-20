@@ -277,6 +277,11 @@ export interface MemoryOptions {
   readonly embed?: (text: string) => readonly number[]
   /** Named embedder descriptor; when provided, takes precedence over `embed`. */
   readonly embedder?: Embedder
+  /**
+   * A stored row that cannot be read is reported here and read as empty:
+   * damage is logged, never thrown at the caller.
+   */
+  readonly onCorrupt?: (id: MemoryId, raw: string) => void
 }
 
 /** A current note's stored vector, read where it lives: what semantic work compares. */
