@@ -1,6 +1,6 @@
 import { Effect } from "effect"
 import type { LinkJudgment, NotePairToJudge } from "../subconscious"
-import type { Link, Memory, Note } from "../memory/store/memory"
+import type { Link, MaintenanceReport, Memory, Note } from "../memory/store/memory"
 import { termsOf } from "../../../shared/text"
 import type { SleepModel } from "./model"
 
@@ -127,6 +127,19 @@ export interface NightlyReport {
     readonly source: "snap" | "heuristic"
   }
 }
+
+/** How long consumed inbox rows and chat lines are kept before the sweep. */
+export const RETENTION_DAYS = 30
+
+const DAY_MS = 24 * 60 * 60 * 1_000
+
+/**
+ * The housekeeping pass that follows consolidation: forget what is older than
+ * the retention window, shed embeddings recall can no longer reach, finish the
+ * archive move, and checkpoint and vacuum the file so it stays bounded.
+ */
+export const sweep = (memory: Memory, at: Date): MaintenanceReport =>
+  memory.maintain(new Date(at.getTime() - RETENTION_DAYS * DAY_MS).toISOString())
 
 /**
  * The nightly consolidation: write up every day that lived since its page was
