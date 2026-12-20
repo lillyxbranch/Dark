@@ -296,6 +296,9 @@ let sdkPluginRegistered = false
 export const registerPartsSdkPlugin = (): void => {
   if (sdkPluginRegistered) return
   sdkPluginRegistered = true
+  // A part sees a frozen copy of the namespace: it can neither replace a
+  // constructor for itself nor patch one for another part.
+  const frozenSdk = Object.freeze({ ...partsSdk })
   Bun.plugin({
     name: "dark-parts-sdk",
     setup(build) {
@@ -304,7 +307,7 @@ export const registerPartsSdkPlugin = (): void => {
         namespace: "dark-sdk",
       }))
       build.onLoad({ filter: /^dark\/parts$/, namespace: "dark-sdk" }, () => ({
-        exports: partsSdk,
+        exports: frozenSdk,
         loader: "object",
       }))
     },

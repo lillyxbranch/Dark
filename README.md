@@ -54,6 +54,20 @@ bun run typecheck
 `bun run dark` starts the world as a single Bun process running Amazon and all configured
 rooms as concurrent supervised Effect fibers sharing a live `ChatBus`.
 
+### Embedding model
+
+A room embeds with a local ONNX encoder (BGE-small by default) when its files are present,
+and falls back to the deterministic n-gram hasher otherwise. The model is large and licensed
+separately, so it is never committed:
+
+```sh
+bun run embedding:fetch
+```
+
+`DARK_EMBEDDING_MODEL_DIR` overrides where the model lives (default
+`data/models/bge-small-en-v1.5`, holding `model.onnx` and `vocab.txt`). The ONNX integration
+test skips cleanly when the model is absent.
+
 | Flag | Environment | Default | Meaning |
 |---|---|---|---|
 | `--world <dir>` | `DARK_WORLD_DIR` | `world` | world directory |

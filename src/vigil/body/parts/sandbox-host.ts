@@ -204,6 +204,9 @@ class SandboxedHost implements PartHost {
   readonly render = (partId: string, state: PromptSectionState): Effect.Effect<string> =>
     Effect.promise(() => this.renderSection(partId, state))
 
+  readonly running = (): readonly string[] =>
+    [...this.entries.values()].filter((entry) => entry.senseStarted).map((entry) => entry.partId)
+
   readonly close: Effect.Effect<void> = Effect.promise(() =>
     this.exclusive(async () => {
       this.closed = true
@@ -268,6 +271,7 @@ class SandboxedHost implements PartHost {
     const entry = this.entries.get(partId)
     if (entry !== undefined) entry.emit = null
     this.entries.delete(partId)
+    if (entry?.senseStarted === true) this.log({ event: "host.sense.stopped", partId })
     const session = this.session
     if (session === null || session.proc.exitCode !== null) return
     try {
@@ -369,6 +373,7 @@ class SandboxedHost implements PartHost {
         return
       }
       entry.senseStarted = true
+      self.log({ event: "host.sense.started", partId })
       yield* Effect.addFinalizer(() =>
         Effect.sync(() => {
           entry.senseStarted = false
@@ -393,6 +398,9 @@ class SandboxedHost implements PartHost {
       return false
     }
     try {
+      // The host answers once the start has yielded (or refused): a start that
+      // never yields blocks the answer and Dark's deadline kills the host.
+      // Whether a sense is really running is reported by `running()`, not here.
       await this.request(session, partId, HOST_METHODS.senseStart, { partId }, this.callTimeoutMs)
       return true
     } catch (cause) {

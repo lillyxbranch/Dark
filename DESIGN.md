@@ -26,7 +26,7 @@
   - **SubQ Savant** (`subq-savant-1.4`) on `POST https://api.subq.ai/v1/chat/completions` for conscious ticks, autonomic post-tick filing, sleep consolidation, and Amazon single-file part generation.
   - **SubQ Snap** (`subq-snap-1.3`) on `POST https://api.subq.ai/v1/systemone` for subconscious decisions (`noul` / `choice` / `score`): salience, importance, valence, effort, pacing, focus matching, link scoring, self-drift, and Amazon admissibility.
   - API key from `SUBQ_API_KEY_ALT`; endpoint and model IDs are code constants.
-- **Storage:** `bun:sqlite` (WAL, FTS5, pluggable embedder defaulting to local deterministic FNV-1a n-gram vectors).
+- **Storage:** `bun:sqlite` (WAL, FTS5, pluggable embedder: the local ONNX encoder when its model is present, else deterministic FNV-1a n-gram vectors).
 - **Observability:** Structured JSONL logs + prefixed terminal tail (`[dark]`, `[amazon]`, `[room-01]`) on stderr. No TUI.
 
 ---

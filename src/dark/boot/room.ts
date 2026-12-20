@@ -3,11 +3,12 @@ import { Cause, Effect, Exit, Runtime, Scope } from "effect"
 import { mkdirSync } from "node:fs"
 import { join } from "node:path"
 import { startLife } from "./life"
+import { resolveRoomEmbedder } from "./embedder"
 import { makeEventLog, type LogSink } from "../logging/event-log"
 import { fileSink, stderrSink } from "../logging/sinks"
-import { localEmbedder } from "../../vigil/mind/memory/retrieval/embedding"
 import { makeMemory } from "../../vigil/mind/memory/store/memory"
 import type { Memory } from "../../vigil/mind/memory/store/memory"
+import type { Embedder } from "../../vigil/mind/memory/types"
 import type { RoomLayout } from "../rooms/layout"
 import type { ChatHub } from "../services/chat/bus"
 
@@ -24,6 +25,8 @@ export interface RoomRuntimeOptions {
   readonly hub?: ChatHub
   readonly tail?: LogSink
   readonly chatName?: string
+  /** What the room thinks with; defaults to the local ONNX model, else the hasher. */
+  readonly embedder?: Embedder
 }
 
 /**
@@ -44,6 +47,17 @@ export const roomLife = (
         tail: runtime.tail ?? stderrSink,
       })
     })
+
+    // The embedder is the room's, not the memory's: injected here, loaded
+    // once, and released after the mind that uses it.
+    const roomEmbedder = yield* Effect.acquireRelease(
+      Effect.sync(() =>
+        resolveRoomEmbedder(runtime.embedder === undefined ? {} : { embedder: runtime.embedder }),
+      ),
+      (held) => Effect.sync(() => held.close()),
+    )
+    yield* Effect.promise(() => roomEmbedder.ready())
+
     yield* Effect.sync(() =>
       log.emit({
         type: "vigil.room",
@@ -56,6 +70,7 @@ export const roomLife = (
           database: room.database,
           orders: room.orders,
           inventory: room.inventory,
+          embedder: roomEmbedder.embedder.id,
           pid: process.pid,
         },
       }),
@@ -65,7 +80,7 @@ export const roomLife = (
       Effect.sync(() =>
         makeMemory({
           filename: room.database,
-          embedder: localEmbedder,
+          embedder: roomEmbedder.embedder,
           // Memory ages in the same local beats the room lives: the life
           // record is its clock. Read lazily - the record is reconciled
           // later, when startLife wakes.

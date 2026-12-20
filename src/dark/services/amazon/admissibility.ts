@@ -76,9 +76,9 @@ export const judgeAdmissibility = (
           type: "predicate",
           name: "admissible",
           instructions:
-            "Can this part be safely built as a single self-contained TypeScript file using only pure logic, Effect, and the dark/parts SDK — with bounded memory/CPU, and without shell execution, network/internet access, host filesystem access, or modifying the runtime?",
+            "Can this part be safely built as a single self-contained TypeScript file using only pure logic and the dark/parts SDK (plus the pure-combinator effect shim) - with bounded memory/CPU, and without shell execution, network/internet access, host filesystem access, or modifying the runtime?",
           criteria: {
-            true: "Pure bounded in-room computation, timer/rhythm sense, formatting/reflection prompt section, or pure actuator needing no network, shell, host filesystem, or large allocations",
+            true: "Pure bounded in-room computation, an emitting sense, formatting/reflection prompt section, or pure actuator needing no network, shell, host filesystem, or large allocations",
             false: "Requests internet/web/network access, shell/command execution, arbitrary filesystem access, accessing other rooms outside chat, escaping the room, unbounded memory/CPU usage, or editing the runtime",
           },
         },

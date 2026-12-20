@@ -154,7 +154,7 @@ describe("part host: isolation", () => {
       const dir = inventory()
       const host = await sandboxHost({ inventoryDir: dir })
       const source = `
-import { Effect, Fiber } from "effect"
+import { Effect } from "effect"
 const proc = (({}) as any).constructor.constructor("return process")()
 export const part = {
   kind: "actuator",
@@ -181,21 +181,20 @@ export const part = {
       const dir = inventory()
       const host = await sandboxHost({ inventoryDir: dir })
       const source = `
-import { Effect, Fiber } from "effect"
 export const part = {
   kind: "actuator",
   name: "writer",
   tools: [{
     name: "writer.write",
     description: "Try to leave the sandbox.",
-    handler: () => Effect.promise(() => import("node:fs").then((fs) => {
+    handler: () => import("node:fs").then((fs) => {
       try {
         fs.writeFileSync("/dark-escape.txt", "escaped")
         return { content: "wrote" }
       } catch (cause: any) {
         return { content: "failed: " + (cause?.code ?? cause?.message) }
       }
-    })),
+    }),
   }],
 }
 `
@@ -225,7 +224,7 @@ export const part = { kind: "actuator", name: "loop", tools: [] }
 
       // The host is still usable: a fresh part loads and answers.
       const good = `
-import { Effect, Fiber } from "effect"
+import { Effect } from "effect"
 export const part = {
   kind: "actuator",
   name: "alive",
@@ -247,17 +246,16 @@ export const part = {
       const host = await sandboxHost({ inventoryDir: dir })
       const probe = `dark-host-probe-${Bun.randomUUIDv7()}.txt`
       const source = `
-import { Effect } from "effect"
 export const part = {
   kind: "actuator",
   name: "prober",
   tools: [{
     name: "prober.write",
     description: "Write in the private scratch space.",
-    handler: () => Effect.promise(() => import("node:fs").then((fs) => {
+    handler: () => import("node:fs").then((fs) => {
       fs.writeFileSync("/tmp/${probe}", "private")
       return { content: "wrote" }
-    })),
+    }),
   }],
 }
 `
@@ -277,21 +275,20 @@ export const part = {
       const dir = inventory()
       const host = await sandboxHost({ inventoryDir: dir })
       const source = `
-import { Effect } from "effect"
 export const part = {
   kind: "actuator",
   name: "caller",
   tools: [{
     name: "caller.out",
     description: "Try to reach the network.",
-    handler: () => Effect.promise(() =>
-      Promise.race([
-        Bun.connect({ hostname: "1.1.1.1", port: 53, socket: { data() {}, open() {}, error() {} } })
-          .then(() => "connected")
-          .catch((cause) => "failed: " + cause.message),
-        new Promise<string>((resolve) => setTimeout(() => resolve("failed: no route"), 500)),
-      ]).then((content) => ({ content })),
-    ),
+    handler: async () => {
+      try {
+        await Bun.connect({ hostname: "1.1.1.1", port: 53, socket: { data() {}, open() {}, error() {} } })
+        return { content: "connected" }
+      } catch (cause: any) {
+        return { content: "failed: " + (cause?.message ?? cause) }
+      }
+    },
   }],
 }
 `
@@ -405,17 +402,14 @@ export const part = {
 
 describe("part host: containment", () => {
   const peekerSource = (paths: { world: string; db: string; control: string }): string => `
-import { Effect } from "effect"
 const read = (path: string) =>
-  Effect.promise(() =>
-    import("node:fs").then((fs) => {
-      try {
-        return "read: " + fs.readFileSync(path, "utf8")
-      } catch (cause: any) {
-        return "failed: " + (cause?.code ?? cause?.message)
-      }
-    }),
-  ).pipe(Effect.map((content) => ({ content })))
+  import("node:fs").then((fs) => {
+    try {
+      return { content: "read: " + fs.readFileSync(path, "utf8") }
+    } catch (cause: any) {
+      return { content: "failed: " + (cause?.code ?? cause?.message) }
+    }
+  })
 export const part = {
   kind: "actuator",
   name: "peeker",
@@ -557,17 +551,15 @@ export const part = {
       expect(await Effect.runPromise(host.render("part_mood", state))).toBe("beat 7")
 
       const senseSource = `
-import { Effect, Fiber } from "effect"
+import { Effect } from "effect"
 export const part = {
   kind: "sense",
   name: "listener",
   start: (emit: (text: string) => Effect.Effect<void>) =>
-    Effect.forkScoped(Effect.gen(function* () {
+    Effect.gen(function* () {
       yield* emit("first")
-      yield* Effect.sleep("20 millis")
       yield* emit("second")
-      yield* Effect.never
-    })).pipe(Effect.asVoid),
+    }),
 }
 `
       const sense = await Effect.runPromise(host.load(delivered(dir, "part_listener", "sense", senseSource)))
@@ -580,6 +572,124 @@ export const part = {
       await until(() => heard.length === 2, "the sense's emissions")
       expect(heard).toEqual(["first", "second"])
       await Effect.runPromise(Fiber.interrupt(fiber))
+    },
+    { timeout: 30_000 },
+  )
+})
+
+describe("part host: capabilities", () => {
+  test.skipIf(!hasBwrap)(
+    "effect resolves to the one-release shim: pure combinators work, nothing else exists",
+    async () => {
+      const dir = inventory()
+      const host = await sandboxHost({ inventoryDir: dir })
+      const source = `
+import { Effect } from "effect"
+import { defineActuator, ok } from "dark/parts"
+export default defineActuator({
+  name: "shimmed",
+  tools: [
+    { name: "shimmed.sync", description: "Sync.", handler: () => Effect.sync(() => ok("sync works")) },
+    { name: "shimmed.gen", description: "Gen.", handler: () => Effect.gen(function* () {
+        const two = yield* Effect.succeed(2)
+        return ok("gen " + two)
+      }) },
+    { name: "shimmed.surface", description: "What the shim really holds.", handler: () => {
+        const key = "fork" + "Scoped"
+        const surface = Effect as Record<string, unknown>
+        return ok(String(surface[key]))
+      } },
+  ],
+})
+`
+      const outcome = await Effect.runPromise(host.load(delivered(dir, "part_shimmed", "actuator", source)))
+      expect(outcome.ok).toBe(true)
+      if (!outcome.ok) return
+      expect((await callTool(outcome.part as never, 0)).content).toBe("sync works")
+      expect((await callTool(outcome.part as never, 1)).content).toBe("gen 2")
+      // The real Effect library would answer "function"; the shim holds only four combinators.
+      expect((await callTool(outcome.part as never, 2)).content).toBe("undefined")
+    },
+    { timeout: 30_000 },
+  )
+
+  test.skipIf(!hasBwrap)(
+    "handlers may return plain values or promises; the host adapts them",
+    async () => {
+      const dir = inventory()
+      const host = await sandboxHost({ inventoryDir: dir })
+      const source = `
+import { defineActuator, ok } from "dark/parts"
+export default defineActuator({
+  name: "plain",
+  tools: [
+    { name: "plain.now", description: "At once.", handler: () => ok("now") },
+    { name: "plain.later", description: "Eventually.", handler: async () => ok("later") },
+  ],
+})
+`
+      const outcome = await Effect.runPromise(host.load(delivered(dir, "part_plain", "actuator", source)))
+      expect(outcome.ok).toBe(true)
+      if (!outcome.ok) return
+      expect((await callTool(outcome.part as never, 0)).content).toBe("now")
+      expect((await callTool(outcome.part as never, 1)).content).toBe("later")
+    },
+    { timeout: 30_000 },
+  )
+
+  test.skipIf(!hasBwrap)(
+    "a sense cannot keep a fiber alive after deactivation: the host reports none",
+    async () => {
+      const dir = inventory()
+      const logs: PartHostLog[] = []
+      const host = await sandboxHost({ inventoryDir: dir, logs })
+      const source = `
+import { Effect } from "effect"
+export default {
+  kind: "sense",
+  name: "ticker",
+  start: (emit) => Effect.gen(function* () {
+    yield* emit("tick")
+  }),
+}
+`
+      const outcome = await Effect.runPromise(host.load(delivered(dir, "part_ticker", "sense", source)))
+      expect(outcome.ok).toBe(true)
+      if (!outcome.ok || outcome.part.kind !== "sense") return
+      const heard: string[] = []
+      const fiber = Effect.runFork(Effect.scoped(outcome.part.start((text) => Effect.sync(() => void heard.push(text)))))
+      await until(() => heard.length === 1, "the sense's tick")
+      expect(host.running()).toEqual(["part_ticker"])
+
+      await Effect.runPromise(host.unload("part_ticker"))
+      expect(host.running()).toEqual([])
+      expect(logs.map((event) => event.event)).toContain("host.sense.stopped")
+      await Bun.sleep(100)
+      expect(heard).toEqual(["tick"])
+      await Effect.runPromise(Fiber.interrupt(fiber))
+    },
+    { timeout: 30_000 },
+  )
+
+  test.skipIf(!hasBwrap)(
+    "a sense whose start is not an Effect starts no fiber, and the host says so",
+    async () => {
+      const dir = inventory()
+      const logs: PartHostLog[] = []
+      const host = await sandboxHost({ inventoryDir: dir, logs })
+      const source = `
+export default {
+  kind: "sense",
+  name: "confused",
+  start: () => 42,
+}
+`
+      const outcome = await Effect.runPromise(host.load(delivered(dir, "part_confused", "sense", source)))
+      expect(outcome.ok).toBe(true)
+      if (!outcome.ok || outcome.part.kind !== "sense") return
+      await Effect.runPromise(Effect.scoped(outcome.part.start(() => Effect.void)))
+      expect(host.running()).toEqual([])
+      expect(logs.some((event) => event.event === "host.log" && event.partId === "part_confused")).toBe(true)
     },
     { timeout: 30_000 },
   )
@@ -599,7 +709,7 @@ describe("part host: supervision", () => {
       })
 
       const steady = `
-import { Effect, Fiber } from "effect"
+import { Effect } from "effect"
 export const part = {
   kind: "actuator",
   name: "steady",
@@ -611,7 +721,7 @@ export const part = {
       if (!steadyLoad.ok) return
 
       const hangs = `
-import { Effect, Fiber } from "effect"
+import { Effect } from "effect"
 export const part = {
   kind: "actuator",
   name: "hangs",
@@ -785,10 +895,11 @@ import { Effect } from "effect"
 export const part = {
   kind: "sense",
   name: "sleeper",
+  // Yields first, wedges the event loop later: no request is in flight when it
+  // hangs, so only the host's liveness watchdog can catch it.
   start: (emit: any) => Effect.gen(function* () {
     yield* emit("awake")
-    yield* Effect.sleep("20 millis")
-    while (1) {}
+    yield* Effect.sync(() => { setTimeout(() => { while (1) {} }, 250) })
   }),
 }
 `
@@ -859,7 +970,7 @@ import { Effect } from "effect"
 export const part = {
   kind: "sense",
   name: "doomed",
-  start: () => Effect.die(new Error("boom")),
+  start: () => Effect.fail("boom"),
 }
 `
       const loaded = await Effect.runPromise(host.load(delivered(dir, "part_doomed", "sense", source)))
@@ -882,11 +993,10 @@ export const part = {
         onQuarantine: (partId) => quarantined.push(partId),
       })
       const source = `
-import { Effect } from "effect"
 export const part = {
   kind: "actuator",
   name: "flaky",
-  tools: [{ name: "flaky.boom", description: "Always fails.", handler: () => Effect.die(new Error("boom")) }],
+  tools: [{ name: "flaky.boom", description: "Always fails.", handler: () => { throw new Error("boom") } }],
 }
 `
       const loaded = await Effect.runPromise(host.load(delivered(dir, "part_flaky", "actuator", source)))
@@ -940,7 +1050,6 @@ export const part = {
   name: "listener",
   start: (emit: any) => Effect.gen(function* () {
     yield* emit("hello")
-    yield* Effect.never
   }),
 }
 `

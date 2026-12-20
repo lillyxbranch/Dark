@@ -1,9 +1,10 @@
 import { Cause, Effect, Exit, Fiber, Scope } from "effect"
-import { mkdirSync, mkdtempSync, rmSync, symlinkSync, unlinkSync, writeFileSync } from "node:fs"
+import { mkdirSync, mkdtempSync, rmSync, unlinkSync, writeFileSync } from "node:fs"
 import { tmpdir } from "node:os"
 import { join } from "node:path"
 import { pathToFileURL } from "node:url"
 import type { ToolDefinition, ToolResult } from "../computer/app"
+import { settlePartResult } from "./adapt"
 import {
   HOST_METHODS,
   HOST_NOTICES,
@@ -36,7 +37,7 @@ export interface HostWorkerOptions {
   readonly writeFd: number
   /** Where modules are evaluated; defaults under the system temp dir (a private tmpfs in production). */
   readonly scratchDir?: string
-  /** The repository root whose node_modules parts may import `effect` from. */
+  /** The repository root holding the part SDK and the effect compatibility shim. */
   readonly repoRoot?: string
 }
 
@@ -112,15 +113,20 @@ export const runHostWorker = async (options: HostWorkerOptions): Promise<void> =
   mkdirSync(partsDir, { recursive: true })
   const repoRoot = options.repoRoot ?? defaultRepoRoot
   // Part files live beside a node_modules that offers exactly what a part may
-  // import: `effect` (linked from the repo) and `dark/parts` (the safe SDK).
-  // Nothing of the host's own module graph is reachable from there.
+  // import: `effect` (the one-release shim, never the library) and `dark/parts`
+  // (the safe SDK). Nothing of the host's own module graph is reachable there.
   const modulesDir = join(root, "node_modules")
   mkdirSync(modulesDir, { recursive: true })
-  try {
-    symlinkSync(join(repoRoot, "node_modules", "effect"), join(modulesDir, "effect"), "dir")
-  } catch {
-    // already linked
-  }
+  const effectPackage = join(modulesDir, "effect")
+  mkdirSync(effectPackage, { recursive: true })
+  writeFileSync(
+    join(effectPackage, "package.json"),
+    JSON.stringify({ name: "effect", type: "module", exports: { ".": "./index.ts" } }),
+  )
+  writeFileSync(
+    join(effectPackage, "index.ts"),
+    `export * from ${JSON.stringify(pathToFileURL(join(repoRoot, "src", "vigil", "body", "parts", "effect-shim.ts")).href)}\n`,
+  )
   const darkPackage = join(modulesDir, "dark")
   mkdirSync(darkPackage, { recursive: true })
   writeFileSync(
@@ -145,6 +151,7 @@ export const runHostWorker = async (options: HostWorkerOptions): Promise<void> =
     entry.sense = null
     await Effect.runPromise(Fiber.interrupt(running.fiber))
     await Effect.runPromise(Scope.close(running.scope, Exit.void))
+    log("info", `sense stopped`, entry.part.name)
   }
 
   const startSense = async (partId: string, entry: HostedEntry): Promise<void> => {
@@ -155,13 +162,19 @@ export const runHostWorker = async (options: HostWorkerOptions): Promise<void> =
       await stopSense(entry)
     }
     const sense = entry.part
-    // The sense owns a scope for as long as it runs: a `forkScoped` inside it
-    // must outlive the start call, exactly as it does in Dark.
+    const started = sense.start((text) =>
+      Effect.sync(() => notice(HOST_NOTICES.senseEmit, { partId, text: capPartOutput(text) })),
+    )
+    if (!Effect.isEffect(started)) {
+      // No fiber, no lie: the sense is refused instead of reported running.
+      log("error", `sense did not start: its start returned no Effect`, partId)
+      throw Object.assign(new Error("the sense did not start"), { rpcCode: RPC_ERRORS.refused })
+    }
+    // The sense owns a scope for as long as it runs: anything it acquires
+    // scoped is released when the host stops it, and nothing outlives that.
     const scope = Effect.runSync(Scope.make())
     const fiber = Effect.runFork(
-      sense.start((text) =>
-        Effect.sync(() => notice(HOST_NOTICES.senseEmit, { partId, text: capPartOutput(text) })),
-      ).pipe(
+      started.pipe(
         Scope.provide(scope),
         Effect.catchCause((cause) =>
           Effect.sync(() => {
@@ -173,6 +186,7 @@ export const runHostWorker = async (options: HostWorkerOptions): Promise<void> =
       ),
     )
     entry.sense = { fiber, scope }
+    log("info", `sense started`, partId)
     // Answer only once the start has yielded: completed, or suspended. This is
     // what makes a `while (1)` in a sense preemptible - it blocks the answer,
     // and Dark kills the host on the missed deadline. A real sense that runs
@@ -253,7 +267,9 @@ export const runHostWorker = async (options: HostWorkerOptions): Promise<void> =
         const params = raw as HostToolCallParams
         const tool = entries.get(params.partId)?.tools.get(params.toolName)
         if (tool === undefined) throw new Error(`no tool ${params.toolName} on ${params.partId}`)
-        return await Effect.runPromise(tool.handler(params.input, { at: params.at }))
+        // A part handler may return a ToolResult, a promise of one, or an Effect;
+        // the host is where all three become one answer.
+        return await settlePartResult(tool.handler(params.input, { at: params.at }))
       }
       case HOST_METHODS.sectionRender: {
         const params = raw as HostSectionRenderParams

@@ -9,6 +9,7 @@ import {
   parseMemoryId,
   toDayPage,
   toEpisode,
+  toFtsFallbackQuery,
   toFtsQuery,
   toNote,
   toThread,
@@ -20,7 +21,7 @@ import { clamp } from "../../../../shared/text"
 import type { Memory, MemoryOptions } from "../types"
 
 export * from "../types"
-export { parseMemoryId, toFtsQuery }
+export { parseMemoryId, toFtsFallbackQuery, toFtsQuery }
 
 /**
  * How much one touch counts toward strength, from the local beats since the

@@ -1,5 +1,5 @@
 import { afterEach, describe, expect, test } from "bun:test"
-import { Effect } from "effect"
+import { Effect, Exit, Scope } from "effect"
 import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs"
 import { tmpdir } from "node:os"
 import { join } from "node:path"
@@ -23,6 +23,9 @@ import {
   type SensePart,
 } from "../../../src/vigil/body/parts/loader"
 import { inProcessHost } from "../../../src/vigil/body/parts/host"
+import { Effect as ShimEffect } from "../../../src/vigil/body/parts/effect-shim"
+import * as partsSdk from "../../../src/vigil/body/parts/sdk"
+import { PART_SDK_EXPORTS } from "../../../src/vigil/body/parts/sandbox"
 import { makeMemory } from "../../../src/vigil/mind/memory/store/memory"
 import { ADVERSARIAL_PART_SOURCES, VALID_PART_CORPUS } from "./parts-corpus"
 
@@ -42,7 +45,7 @@ const scratch = (): string => {
 describe("parts: single-file sandbox & resource limits", () => {
   const at = "/world/rooms/room-01/inventory/part_eye/index.ts"
 
-  test("only dark/parts and effect are allowed; relative imports are refused (single-file rule)", () => {
+  test("dark/parts is allowed, effect only through its one-release shim, and relative imports are refused (single-file rule)", () => {
     expect(checkPartImports(`import { Effect } from "effect"`, at).ok).toBe(true)
     expect(checkPartImports(`import type { Part } from "dark/parts"`, at).ok).toBe(true)
     expect(checkPartImports(`import { helper } from "./helper"`, at).ok).toBe(false)
@@ -214,6 +217,72 @@ describe("parts: the AST sandbox", () => {
   })
 })
 
+describe("parts: the capability-only SDK", () => {
+  test("fiber and runtime capabilities are refused wherever they are named", () => {
+    const refused: readonly { source: string; reason: string }[] = [
+      { source: `import { forkDaemon } from "effect"`, reason: "forkDaemon" },
+      { source: `import { forkScoped } from "effect"`, reason: "forkScoped" },
+      { source: `import { Runtime } from "effect"`, reason: "Runtime" },
+      { source: `import { Effect } from "effect"\nexport const x = Effect.forkDaemon`, reason: "forkDaemon" },
+      { source: `import { Effect } from "effect"\nexport const x = Effect.runFork`, reason: "runFork" },
+      { source: `import { Effect } from "effect"\nexport const { forkScoped } = Effect`, reason: "forkScoped" },
+      { source: `import * as E from "effect"\nexport const x = E.forkScoped`, reason: "forkScoped" },
+    ]
+    for (const { source, reason } of refused) {
+      const check = checkPartSource(source)
+      expect(`${reason}: ${check.ok ? "accepted" : check.reason}`).toContain(`${reason}:`)
+      expect(check.ok).toBe(false)
+      expect(check.reason).toContain(reason)
+    }
+  })
+
+  test("effect is the one-release shim, not the library", () => {
+    expect(checkPartSource(`import { Effect } from "effect"\nexport const x = Effect.sync(() => 1)`).ok).toBe(true)
+    for (const source of [
+      `import { Schedule } from "effect"`,
+      `import { Fiber } from "effect"`,
+      `import { Effect, Fiber } from "effect"`,
+      `import * as Effect from "effect"`,
+      `import Effect from "effect"`,
+      `export * from "effect"`,
+    ]) {
+      expect(`${source}: ${checkPartSource(source).ok}`).toBe(`${source}: false`)
+    }
+  })
+
+  test("dark/parts exports only the declared constructors and helpers", () => {
+    expect(checkPartSource(`import { defineActuator, ok } from "dark/parts"`).ok).toBe(true)
+    expect(checkPartSource(`import { Effect } from "dark/parts"`).ok).toBe(false)
+    expect(checkPartSource(`import { runPart } from "dark/parts"`).ok).toBe(false)
+  })
+
+  test("the effect shim exposes only the pure combinators, frozen", async () => {
+    expect(Object.keys(ShimEffect).sort()).toEqual(["fail", "gen", "succeed", "sync"])
+    expect(Object.isFrozen(ShimEffect)).toBe(true)
+    expect(await Effect.runPromise(ShimEffect.sync(() => 1))).toBe(1)
+    expect(await Effect.runPromise(ShimEffect.succeed("ok"))).toBe("ok")
+    expect(
+      await Effect.runPromise(
+        ShimEffect.gen(function* () {
+          const n = yield* ShimEffect.succeed(2)
+          return n + 1
+        }),
+      ),
+    ).toBe(3)
+    await expect(Effect.runPromise(ShimEffect.fail("no"))).rejects.toBe("no")
+  })
+
+  test("the SDK namespace and its helpers are frozen", () => {
+    for (const [name, value] of Object.entries(partsSdk)) {
+      if (typeof value === "function") expect(`${name}: ${Object.isFrozen(value)}`).toBe(`${name}: true`)
+    }
+  })
+
+  test("the SDK surface is exactly the declared one", () => {
+    expect(Object.keys(partsSdk).sort()).toEqual([...PART_SDK_EXPORTS].sort())
+  })
+})
+
 describe("parts: the shape of a delivered module", () => {
   const manifest = (kind: string): DeliveredManifest => ({ id: "part_a", name: "weather eye", kind })
 
@@ -243,7 +312,7 @@ describe("parts: the shape of a delivered module", () => {
 
 describe("parts: the loader", () => {
   const manifest: DeliveredManifest = { id: "part_eye", name: "weather eye", kind: "sense" }
-  const senseModule = { part: { kind: "sense", name: "weather eye", start: () => Effect.void } }
+  const senseModule = { part: { kind: "sense", name: "weather eye", start: () => Effect.never } }
 
   const delivered = (patch: Partial<DeliveredPart> = {}): DeliveredPart => ({
     manifest,
@@ -344,6 +413,36 @@ describe("parts: the loader", () => {
 
     await Effect.runPromise(loader.restore())
     expect(loaded).toEqual(["part_eye"])
+  })
+
+  test("the host reports a sense as running only while it is", async () => {
+    let entered = false
+    const host = inProcessHost({
+      importModule: async () => ({
+        part: {
+          kind: "sense",
+          name: "weather eye",
+          start: () =>
+            Effect.sync(() => {
+              entered = true
+            }).pipe(Effect.andThen(Effect.never)),
+        },
+      }),
+    })
+    const outcome = await Effect.runPromise(host.load(delivered()))
+    expect(outcome.ok).toBe(true)
+    if (!outcome.ok || outcome.part.kind !== "sense") return
+    expect(host.running()).toEqual([])
+
+    const scope = Effect.runSync(Scope.make())
+    void Effect.runFork(Scope.provide(scope)(outcome.part.start(() => Effect.void).pipe(Effect.forkScoped)))
+    while (!entered) await Bun.sleep(1)
+    expect(host.running()).toEqual(["part_eye"])
+
+    await Effect.runPromise(Scope.close(scope, Exit.void))
+    expect(host.running()).toEqual([])
+    await Effect.runPromise(host.unload("part_eye"))
+    expect(host.running()).toEqual([])
   })
 
   test("deactivating detaches and records it as inactive", async () => {
