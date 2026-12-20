@@ -49,7 +49,30 @@ describe("computer: my hands, discovered", () => {
     expect(registered).toEqual(["computer.power", "computer.access", "computer.notifications", "computer.open", "computer.help"])
     expect(registered).not.toContain("calculator.compute")
     expect(computer.prompt(at)).toContain("It is on")
-    expect(computer.prompt(at)).toContain("Not yet opened: calculator, notes.")
+  })
+
+  test("four apps installed and none opened: no names in the prompt, no list on power-on", async () => {
+    const four: App[] = ["calculator", "notes", "chat", "amazon"].map((name) => ({
+      name,
+      summary: `the ${name} app`,
+      tools: [],
+    }))
+    const { computer } = make(four)
+
+    const woke = await invoke(computer, "computer.power", { on: true })
+    expect(woke.isError).toBeUndefined()
+    const prompt = computer.prompt(at)
+    for (const app of four) {
+      expect(woke.content).not.toContain(app.name)
+      expect(prompt).not.toContain(app.name)
+    }
+    expect(prompt).toContain("Nothing is on the screen")
+
+    await invoke(computer, "computer.open", { app: "notes" })
+    expect(computer.prompt(at)).toContain("notes")
+    for (const hidden of ["calculator", "chat", "amazon"]) {
+      expect(computer.prompt(at)).not.toContain(hidden)
+    }
   })
 
   test("opening one app discovers just that app and registers its tools", async () => {
@@ -63,11 +86,25 @@ describe("computer: my hands, discovered", () => {
     expect(names(computer)).not.toContain("notes.list")
     expect(computer.discovered()).toEqual(["calculator"])
     expect(computer.prompt(at)).toContain("calculator")
-    expect(computer.prompt(at)).toContain("Not yet opened: notes.")
+    expect(computer.prompt(at)).not.toContain("notes")
 
     await invoke(computer, "computer.open", { app: "notes" })
     expect(computer.discovered()).toEqual(["calculator", "notes"])
     expect(names(computer)).toContain("notes.list")
+  })
+
+  test("help names only the apps I have opened", async () => {
+    const { computer } = make()
+    await invoke(computer, "computer.power", { on: true })
+
+    const before = await invoke(computer, "computer.help")
+    expect(before.content).not.toContain("calculator")
+    expect(before.content).not.toContain("notes")
+
+    await invoke(computer, "computer.open", { app: "notes" })
+    const after = await invoke(computer, "computer.help")
+    expect(after.content).toContain("notes")
+    expect(after.content).not.toContain("calculator")
   })
 
   test("an app is discovered only while the computer is on, and only if it exists", async () => {
