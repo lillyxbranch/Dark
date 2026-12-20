@@ -1,4 +1,5 @@
 import { Database } from "bun:sqlite"
+import { linkSync, readFileSync, rmSync, writeFileSync } from "node:fs"
 
 /**
  * Schema migrations, keyed by the version they bring the database to.
@@ -201,15 +202,103 @@ const migrations: readonly (readonly string[])[] = [
   ],
 ]
 
+/**
+ * Per-room mount locks, keyed by the connection holding them.
+ *
+ * One connection per room already keeps a process's writers in line; the lock
+ * file covers a second Dark process trying to mount the same room. It holds
+ * the mounting PID, and a lock whose PID is no longer alive is stale and is
+ * reclaimed on the next open.
+ */
+const roomLocks = new WeakMap<Database, () => void>()
+
+const lockHolder = (path: string): number | null => {
+  try {
+    const pid = Number.parseInt(readFileSync(path, "utf8").trim(), 10)
+    return Number.isInteger(pid) && pid > 0 ? pid : null
+  } catch {
+    return null
+  }
+}
+
+const processAlive = (pid: number): boolean => {
+  try {
+    process.kill(pid, 0)
+    return true
+  } catch (error) {
+    // Another user's process cannot be signalled by us, but it is alive.
+    return (error as NodeJS.ErrnoException).code === "EPERM"
+  }
+}
+
+/** Create the lock file with its PID already written: it never exists empty. */
+const createLock = (path: string): void => {
+  const staged = `${path}.${process.pid}.tmp`
+  writeFileSync(staged, `${process.pid}\n`)
+  try {
+    linkSync(staged, path)
+  } finally {
+    rmSync(staged, { force: true })
+  }
+}
+
+const acquireRoomLock = (filename: string): (() => void) => {
+  const path = `${filename}.lock`
+  for (let attempt = 0; ; attempt++) {
+    try {
+      createLock(path)
+      break
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code !== "EEXIST") throw error
+      const holder = lockHolder(path)
+      if (holder !== null && processAlive(holder)) {
+        throw new Error(`Room database ${filename} is already in use by process ${holder} (lock: ${path}).`)
+      }
+      // The holder died, or left an unreadable lock: reclaim it once.
+      if (attempt > 0) throw new Error(`Room database ${filename} is locked by another process (lock: ${path}).`)
+      rmSync(path, { force: true })
+    }
+  }
+  return () => {
+    // Only remove our own lock: a stale one may have been reclaimed meanwhile.
+    if (lockHolder(path) === process.pid) rmSync(path, { force: true })
+  }
+}
+
 /** Open (or create) a memory database and bring its schema up to date. */
 export const openMemoryDatabase = (filename: string): Database => {
-  const db = new Database(filename, { strict: true })
-  // WAL keeps readers and the writer from blocking each other; NORMAL is the
-  // right durability trade for a mind that can lose one tick on power loss.
-  db.run("PRAGMA journal_mode = WAL")
-  db.run("PRAGMA synchronous = NORMAL")
-  migrate(db)
-  return db
+  // :memory: lives entirely in this process, so it has nothing to lock.
+  const release = filename === ":memory:" ? null : acquireRoomLock(filename)
+  try {
+    const db = new Database(filename, { strict: true })
+    // Wait for another writer instead of failing at once, keep temporary
+    // b-trees in memory, and fold the WAL back every 1000 pages rather than
+    // letting it grow until close.
+    db.run("PRAGMA busy_timeout = 5000")
+    db.run("PRAGMA temp_store = MEMORY")
+    db.run("PRAGMA wal_autocheckpoint = 1000")
+    // WAL keeps readers and the writer from blocking each other; NORMAL is the
+    // right durability trade for a mind that can lose one tick on power loss.
+    db.run("PRAGMA journal_mode = WAL")
+    db.run("PRAGMA synchronous = NORMAL")
+    migrate(db)
+    if (release !== null) roomLocks.set(db, release)
+    return db
+  } catch (error) {
+    release?.()
+    throw error
+  }
+}
+
+/** Close a memory database and release the room lock it was mounted with. */
+export const closeMemoryDatabase = (db: Database): void => {
+  const release = roomLocks.get(db)
+  roomLocks.delete(db)
+  try {
+    db.close()
+  } finally {
+    release?.()
+  }
 }
 
 const migrate = (db: Database): void => {

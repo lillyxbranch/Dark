@@ -472,8 +472,18 @@ describe("parts: inventory as a source", () => {
     const root = scratch()
     const partDir = join(root, "part_eye")
     mkdirSync(partDir, { recursive: true })
-    writeFileSync(join(partDir, "part.json"), JSON.stringify({ id: "part_eye", name: "eye", kind: "sense", main: "main.ts" }))
-    writeFileSync(join(partDir, "main.ts"), `export const part = { start: () => {} }`)
+    const moduleSource = `export const part = { start: () => {} }`
+    writeFileSync(join(partDir, "main.ts"), moduleSource)
+    writeFileSync(
+      join(partDir, "part.json"),
+      JSON.stringify({
+        id: "part_eye",
+        name: "eye",
+        kind: "sense",
+        main: "main.ts",
+        source_hash: sourceHash(moduleSource),
+      }),
+    )
 
     const source = filePartSource(root)
     expect(source.list().map((entry) => entry.id)).toEqual(["part_eye"])
@@ -557,6 +567,30 @@ describe("parts: inventory as a source", () => {
     // A hash that does not match the source is a manifest that cannot be trusted.
     writeFileSync(join(partDir, "part.json"), manifest("0".repeat(64)))
     expect(filePartSource(root).read("part_eye")).toBeNull()
+
+    // A manifest that carries no hash proves nothing about its source: refused.
+    writeFileSync(join(partDir, "part.json"), JSON.stringify({ id: "part_eye", name: "eye", kind: "sense", main: "main.ts" }))
+    expect(filePartSource(root).read("part_eye")).toBeNull()
+  })
+
+  test("dot directories are housekeeping, not inventory: a staged part is never listed", () => {
+    const root = scratch()
+    const source = `export const part = { start: () => {} }`
+    const staged = join(root, ".staging", "part_eye.0190a")
+    mkdirSync(staged, { recursive: true })
+    writeFileSync(join(staged, "index.ts"), source)
+    writeFileSync(
+      join(staged, "part.json"),
+      JSON.stringify({ id: "part_eye", name: "eye", kind: "sense", source_hash: sourceHash(source) }),
+    )
+    // Even a dot directory sitting exactly where a part would be is skipped.
+    mkdirSync(join(root, ".part_hidden"), { recursive: true })
+    writeFileSync(
+      join(root, ".part_hidden", "part.json"),
+      JSON.stringify({ id: ".part_hidden", name: "hidden", kind: "sense", source_hash: sourceHash(source) }),
+    )
+
+    expect(filePartSource(root).list()).toEqual([])
   })
 
   test("the source hash is sha256 hex", () => {

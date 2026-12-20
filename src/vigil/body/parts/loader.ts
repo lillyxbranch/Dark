@@ -151,6 +151,7 @@ export interface DeliveredManifest {
   readonly main?: string
   readonly version?: string
   readonly order_id?: string
+  /** The sha256 hex of the module source. A delivered part without one is refused. */
   readonly source_hash?: string
 }
 
@@ -191,7 +192,7 @@ export const filePartSource = (inventoryDir: string): PartSource => {
   /** Every delivered manifest file, in directory-name order; an unreadable inventory is empty. */
   const manifestFiles = (): string[] => {
     try {
-      return [...new Bun.Glob("*/part.json").scanSync({ cwd: inventoryDir, dot: true, followSymlinks: false })].sort()
+      return [...new Bun.Glob("*/part.json").scanSync({ cwd: inventoryDir, dot: false, followSymlinks: false })].sort()
     } catch {
       return []
     }
@@ -231,8 +232,9 @@ export const filePartSource = (inventoryDir: string): PartSource => {
       if (resolveInside(inventoryDir, modulePath) === null) return null
       const source = readFile(modulePath)
       if (source === null) return null
-      // The manifest's word about its source is checked, never trusted.
-      if (manifest.source_hash !== undefined && manifest.source_hash !== sourceHash(source)) return null
+      // The manifest's word about its source is checked, never trusted: a
+      // delivered part without a hash cannot prove what it is, so it is refused.
+      if (manifest.source_hash === undefined || manifest.source_hash !== sourceHash(source)) return null
       return { manifest, modulePath, source }
     },
 

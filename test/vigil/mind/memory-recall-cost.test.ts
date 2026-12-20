@@ -7,7 +7,7 @@ import { encodeEmbedding } from "../../../src/vigil/mind/memory/retrieval/embedd
 import * as embeddingModule from "../../../src/vigil/mind/memory/retrieval/embedding"
 import * as rankingModule from "../../../src/vigil/mind/memory/retrieval/ranking"
 import { makeMemory } from "../../../src/vigil/mind/memory/store/memory"
-import { openMemoryDatabase } from "../../../src/vigil/mind/memory/store/schema"
+import { closeMemoryDatabase, openMemoryDatabase } from "../../../src/vigil/mind/memory/store/schema"
 
 const NOW = new Date("2026-12-19T12:00:00.000Z")
 const BEAT = 4800
@@ -71,7 +71,7 @@ describe("memory: recall cost", () => {
         BEAT - EPISODES - 1,
       )
     })()
-    db.close()
+    closeMemoryDatabase(db)
   }, 30_000)
 
   afterAll(() => rmSync(directory, { recursive: true, force: true }))
