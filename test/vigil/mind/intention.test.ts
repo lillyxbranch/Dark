@@ -22,6 +22,7 @@ const ports = (model: Model, mem = memory(), livedTicks = 5, filing?: Partial<Tu
                 linger: null,
                 openLoops: { add: [], complete: [], abandon: [] },
                 focus: null,
+                usedRecalls: [],
                 ...filing,
               }),
           },

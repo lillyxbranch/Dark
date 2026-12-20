@@ -59,6 +59,7 @@ export const emptyFiling: TurnFiling = {
   linger: null,
   openLoops: { add: [], complete: [], abandon: [] },
   focus: null,
+  usedRecalls: [],
 }
 
 /**
