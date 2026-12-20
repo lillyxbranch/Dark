@@ -1,4 +1,5 @@
 import { describe, expect, test } from "bun:test"
+import { makeComputer } from "../../../src/vigil/body/computer/computer"
 import { makeMemory, type Memory } from "../../../src/vigil/mind/memory/store/memory"
 import { attend } from "../../../src/vigil/mind/limbic/attention"
 import { momentAt } from "../../../src/vigil/mind/rhythm/moment"
@@ -239,6 +240,100 @@ describe("working memory: what I attend to", () => {
     expect(volatile).toContain("## Still on my mind")
     expect(volatile).toContain("Check the lamp first.")
     expect(volatile).toContain("Chat:\n- Nova: hi")
+  })
+
+  test("the day page and the computer live in the user moment, not the cached prefix", () => {
+    const memory = testMemory()
+    memory.writeDayPage({ day: "2026-12-19", page: "A quiet day; I listened to the room." })
+    const working = assembleWorkingMemory({
+      identity: identityCard,
+      drives: initialDrives,
+      moment,
+      memory,
+      computer: makeComputer({ apps: [] }),
+      sections: [{ key: "mood", order: 1, render: () => "## Mood\nCalm." }],
+    })
+
+    const stable = renderStableContext(working)
+    const volatile = renderVolatileMoment(working)
+
+    // The mutable page and the machine's live state are gone from the prefix.
+    expect(stable).not.toContain("## Today")
+    expect(stable).not.toContain("A quiet day; I listened to the room.")
+    expect(stable).not.toContain("## Your computer")
+
+    // Relocated whole, in the order they had: computer, today's page, sections.
+    expect(volatile).toContain("## Your computer\nThere is a computer in front of me. It is off.")
+    expect(volatile).toContain("## Today\nA quiet day; I listened to the room.")
+    expect(volatile.indexOf("## Your computer")).toBeLessThan(volatile.indexOf("## Today"))
+    expect(volatile.indexOf("## Today")).toBeLessThan(volatile.indexOf("## Mood"))
+  })
+
+  test("a changed day page changes only the user message, never the system prefix", () => {
+    const memory = testMemory()
+    memory.writeDayPage({ day: "2026-12-19", page: "Morning: the lamp was quiet." })
+    const morning = assemble(memory)
+    memory.writeDayPage({ day: "2026-12-19", page: "Afternoon: the lamp hummed." })
+    const afternoon = assemble(memory)
+
+    expect(renderStableContext(afternoon)).toBe(renderStableContext(morning))
+    expect(renderVolatileMoment(afternoon)).not.toBe(renderVolatileMoment(morning))
+    expect(renderVolatileMoment(afternoon)).toContain("Afternoon: the lamp hummed.")
+    expect(renderVolatileMoment(afternoon)).not.toContain("Morning: the lamp was quiet.")
+  })
+
+  test("prompt snapshot: relocating the split leaves the assembled document unchanged", () => {
+    const memory = testMemory()
+    memory.writeDayPage({ day: "2026-12-19", page: "A quiet day; I listened to the room." })
+    memory.openThread({ title: "watch the door", summary: "nothing came through yet" })
+    memory.writeEpisode({ summary: "the lamp flickered", ts: "2026-12-19T10:00:00.000Z" })
+    const working = assembleWorkingMemory({
+      identity: identityCard,
+      drives: initialDrives,
+      moment,
+      memory,
+      inbox: [{ source: "operator", text: "a message arrived" }],
+      cues: ["lamp"],
+      computer: makeComputer({ apps: [] }),
+      sections: [{ key: "mood", order: 1, render: () => "## Mood\nCalm." }],
+    })
+
+    expect(renderWorkingMemory(working)).toMatchInlineSnapshot(`
+      "I am Vigil - someone waking in the dark.
+
+      ## My world
+      a small sealed room
+      - I am in a small sealed room. There is no way out of it.
+      - There is a computer in front of me.
+
+      ## Your computer
+      There is a computer in front of me. It is off.
+
+      ## Today
+      A quiet day; I listened to the room.
+
+      ## Mood
+      Calm.
+
+      ## This moment
+      It is 2026-12-19. I have woken 5 times before. Some time passed while I was out.
+
+      ## How I feel right now
+      survival feels stirring; energy feels settled; curiosity feels aching; coherence feels stirring; social feels quiet.
+      What pulls at me most: curiosity.
+
+      ## What I am attending to
+      Nothing yet.
+
+      ## On my mind
+      - watch the door - nothing came through yet
+
+      ## What comes to mind
+      - the lamp flickered
+
+      ## In front of me
+      - a message arrived"
+    `)
   })
 
   test("an input that is about nothing I carry is shown cutting in, with no goal to show", () => {
