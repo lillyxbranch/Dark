@@ -1,5 +1,5 @@
 import { expect, test } from "bun:test"
-import { Effect, Fiber, Ref } from "effect"
+import { Deferred, Effect, Fiber, Ref, type Scope } from "effect"
 import { mkdtempSync, readdirSync, readFileSync, rmSync } from "node:fs"
 import { tmpdir } from "node:os"
 import { join } from "node:path"
@@ -7,7 +7,7 @@ import { darkMain } from "../../src/dark/boot/dark"
 import type { DarkOptions } from "../../src/dark/cli/options"
 import type { VigilEvent } from "../../src/dark/logging/event"
 import { makeEventLog } from "../../src/dark/logging/event-log"
-import { fileSink } from "../../src/dark/logging/sinks"
+import { fileSink, type FileSink } from "../../src/dark/logging/sinks"
 import { memorySink } from "../support/sinks"
 
 const fixedClock = () => new Date("2026-12-19T12:34:56.789Z")
@@ -149,5 +149,57 @@ test("the shutdown finalizer writes the last events", async () => {
     const lines = eventsOf(readFileSync(join(root, "logs", "dark.jsonl"), "utf8"))
     expect(lines.map((line) => line.type)).toContain("dark.boot")
     expect(lines.at(-1)?.type).toBe("dark.shutdown")
+  })
+})
+
+test("one writer owns dark.jsonl, and world and Amazon events arrive in order", async () => {
+  await withTempDir("dark-one-writer-", async (root) => {
+    const opened: FileSink[] = []
+    const written: string[] = []
+    // The seam the world opens its log file through: count the writers, and
+    // keep every drained chunk instead of touching the disk.
+    const logFile = (path: string): FileSink => {
+      const sink = fileSink(path, {
+        append: (_path, chunk) => written.push(chunk),
+        flushIntervalMs: 60_000,
+      })
+      opened.push(sink)
+      return sink
+    }
+    const options: DarkOptions = {
+      worldDir: root,
+      rooms: ["room-a"],
+      capacity: 10,
+      maxConcurrentRequests: 4,
+      amazon: true,
+      onlyAmazon: false,
+      once: false,
+      notes: [],
+    }
+
+    await Effect.runPromise(
+      Effect.gen(function* () {
+        const started = yield* Deferred.make<void>()
+        const room = (): Effect.Effect<void, never, Scope.Scope> =>
+          Effect.gen(function* () {
+            yield* Deferred.succeed(started, void 0)
+            yield* Effect.never
+          })
+        const world = yield* darkMain(options, { room, logFile }).pipe(Effect.forkChild)
+        // The room starts after Amazon is ready, so every boot event is out.
+        yield* Deferred.await(started)
+        yield* Fiber.interrupt(world)
+      }),
+    )
+
+    // The world log and the Amazon log are views over one writer, not two.
+    expect(opened).toHaveLength(1)
+    // And that one writer kept world and Amazon events in the order they
+    // were emitted: boot (world), Amazon ready (Amazon), shutdown (world).
+    expect(eventsOf(written.join("")).map((event) => event.type)).toEqual([
+      "dark.boot",
+      "amazon.ready",
+      "dark.shutdown",
+    ])
   })
 })
