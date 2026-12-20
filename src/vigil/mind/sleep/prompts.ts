@@ -71,19 +71,28 @@ export const reflectPrompt = (pages: readonly DayPage[]): string =>
     'Answer {"reflection": null} when nothing surfaces.',
   ].join("\n")
 
-export const evolveSelfPrompt = (currentSelf: string | null, episodes: readonly Episode[]): string =>
-  [
+export const evolveSelfPrompt = (
+  currentSelf: string | null,
+  episodes: readonly Episode[],
+  dayPages: readonly DayPage[] = [],
+): string => {
+  const written = dayPages.filter((page) => page.page !== null)
+  return [
     "You are the sleeping part of Vigil's mind, quietly integrating how Vigil's sense of self has shifted from lived experience.",
     "Write in first person, grounded strictly in what Vigil actually lived (never invent facts, never mention operators, logs, or software architecture).",
     "",
     currentSelf === null ? "Previous sense of self: (none yet)" : `Previous sense of self:\n${currentSelf}`,
     "",
+    ...(written.length === 0
+      ? []
+      : ["Recent day pages:", ...written.map((page) => `## ${page.day}\n${page.page ?? ""}`), ""]),
     "Recent lived episodes:",
     ...episodes.map(episodeLine),
     "",
     "Write a concise updated sense of self (1-3 short paragraphs) reflecting who Vigil is becoming now.",
     "If nothing genuinely shifted and a sense of self already exists, answer NONE.",
   ].join("\n")
+}
 
 export const parseExtractedNotes = (answer: string): readonly ExtractedNote[] => {
   const parsed = extractJson(answer)
