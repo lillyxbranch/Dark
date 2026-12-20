@@ -1,7 +1,15 @@
 import { Effect } from "effect"
 import { asRecord, asText, extractJson } from "../../../shared/read"
 import { oneLine } from "../../../shared/text"
-import type { ReasoningEffort, TurnAction, TurnFiler, TurnFilerInput, TurnFiling } from "./ports"
+import { sharedWords } from "../limbic/attention"
+import type {
+  ReasoningEffort,
+  TurnAction,
+  TurnFiler,
+  TurnFilerInput,
+  TurnFiling,
+  TurnRecall,
+} from "./ports"
 
 /**
  * Autonomic post-tick filing: the invisible subconscious step after Vigil
@@ -42,8 +50,9 @@ export const FILING_SCHEMA: Record<string, unknown> = {
       additionalProperties: false,
     },
     focus: { type: ["string", "null"] },
+    usedRecalls: { type: "array", items: { type: "string" } },
   },
-  required: ["episode", "linger", "openLoops", "focus"],
+  required: ["episode", "linger", "openLoops", "focus", "usedRecalls"],
   additionalProperties: false,
 }
 
@@ -52,6 +61,9 @@ export const filingFormat = { name: "turn_filing", schema: FILING_SCHEMA } as co
 /** How much of an action's input and result the filer is shown, in characters. */
 const ACTION_INPUT_CHARS = 500
 const ACTION_RESULT_CHARS = 400
+
+/** How much of a recall's text the filer is shown, in characters. */
+const RECALL_TEXT_CHARS = 300
 
 /** A tool call's input as one bounded line, whatever shape it arrived in. */
 const inputLine = (input: unknown, max: number): string => {
@@ -79,6 +91,10 @@ export const filingPrompt = (input: TurnFilerInput): string => {
     input.openLoops.length === 0
       ? ["(none)"]
       : input.openLoops.map((l) => `- ${l.id}: ${l.title}${l.summary ? ` — ${l.summary}` : ""}`)
+  const recalls =
+    input.recalls.length === 0
+      ? ["(none)"]
+      : input.recalls.map((recall) => `- ${recall.id}: ${oneLine(recall.text, RECALL_TEXT_CHARS)}`)
   return [
     "You are the quiet, autonomic memory-filing layer of Vigil's mind.",
     "Vigil just finished one lived beat. Distill what happened into episodic memory and update open loops naturally.",
@@ -92,6 +108,9 @@ export const filingPrompt = (input: TurnFilerInput): string => {
     "What Vigil thought/said:",
     input.thought.trim().length > 0 ? input.thought.trim() : "(silence)",
     "",
+    "What came to mind, by id:",
+    ...recalls,
+    "",
     "Open loops currently on Vigil's mind:",
     ...loops,
     `Current focus: ${input.currentFocus ?? "(none)"}`,
@@ -102,6 +121,7 @@ export const filingPrompt = (input: TurnFilerInput): string => {
     "- openLoops.add: ONLY genuinely new ongoing intentions Vigil committed to (keep list lean; do not duplicate existing loops).",
     "- openLoops.complete / abandon: exact id or title of existing loops that finished or were let go.",
     "- focus: the id or title of the open loop most alive right now, or null.",
+    "- usedRecalls: ids of the memories above that actually shaped this beat. Something merely glimpsed is not used; empty when none were.",
   ].join("\n")
 }
 
@@ -128,8 +148,21 @@ export const parseTurnFiling = (raw: string): TurnFiling | null => {
       abandon: stringList(loops.abandon),
     },
     focus: asText(parsed.focus) ?? null,
+    usedRecalls: stringList(parsed.usedRecalls),
   }
 }
+
+/** A conservative overlap bar: this many meaningful words must be shared. */
+const CLEAR_OVERLAP_WORDS = 2
+
+/**
+ * The lexical fallback for an under-reporting filer: a recall whose text
+ * clearly overlaps the turn's thought counts as used.
+ */
+export const overlappingRecalls = (recalls: readonly TurnRecall[], thought: string): readonly string[] =>
+  recalls
+    .filter((recall) => sharedWords(recall.text, thought) >= CLEAR_OVERLAP_WORDS)
+    .map((recall) => recall.id)
 
 /** Deterministic fallback filer when no LLM filer is configured (tests or offline). */
 export const heuristicFiling = (input: TurnFilerInput): TurnFiling => {
@@ -146,6 +179,7 @@ export const heuristicFiling = (input: TurnFilerInput): TurnFiling => {
     linger: null,
     openLoops: { add: [], complete: [], abandon: [] },
     focus: input.currentFocus,
+    usedRecalls: overlappingRecalls(input.recalls, thought),
   }
 }
 

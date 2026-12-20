@@ -13,7 +13,7 @@ import {
 } from "../computer/app"
 import type { Effect } from "effect"
 import type { ActuatorPart, PromptSectionPart, SensePart } from "./loader"
-import { createBoundedStore, type BoundedPartStore } from "./sandbox"
+import { PART_MAX_STATE_BYTES, createBoundedStore as makeStore, type BoundedPartStore } from "./sandbox"
 
 /**
  * The safe SDK exposed to delivered Amazon parts under `import ... from "dark/parts"`.
@@ -64,6 +64,15 @@ export const definePromptSection = Object.freeze(
     ...part,
   }),
 )
+
+/**
+ * A part's own key-value store. The quota is the host's, not the part's to
+ * choose: whatever it asks for is clamped to the state ceiling.
+ */
+const createBoundedStore = (maxBytes: number = PART_MAX_STATE_BYTES): BoundedPartStore =>
+  makeStore(
+    Number.isFinite(maxBytes) ? Math.max(0, Math.min(maxBytes, PART_MAX_STATE_BYTES)) : PART_MAX_STATE_BYTES,
+  )
 
 const frozenBooleanField = Object.freeze(booleanField)
 const frozenContentField = Object.freeze(contentField)

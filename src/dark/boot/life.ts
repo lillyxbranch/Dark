@@ -49,6 +49,7 @@ import { bootstrap } from "../../vigil/mind/identity/card"
 import { makeSelfModel, selfRevisedEvent } from "../../vigil/mind/identity/self-model"
 import { assembleComputer } from "./computer"
 import { LAST_SLEEP_DAY_KEY, makeConsolidator } from "./consolidation"
+import { makeMaintenance } from "./maintenance"
 import type { ChatHub } from "../services/chat/bus"
 
 export { LAST_SLEEP_DAY_KEY }
@@ -162,8 +163,9 @@ export const startLife = (options: LifeOptions): Effect.Effect<void, never, Scop
 
     // The two SubQ clients behind the harness's ports: Savant thinks the
     // ticks, Snap makes the cheap judgments. Both get the room's own key,
-    // a cache key per Vigil so the shared prefix of its life is cached, and
-    // a real output cap so a runaway answer is cut, not left to the window.
+    // a base cache key per Vigil - each role suffixes its own, so the turn's
+    // shared prefix is cached - and a real output cap so a runaway answer is
+    // cut, not left to the window.
     const savant =
       options.model ??
       makeSavant({
@@ -495,6 +497,20 @@ export const startLife = (options: LifeOptions): Effect.Effect<void, never, Scop
       }),
     )
 
+    // One maintenance worker per room: the cron hands it sleep jobs and it
+    // runs them one at a time, sharing its one permit with continuous
+    // consolidation so the two kinds of sleep never overlap.
+    const maintenance = yield* makeMaintenance({
+      onError: (name, cause) =>
+        log.emit({
+          type: `vigil.sleep.${name}.failed`,
+          source: "vigil",
+          data: { cause: Cause.pretty(cause) },
+        }),
+      onDrop: (name) =>
+        log.emit({ type: "vigil.maintenance.dropped", source: "vigil", data: { job: name } }),
+    })
+
     const maybeConsolidate = yield* makeConsolidator({
       memory,
       sleepModel,
@@ -502,6 +518,7 @@ export const startLife = (options: LifeOptions): Effect.Effect<void, never, Scop
       self,
       log,
       scope: lifeScope,
+      semaphore: maintenance.semaphore,
     })
 
     const tick = (inputs: readonly PerceivedInput[]) =>
@@ -590,10 +607,10 @@ export const startLife = (options: LifeOptions): Effect.Effect<void, never, Scop
             data: {
               energy,
               toolCalls: lived.outcome.toolCalls,
-              drives: lived.outcome.drives,
-              episode: lived.outcome.episode?.id ?? null,
-              note: lived.outcome.note?.id ?? null,
-              thread: lived.outcome.thread?.id ?? null,
+              drives: lived.outcome.commit.drives,
+              episode: lived.written.episode?.id ?? null,
+              note: lived.written.note?.id ?? null,
+              thread: lived.written.thread?.id ?? null,
               focus: lived.outcome.focus?.id ?? null,
               effort: lived.outcome.effort,
               effortSource: lived.outcome.effortSource,
@@ -648,7 +665,8 @@ export const startLife = (options: LifeOptions): Effect.Effect<void, never, Scop
 
     // Sleep: the subconscious on the in-process cron as a safety net alongside
     // continuous mini-consolidation. Each job is idempotent, so a restart only
-    // means the next run picks up whatever was missed.
+    // means the next run picks up whatever was missed. The cron callback only
+    // enqueues; the maintenance worker runs the job.
     const cronJobs = scheduleSleep(
       sleepJobs({ memory, model: sleepModel, judgeLinks: judged.judgeLinks }).map((job) => ({
         name: job.name,
@@ -674,16 +692,16 @@ export const startLife = (options: LifeOptions): Effect.Effect<void, never, Scop
         ),
       })),
       options.cron ?? bunCron,
-      (name, cause) =>
-        log.emit({
-          type: `vigil.sleep.${name}.failed`,
-          source: "vigil",
-          data: { cause: Cause.pretty(cause) },
-        }),
+      (job) => {
+        maintenance.submit(job)
+      },
     )
-    // Cron dies before the mind it reads from: registered after the mind's
-    // own finalizer, so it runs first.
-    yield* Effect.addFinalizer(() => Effect.sync(() => cronJobs.forEach((job) => job.stop())))
+    // Shutdown order, made explicit: the cron stops first (nothing new fires),
+    // then the queue ends and the worker's running job is interrupted and
+    // awaited within its grace period - all before the mind closes.
+    yield* Effect.addFinalizer(() =>
+      Effect.sync(() => cronJobs.forEach((job) => job.stop())).pipe(Effect.ensuring(maintenance.close)),
+    )
 
     yield* Effect.sync(() => log.emit({ type: "vigil.ready", source: "vigil", data: {} }))
     yield* Effect.addFinalizer(() => Effect.sync(() => log.emit({ type: "vigil.shutdown", source: "vigil", data: {} })))

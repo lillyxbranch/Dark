@@ -480,11 +480,18 @@ export const checkPartImports = (source: string, _modulePath?: string): SourceCh
 // Runtime guardrails: timeout, output cap, state quota, auto-quarantine
 // ---------------------------------------------------------------------------
 
-/** Truncate any text output to `PART_MAX_OUTPUT_BYTES` cleanly. */
+/** Truncate any text output to `maxBytes` cleanly, never splitting a character. */
 export const capPartOutput = (text: string, maxBytes = PART_MAX_OUTPUT_BYTES): string => {
+  if (maxBytes <= 0) return ""
   if (Buffer.byteLength(text, "utf8") <= maxBytes) return text
-  const sliced = Buffer.from(text, "utf8").subarray(0, Math.max(0, maxBytes - 3)).toString("utf8")
-  return `${sliced}…`
+  const ellipsis = "…"
+  const marker = maxBytes >= Buffer.byteLength(ellipsis, "utf8") ? ellipsis : ""
+  const budget = maxBytes - Buffer.byteLength(marker, "utf8")
+  // A streaming decoder holds an incomplete multibyte tail back instead of
+  // turning it into replacement characters, so the result is whole characters
+  // and never longer than the budget.
+  const sliced = new TextDecoder().decode(Buffer.from(text, "utf8").subarray(0, budget), { stream: true })
+  return `${sliced}${marker}`
 }
 
 /** Bounded key-value store a part can instantiate via `dark/parts`. */
@@ -498,11 +505,9 @@ export interface BoundedPartStore {
 
 export const createBoundedStore = (maxBytes = PART_MAX_STATE_BYTES): BoundedPartStore => {
   const data = new Map<string, string>()
-  const totalBytes = (): number => {
-    let sum = 0
-    for (const [k, v] of data) sum += Buffer.byteLength(k, "utf8") + Buffer.byteLength(v, "utf8")
-    return sum
-  }
+  // The byte total is kept incrementally: every write costs the bytes it
+  // changes, never a walk over what the store already holds.
+  let usedBytes = 0
   return {
     get: (key) => {
       const raw = data.get(key)
@@ -522,18 +527,25 @@ export const createBoundedStore = (maxBytes = PART_MAX_STATE_BYTES): BoundedPart
       }
       if (serialized === undefined) return false
       const prev = data.get(key)
-      const delta =
+      const keyBytes = Buffer.byteLength(key, "utf8")
+      const nextUsed =
+        usedBytes +
         Buffer.byteLength(serialized, "utf8") -
-        (prev === undefined ? -Buffer.byteLength(key, "utf8") : Buffer.byteLength(prev, "utf8"))
-      if (totalBytes() + delta > maxBytes) return false
+        (prev === undefined ? 0 : Buffer.byteLength(prev, "utf8")) +
+        (prev === undefined ? keyBytes : 0)
+      if (nextUsed > maxBytes) return false
       data.set(key, serialized)
+      usedBytes = nextUsed
       return true
     },
     delete: (key) => {
+      const prev = data.get(key)
+      if (prev === undefined) return
       data.delete(key)
+      usedBytes -= Buffer.byteLength(key, "utf8") + Buffer.byteLength(prev, "utf8")
     },
     keys: () => [...data.keys()],
-    bytes: totalBytes,
+    bytes: () => usedBytes,
   }
 }
 

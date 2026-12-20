@@ -2,6 +2,7 @@ import { encodeEmbedding } from "../retrieval/embedding"
 import { makeRecallStore } from "../retrieval/recall"
 import {
   type DayRow,
+  type EpisodeHitRow,
   type EpisodeRow,
   type NoteRow,
   type ThreadRow,
@@ -14,11 +15,23 @@ import {
 } from "./rows"
 import { openMemoryDatabase } from "./schema"
 import { makeStateStore } from "./state"
+import { BEATS_PER_DAY } from "../../rhythm/moment"
 import { clamp } from "../../../../shared/text"
 import type { Memory, MemoryOptions } from "../types"
 
 export * from "../types"
 export { parseMemoryId, toFtsQuery }
+
+/**
+ * How much one touch counts toward strength, from the local beats since the
+ * last access: a full gain on first use (or when no beat clock is known), then
+ * a saturating share of a day, so rapid consecutive touches add almost nothing.
+ */
+const spacingFactor = (beat: number | null, lastAccessBeat: number | null, accessCount: number): number => {
+  if (accessCount <= 0 || beat === null || lastAccessBeat === null) return 1
+  const gap = Math.max(0, beat - lastAccessBeat)
+  return gap / (gap + BEATS_PER_DAY)
+}
 
 export const makeMemory = (options: MemoryOptions = {}): Memory => {
   const db = openMemoryDatabase(options.filename ?? ":memory:")
@@ -39,8 +52,10 @@ export const makeMemory = (options: MemoryOptions = {}): Memory => {
   `)
   const episodeByWork = db.prepare(`SELECT * FROM episodes WHERE work_key = ?`)
   const getEpisode = db.prepare(`SELECT * FROM episodes WHERE id = ?`)
+  // Keyword recall reads only what it ranks on - never `detail`.
   const searchEpisodes = db.prepare(`
-    SELECT e.* FROM episodes_fts f JOIN episodes e ON e.id = f.rowid
+    SELECT e.id, e.summary, e.gist, e.importance, e.access_count, e.last_access, e.local_beat, e.last_access_beat
+    FROM episodes_fts f JOIN episodes e ON e.id = f.rowid
     WHERE episodes_fts MATCH ?
     ORDER BY bm25(episodes_fts)
     LIMIT ?
@@ -57,7 +72,8 @@ export const makeMemory = (options: MemoryOptions = {}): Memory => {
   const closeNote = db.prepare(`UPDATE notes SET valid_to = ?, updated = ? WHERE id = ?`)
   const insertLink = db.prepare(`INSERT OR IGNORE INTO links (from_id, to_id, rel, created) VALUES (?, ?, ?, ?)`)
   const searchNotes = db.prepare(`
-    SELECT n.* FROM notes_fts f JOIN notes n ON n.id = f.rowid
+    SELECT n.id, n.text, n.strength, n.access_count, n.last_access, n.local_beat, n.last_access_beat
+    FROM notes_fts f JOIN notes n ON n.id = f.rowid
     WHERE notes_fts MATCH ? AND n.valid_to IS NULL AND n.archived_at IS NULL
     ORDER BY bm25(notes_fts)
     LIMIT ?
@@ -70,17 +86,18 @@ export const makeMemory = (options: MemoryOptions = {}): Memory => {
     ORDER BY from_id, to_id, rel
   `)
   // Strengthening with diminishing returns: each touch gains a smaller share
-  // of what is left to gain, and harder-won strength makes decay slower.
+  // of what is left to gain, and harder-won strength makes decay slower. The
+  // gain is spaced too: a touch right after the last one adds almost nothing.
   const touchEpisode = db.prepare(`
     UPDATE episodes
     SET access_count = access_count + 1, last_access = ?, last_access_beat = ?,
-        strength = strength + (1 - strength) / (2 + access_count)
+        strength = strength + (1 - strength) / (2 + access_count) * ?
     WHERE id = ? RETURNING *
   `)
   const touchNote = db.prepare(`
     UPDATE notes
     SET access_count = access_count + 1, last_access = ?, last_access_beat = ?,
-        strength = strength + (1 - strength) / (2 + access_count),
+        strength = strength + (1 - strength) / (2 + access_count) * ?,
         archived_at = NULL
     WHERE id = ? RETURNING *
   `)
@@ -131,6 +148,24 @@ export const makeMemory = (options: MemoryOptions = {}): Memory => {
   const currentNotesStmt = db.prepare(
     `SELECT * FROM notes WHERE valid_to IS NULL AND archived_at IS NULL ORDER BY id`,
   )
+  const recentNotesStmt = db.prepare(
+    `SELECT * FROM notes WHERE valid_to IS NULL AND archived_at IS NULL ORDER BY id DESC LIMIT ?`,
+  )
+  // Candidate pairs for linking: the newest notes first, and never a pair that
+  // already holds a link in either direction or of any relation.
+  const unlinkedNotePairsStmt = db.prepare(`
+    WITH recent AS (
+      SELECT id FROM notes WHERE valid_to IS NULL AND archived_at IS NULL ORDER BY id DESC LIMIT ?
+    )
+    SELECT 'note:' || a.id AS from_id, 'note:' || b.id AS to_id
+    FROM recent a JOIN recent b ON a.id < b.id
+    WHERE NOT EXISTS (
+      SELECT 1 FROM links l
+      WHERE (l.from_id = 'note:' || a.id AND l.to_id = 'note:' || b.id)
+         OR (l.from_id = 'note:' || b.id AND l.to_id = 'note:' || a.id)
+    )
+    ORDER BY b.id DESC, a.id DESC
+  `)
   const recentEpisodesStmt = db.prepare(`SELECT * FROM episodes ORDER BY id DESC LIMIT ?`)
   const activeContradictionsStmt = db.prepare(`
     SELECT from_id, to_id FROM links
@@ -211,7 +246,14 @@ export const makeMemory = (options: MemoryOptions = {}): Memory => {
     rememberAbout: (entity) => {
       const notes = (notesBySubject.all(entity) as NoteRow[]).map(toNote)
       const match = toFtsQuery(entity)
-      const episodes = match === null ? [] : (searchEpisodes.all(match, 10) as EpisodeRow[]).map(toEpisode)
+      // The keyword search returns ids and rank only; the full episode is read by id.
+      const episodes =
+        match === null
+          ? []
+          : (searchEpisodes.all(match, 10) as EpisodeHitRow[])
+              .map((hit) => getEpisode.get(hit.id) as EpisodeRow | null)
+              .filter((row): row is EpisodeRow => row !== null)
+              .map(toEpisode)
       const links = (linksAboutSubject.all(entity, entity) as { from_id: string; to_id: string; rel: string }[]).map(
         (row) => ({ from: row.from_id, to: row.to_id, rel: row.rel }),
       )
@@ -233,15 +275,19 @@ export const makeMemory = (options: MemoryOptions = {}): Memory => {
       const at = now().toISOString()
       const beat = localBeat()
       if (parsed.type === "episode") {
-        const row = touchEpisode.get(at, beat, parsed.rowId) as EpisodeRow | null
-        return row === null ? null : toEpisode(row)
+        const existing = getEpisode.get(parsed.rowId) as EpisodeRow | null
+        if (existing === null) return null
+        const spacing = spacingFactor(beat, existing.last_access_beat, existing.access_count)
+        return toEpisode(touchEpisode.get(at, beat, spacing, parsed.rowId) as EpisodeRow)
       }
       if (parsed.type === "thread") {
         const row = touchThread.get(at, parsed.rowId) as ThreadRow | null
         return row === null ? null : toThread(row)
       }
-      const row = touchNote.get(at, beat, parsed.rowId) as NoteRow | null
-      return row === null ? null : toNote(row)
+      const existing = getNote.get(parsed.rowId) as NoteRow | null
+      if (existing === null) return null
+      const spacing = spacingFactor(beat, existing.last_access_beat, existing.access_count)
+      return toNote(touchNote.get(at, beat, spacing, parsed.rowId) as NoteRow)
     },
 
     openThread: (input) => {
@@ -321,6 +367,17 @@ export const makeMemory = (options: MemoryOptions = {}): Memory => {
 
     currentNotes: () => (currentNotesStmt.all() as NoteRow[]).map(toNote),
 
+    recentNotes: (limit) =>
+      limit <= 0 ? [] : (recentNotesStmt.all(limit) as NoteRow[]).map(toNote),
+
+    unlinkedNotePairs: (noteLimit) =>
+      noteLimit <= 0
+        ? []
+        : (unlinkedNotePairsStmt.all(noteLimit) as { from_id: string; to_id: string }[]).map((row) => ({
+            from: row.from_id,
+            to: row.to_id,
+          })),
+
     contradictions: (limit = 3) => {
       if (limit <= 0) return []
       const rows = activeContradictionsStmt.all() as { from_id: string; to_id: string }[]
@@ -351,6 +408,10 @@ export const makeMemory = (options: MemoryOptions = {}): Memory => {
       limit <= 0 ? [] : (recentEpisodesStmt.all(limit) as EpisodeRow[]).map(toEpisode),
 
     ...stateStore,
+
+    // One durable step around any group of writes; bun:sqlite nests inner
+    // groups as savepoints, so a commit may call advanceLife inside it.
+    transaction: <A>(body: () => A): A => db.transaction(body)(),
 
     close: () => db.close(),
   }
