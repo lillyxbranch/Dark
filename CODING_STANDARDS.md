@@ -29,5 +29,5 @@ Dark is the simulation host; Vigil is what lives inside one room.
 
 Parts are untrusted generated code running inside Dark.
 
-- Enforce single self-contained `.ts` files importing only `"dark/parts"` (and `"effect"` if needed), validated both statically (`sandbox.ts`) and in the sandboxed part host (`verify.ts`) before delivery.
+- Enforce single self-contained `.ts` files importing only `"dark/parts"` (and, for one release, `"effect"` through its pure-combinator compatibility shim), validated both statically (`sandbox.ts`) and in the sandboxed part host (`verify.ts`) before delivery.
 - Bound every runtime surface (call timeout, output size, state quota, sense queue capacity) and auto-quarantine repeatedly faulting parts silently.

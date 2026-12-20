@@ -1,18 +1,60 @@
 import * as acorn from "acorn"
 import { Effect } from "effect"
 import { refuse, type ToolDefinition, type ToolResult } from "../computer/app"
+import { adaptPartHandler } from "./adapt"
 import type { Part } from "./loader"
 
 /**
  * Defense-in-depth sandbox for delivered parts.
  *
  * Every part must be a single self-contained TypeScript file importing only
- * `"dark/parts"` (and optionally `"effect"`). Static checks run before any
- * module is ever evaluated, and runtime wrappers bound execution time, output
- * size, queue memory, and consecutive faults (auto-quarantine).
+ * `"dark/parts"`. For one release `"effect"` is also accepted, but only through
+ * a capability-only shim (`effect-shim.ts`): the host resolves the specifier to
+ * pure combinators, never to the library's fibers or runtime. Static checks run
+ * before any module is ever evaluated, and runtime wrappers bound execution
+ * time, output size, queue memory, and consecutive faults (auto-quarantine).
  */
 
-export const PART_IMPORT_ALLOWLIST: readonly string[] = ["dark/parts", "effect"]
+/** Modules a part may import. `effect` survives one release through its shim. */
+export const PART_IMPORT_ALLOWLIST: readonly string[] = ["dark/parts"]
+
+/** The compatibility specifier, resolved by the host to the pure-combinator shim. */
+export const PART_EFFECT_SHIM_MODULE = "effect"
+
+/** The only names the `effect` shim exposes. */
+export const PART_EFFECT_SHIM_EXPORTS: readonly string[] = ["Effect"]
+
+/** The only names `dark/parts` exposes: its frozen constructors and helpers. */
+export const PART_SDK_EXPORTS: readonly string[] = [
+  "booleanField",
+  "contentField",
+  "createBoundedStore",
+  "defineActuator",
+  "definePromptSection",
+  "defineSense",
+  "numberField",
+  "ok",
+  "refuse",
+  "stringListField",
+  "textField",
+]
+
+/**
+ * Effect capabilities a part may never reach, by any name or alias. The shim
+ * does not carry them; refusing them statically turns a part's attempt into a
+ * clear refusal instead of a runtime `undefined`.
+ */
+export const PART_BANNED_CAPABILITIES: readonly string[] = [
+  "Runtime",
+  "fork",
+  "forkDaemon",
+  "forkScoped",
+  "runFork",
+  "runPromise",
+  "runPromiseExit",
+  "runSync",
+  "runSyncExit",
+]
 
 /** Hard ceiling on a single part file's source size. */
 export const MAX_PART_SOURCE_BYTES = 24 * 1024
@@ -298,6 +340,34 @@ const alwaysTrueNames = (root: AstNode): ReadonlySet<string> => {
 
 const bannedIdentifiers: ReadonlySet<string> = new Set(PART_BANNED_IDENTIFIERS)
 const bannedMembers: ReadonlySet<string> = new Set(PART_BANNED_MEMBERS)
+const bannedCapabilities: ReadonlySet<string> = new Set(PART_BANNED_CAPABILITIES)
+const sdkExports: ReadonlySet<string> = new Set(PART_SDK_EXPORTS)
+const effectShimExports: ReadonlySet<string> = new Set(PART_EFFECT_SHIM_EXPORTS)
+
+/** A capability named anywhere - an identifier, a member, an import - is refused. */
+const capabilityViolation = (name: string | null): string | null =>
+  name !== null && bannedCapabilities.has(name) ? `capability "${name}" is not allowed` : null
+
+/** Named imports and re-exports must stay on the declared surface of a module. */
+const namedSurfaceViolation = (
+  node: AstNode,
+  allowed: ReadonlySet<string>,
+  moduleName: string,
+): string | null => {
+  if (node.type === "ExportAllDeclaration") return `export * from "${moduleName}" is not allowed`
+  for (const specifier of arrayField(node, "specifiers")) {
+    if (!isAstNode(specifier)) continue
+    if (specifier.type === "ImportDefaultSpecifier" || specifier.type === "ImportNamespaceSpecifier") {
+      return `"${moduleName}" must be imported by name`
+    }
+    const imported = nodeField(specifier, specifier.type === "ImportSpecifier" ? "imported" : "local")
+    const name = imported === null ? null : staticName(imported)
+    if (name !== null && !allowed.has(name)) {
+      return `"${name}" is not available from "${moduleName}"`
+    }
+  }
+  return null
+}
 
 /** Walk the parsed program and report the first construct the allowlist refuses. */
 const findPartViolation = (program: AstNode): string | null => {
@@ -307,12 +377,14 @@ const findPartViolation = (program: AstNode): string | null => {
     switch (node.type) {
       case "Identifier": {
         const name = stringField(node, "name")
-        return name !== null && bannedIdentifiers.has(name) ? `identifier "${name}" is not allowed` : null
+        if (name !== null && bannedIdentifiers.has(name)) return `identifier "${name}" is not allowed`
+        return capabilityViolation(name)
       }
       case "MemberExpression": {
         const property = nodeField(node, "property")
         const name = property === null ? null : staticName(property)
-        return name !== null && bannedMembers.has(name) ? `member access to "${name}" is not allowed` : null
+        if (name !== null && bannedMembers.has(name)) return `member access to "${name}" is not allowed`
+        return capabilityViolation(name)
       }
       case "Literal": {
         const value = node["value"]
@@ -340,7 +412,13 @@ const findPartViolation = (program: AstNode): string | null => {
         const source = nodeField(node, "source")
         if (source === null || source.type !== "Literal") return null
         const specifier = stringField(source, "value")
-        if (specifier === null || PART_IMPORT_ALLOWLIST.includes(specifier)) return null
+        if (specifier === null) return null
+        if (PART_IMPORT_ALLOWLIST.includes(specifier)) {
+          return namedSurfaceViolation(node, sdkExports, specifier)
+        }
+        if (specifier === PART_EFFECT_SHIM_MODULE) {
+          return namedSurfaceViolation(node, effectShimExports, specifier)
+        }
         return specifier.startsWith(".")
           ? `relative import "${specifier}" is not allowed; parts must be a single self-contained file`
           : `import "${specifier}" is not allowed`
@@ -496,11 +574,13 @@ export const guardPart = <P extends Part>(part: P, options: PartGuardOptions): P
     })
 
   if (part.kind === "actuator") {
-    const wrapTool = (tool: ToolDefinition): ToolDefinition => ({
-      ...tool,
-      handler: (input, context) =>
-        Effect.suspend(() => tool.handler(input, context)).pipe(
-          Effect.timeoutOption(timeoutMs),
+    const wrapTool = (tool: ToolDefinition): ToolDefinition => {
+      const handler = adaptPartHandler(tool.handler)
+      return {
+        ...tool,
+        handler: (input, context) =>
+          Effect.suspend(() => handler(input, context)).pipe(
+            Effect.timeoutOption(timeoutMs),
           Effect.catchCause((cause) =>
             recordFault(`tool ${tool.name} threw: ${String(cause)}`).pipe(
               Effect.map(
@@ -537,7 +617,8 @@ export const guardPart = <P extends Part>(part: P, options: PartGuardOptions): P
             return Effect.succeed(maybeResult)
           }),
         ),
-    })
+      }
+    }
     return { ...part, tools: part.tools.map(wrapTool) }
   }
 

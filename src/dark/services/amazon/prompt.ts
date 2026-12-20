@@ -7,13 +7,24 @@ import type { OrderFile } from "../../../vigil/body/computer/apps/amazon"
  * importing ONLY from `"dark/parts"` (and optionally `"effect"`).
  */
 
+/**
+ * Prompts for Dark's automated Amazon fulfillment service (Savant).
+ *
+ * Every part must be ONE self-contained TypeScript file (`index.ts`, <= 24 KB)
+ * importing ONLY from `"dark/parts"`. For one release `"effect"` still resolves
+ * to a capability-only shim: `Effect.sync`, `succeed`, `fail` and `gen`, never
+ * fibers or a runtime.
+ */
+
 const SDK_REFERENCE = `Hard constraints:
 - ONE single self-contained TypeScript file (<= 24 KB).
 - Allowed imports ONLY:
   - \`import { defineSense, defineActuator, definePromptSection, createBoundedStore, ok, refuse, textField, numberField, booleanField, contentField, stringListField } from "dark/parts"\`
-  - \`import { Effect, Schedule, Duration } from "effect"\` (only if needed)
+  - \`import { Effect } from "effect"\` (one-release compatibility shim; ONLY \`Effect.sync\`, \`Effect.succeed\`, \`Effect.fail\` and \`Effect.gen\` exist)
+- Tool handlers may return a plain result, a promise, or an Effect - the host adapts all three.
 - FORBIDDEN:
   - Any other import (\`bun\`, \`node:*\`, npm packages, or relative \`./\` / \`../\` paths).
+  - Fibers, scheduling and runtimes: \`forkDaemon\`, \`forkScoped\`, \`fork\`, \`runFork\`, \`runPromise\`, \`runSync\`, \`Runtime\`, \`Schedule\`, \`Duration\`, \`Effect.sleep\`, \`Effect.forever\`.
   - Dynamic \`import()\`, \`require\`, \`eval\`, \`Function\`, \`Bun\`, \`Deno\`, \`process\`, \`globalThis\`, \`global\`, \`window\`, \`self\`, \`fetch\`, \`WebSocket\`, \`Worker\`, \`setInterval\`, \`setTimeout\`, \`Reflect\`, \`Proxy\`.
   - Unbounded loops (\`while (true)\`, \`for (;;)\`) or large allocations. Keep all loops bounded and memory tiny (use \`createBoundedStore()\` if you need state).
   - Keep tool outputs concise (<= 4 KB) and fast (<< 3s).
@@ -34,7 +45,6 @@ Exact export shapes (export default):
    \`\`\`
 2. \`kind: "actuator"\`:
    \`\`\`ts
-   import { Effect } from "effect"
    import { defineActuator, ok, refuse, textField } from "dark/parts"
    export default defineActuator({
      name: "<part_name>",
@@ -43,7 +53,7 @@ Exact export shapes (export default):
          name: "<part_name>.<verb>",
          description: "What this tool does.",
          fields: [{ name: "input", type: "string", description: "...", required: true }],
-         handler: (input) => Effect.sync(() => ok("...")),
+         handler: (input) => ok("..."),
        },
      ],
    })
@@ -54,7 +64,10 @@ Exact export shapes (export default):
    import { defineSense } from "dark/parts"
    export default defineSense({
      name: "<part_name>",
-     start: (emit) => Effect.forkScoped(Effect.forever(Effect.sleep("60 seconds").pipe(Effect.andThen(emit("..."))))).pipe(Effect.asVoid),
+     start: (emit) =>
+       Effect.gen(function* () {
+         yield* emit("...")
+       }),
    })
    \`\`\``
 
