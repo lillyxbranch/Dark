@@ -6,6 +6,7 @@ import { join } from "node:path"
 import type { ToolContext, ToolResult } from "../../../src/vigil/body/computer/app"
 import { fileAmazonWorld, makeAmazonApp, type OrderFile } from "../../../src/vigil/body/computer/apps/amazon"
 import { inMemoryParts, registryBody } from "../../../src/vigil/body/parts/loader"
+import type { PartsBody } from "../../../src/vigil/body/parts/loader"
 import { makeLimits } from "../../../src/vigil/body/computer/limits"
 
 const ROOM = "room-07"
@@ -250,6 +251,38 @@ describe("amazon: the one way I grow", () => {
     const second = await call(amazon, "amazon.activate", { part_id: "part_b" })
     expect(second.isError).toBe(true)
     expect(second.content).toContain("1")
+  })
+
+  test("two interleaved activations cannot both take the last slot", async () => {
+    const { inventoryDir, world: amazonWorld } = world()
+    for (const id of ["part_a", "part_b"]) {
+      mkdirSync(join(inventoryDir, id), { recursive: true })
+      writeFileSync(join(inventoryDir, id, "part.json"), JSON.stringify({ id, name: id, kind: "sense" }))
+    }
+    const registry = inMemoryParts()
+    const base = registryBody(registry)
+    // Attaching a real part yields while it loads; the cap must hold across that gap.
+    const yieldingBody: PartsBody = {
+      ...base,
+      activate: (partId, at) => Effect.yieldNow.pipe(Effect.andThen(base.activate(partId, at))),
+    }
+    const amazon = makeAmazonApp({
+      world: amazonWorld,
+      room: ROOM,
+      parts: yieldingBody,
+      limits: limits(),
+      maxActiveParts: 1,
+    })
+    const tool = amazon.tools.find((entry) => entry.name === "amazon.activate")
+    if (tool === undefined) throw new Error("amazon.activate is missing")
+    const activate = (partId: string) => tool.handler({ part_id: partId }, context())
+
+    const results = await Effect.runPromise(
+      Effect.all([activate("part_a"), activate("part_b")], { concurrency: "unbounded" }),
+    )
+
+    expect(results.filter((result) => result.isError === undefined)).toHaveLength(1)
+    expect(registry.all().filter((record) => record.active)).toHaveLength(1)
   })
 
   test("feedback about a delivered part is written down", async () => {

@@ -78,11 +78,12 @@ export const makeChatApp = (options: ChatOptions): App => {
         const text = contentField(input, "text")
         if (text === undefined) return refuse("I need something to say.")
         if (text.length > MAX_MESSAGE_CHARS) return refuse(`A message carries at most ${MAX_MESSAGE_CHARS} characters.`)
-        const decision = options.limits.check("chat.send", context.at)
+        // Spend before speaking: the decision and the spend are one step, so
+        // two interleaved sends can never both pass on the last allowance.
+        const decision = options.limits.consumeIfAllowed("chat.send", context.at)
         if (!decision.allowed) return refuse(decision.message)
         yield* options.bus.send(text)
         log.append({ from: options.from, text, ts: context.at.wall })
-        options.limits.consume("chat.send", context.at)
         return ok("I said it.")
       }),
   }
