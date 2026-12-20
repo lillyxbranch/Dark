@@ -115,8 +115,10 @@ export const makeStateStore = (db: Database, now: () => Date) => {
       }
     },
 
-    writeDrives: (levels: Readonly<Record<string, number>>): DriveState => {
-      const at = now().toISOString()
+    writeDrives: (levels: Readonly<Record<string, number>>, feltAt?: string): DriveState => {
+      // The caller may know when the levels were true (a tick's wake) - a
+      // readable time is kept verbatim so drift never restarts at the write.
+      const at = feltAt !== undefined && !Number.isNaN(Date.parse(feltAt)) ? feltAt : now().toISOString()
       db.transaction(() => {
         clearDrives.run()
         for (const [name, level] of Object.entries(levels)) saveDrive.run(name, level, at)

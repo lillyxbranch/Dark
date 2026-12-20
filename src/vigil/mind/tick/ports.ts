@@ -215,6 +215,12 @@ export interface TickCommit {
   readonly focus: Thread | null
   /** How I feel after the turn. */
   readonly drives: DriveLevels
+  /**
+   * When those drives were felt: the tick's start. Persisting it keeps drift
+   * honest across retries and long turns - the time a turn took is drifted by
+   * the next wake instead of being lost between the two.
+   */
+  readonly feltAt: string
   /** Memories that surfaced this tick and should be strengthened. */
   readonly touched: readonly MemoryId[]
 }
