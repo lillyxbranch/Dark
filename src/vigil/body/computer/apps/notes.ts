@@ -129,9 +129,15 @@ export const makeNotesApp = (options: NotesOptions = {}): App => {
         if (title === undefined) return refuse("I need a title for the note.")
         if (text === undefined) return refuse("I need something to add.")
         const current = store.get(title)
-        const refused = roomFor(title, `${current ?? ""}${text}`)
+        const joined =
+          current === undefined || current.length === 0
+            ? text
+            : current.endsWith("\n") || text.startsWith("\n")
+              ? `${current}${text}`
+              : `${current}\n${text}`
+        const refused = roomFor(title, joined)
         if (refused !== undefined) return refuse(refused)
-        store.set(title, current === undefined ? text : `${current}${text}`)
+        store.set(title, joined)
         return ok(`I added it to ${title}.`)
       }),
   }
