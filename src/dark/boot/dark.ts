@@ -7,7 +7,7 @@ import { makeSavant } from "../../providers/subq/savant"
 import { makeSnap } from "../../providers/subq/snap"
 import { DEFAULT_ROOM_ID, defaultDataDir, type DarkOptions } from "../cli/options"
 import { makeEventLog } from "../logging/event-log"
-import { fileSink, prefixedSink, stderrSink } from "../logging/sinks"
+import { fileSink, prefixedSink, stderrSink, type FileSink } from "../logging/sinks"
 import { prepareRoom, type RoomLayout } from "../rooms/layout"
 import { listRoomDirs, watchAmazon } from "../services/amazon/watch"
 import { makeChatHub } from "../services/chat/bus"
@@ -55,6 +55,8 @@ export interface DarkRuntime {
   readonly room?: RoomProgram
   /** Restart policy for supervised rooms; defaults to `defaultSupervision`. */
   readonly supervision?: Partial<SupervisionConfig>
+  /** How the world opens its one log file; tests count or script the writer. */
+  readonly logFile?: (path: string) => FileSink
 }
 
 /**
@@ -82,8 +84,9 @@ export const darkMain = (options: DarkOptions, runtime: DarkRuntime = {}) =>
 
       // One writer per log file: the world, Amazon and every room all append
       // to dark.jsonl through this single buffered sink, so their lines stay
-      // in order and one flush covers them all.
-      const worldJsonl = fileSink(worldLogPath)
+      // in order, rotation has one owner, and one flush covers them all.
+      const openLogFile = runtime.logFile ?? fileSink
+      const worldJsonl = openLogFile(worldLogPath)
       // One semaphore for the whole world: every room's Savant and Snap and
       // the Amazon service's clients share it, so the API sees a bounded
       // number of requests no matter how many rooms are alive.
