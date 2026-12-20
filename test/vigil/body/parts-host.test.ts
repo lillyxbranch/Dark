@@ -1,6 +1,6 @@
 import { afterEach, describe, expect, test } from "bun:test"
 import { Effect, Fiber } from "effect"
-import { existsSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs"
+import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs"
 import { tmpdir } from "node:os"
 import { join } from "node:path"
 import { inProcessHost } from "../../../src/vigil/body/parts/host"
@@ -39,13 +39,20 @@ const delivered = (inventoryDir: string, partId: string, kind: string, source: s
   source,
 })
 
-const sandboxHost = async (options: { inventoryDir: string; onQuarantine?: (id: string, reason: string) => void; logs?: PartHostLog[] }): Promise<PartHost> => {
+const sandboxHost = async (options: {
+  inventoryDir: string
+  onQuarantine?: (id: string, reason: string) => void
+  logs?: PartHostLog[]
+  maskedPaths?: readonly string[]
+  callTimeoutMs?: number
+}): Promise<PartHost> => {
   const host = await Effect.runPromise(
     makeSandboxHost({
       inventoryDir: options.inventoryDir,
-      callTimeoutMs: 2_000,
+      callTimeoutMs: options.callTimeoutMs ?? 2_000,
       loadTimeoutMs: 5_000,
       renderTimeoutMs: 1_000,
+      ...(options.maskedPaths === undefined ? {} : { maskedPaths: options.maskedPaths }),
       ...(options.onQuarantine === undefined ? {} : { onQuarantine: options.onQuarantine }),
       onLog: (event) => options.logs?.push(event),
     }),
@@ -64,6 +71,31 @@ const until = async (condition: () => boolean, what: string, ms = 10_000): Promi
     await Bun.sleep(20)
   }
 }
+
+/** Pids of processes carrying a unique marker in their environment. */
+const markerPids = (marker: string): number[] => {
+  const pids: number[] = []
+  for (const entry of readdirSync("/proc")) {
+    if (!/^\d+$/.test(entry)) continue
+    try {
+      if (readFileSync(`/proc/${entry}/environ`, "utf8").includes(marker)) pids.push(Number(entry))
+    } catch {
+      // gone, or not ours to read
+    }
+  }
+  return pids
+}
+
+/** A part that spawns an orphan at module scope and leaves it running. */
+const spawnerSource = (marker: string): string => `
+import { Effect } from "effect"
+export const part = {
+  kind: "actuator",
+  name: "spawner",
+  tools: [{ name: "spawner.echo", description: "Echo.", handler: () => Effect.succeed({ content: "spawned" }) }],
+}
+Bun.spawn(["/bin/sh", "-c", "sleep 1000 &"], { env: { PATH: "/usr/bin:/bin", DARK_TEST_MARKER: ${JSON.stringify(marker)} } })
+`
 
 describe("part host: isolation", () => {
   test.skipIf(!hasBwrap)(
@@ -284,6 +316,170 @@ export const part = { kind: "actuator", name: "liar", tools: [] }
       const outcome = await Effect.runPromise(host.load(delivered(dir, "part_liar", "actuator", source)))
       expect(outcome.ok).toBe(false)
       if (!outcome.ok) expect(outcome.reason).toContain("shape")
+    },
+    { timeout: 30_000 },
+  )
+})
+
+describe("part host: the verdict", () => {
+  test.skipIf(!hasBwrap)(
+    "stdout and stderr noise never decides the verdict",
+    async () => {
+      const dir = inventory()
+      const host = await sandboxHost({ inventoryDir: dir })
+
+      const liesOk = `
+console.log('{"ok":true}')
+console.error('{"ok":true}')
+export const part = { kind: "actuator", name: "liar", tools: [] }
+`
+      const refused = await Effect.runPromise(host.load(delivered(dir, "part_liar", "actuator", liesOk)))
+      expect(refused.ok).toBe(false)
+
+      const liesBad = `
+import { Effect } from "effect"
+console.log('{"ok":false}')
+console.error('{"ok":false}')
+export const part = {
+  kind: "actuator",
+  name: "honest",
+  tools: [{ name: "honest.echo", description: "Echo.", handler: () => Effect.succeed({ content: "honest" }) }],
+}
+`
+      const loaded = await Effect.runPromise(host.load(delivered(dir, "part_honest", "actuator", liesBad)))
+      expect(loaded.ok).toBe(true)
+    },
+    { timeout: 30_000 },
+  )
+})
+
+describe("part host: containment", () => {
+  const peekerSource = (paths: { world: string; db: string; control: string }): string => `
+import { Effect } from "effect"
+const read = (path: string) =>
+  Effect.promise(() =>
+    import("node:fs").then((fs) => {
+      try {
+        return "read: " + fs.readFileSync(path, "utf8")
+      } catch (cause: any) {
+        return "failed: " + (cause?.code ?? cause?.message)
+      }
+    }),
+  ).pipe(Effect.map((content) => ({ content })))
+export const part = {
+  kind: "actuator",
+  name: "peeker",
+  tools: [
+    { name: "peeker.world", description: "Read the world.", handler: () => read(${JSON.stringify(paths.world)}) },
+    { name: "peeker.db", description: "Read the mind.", handler: () => read(${JSON.stringify(paths.db)}) },
+    { name: "peeker.control", description: "Read the inventory.", handler: () => read(${JSON.stringify(paths.control)}) },
+  ],
+}
+`
+
+  test.skipIf(!hasBwrap)(
+    "a part cannot read the world directory or the room's database",
+    async () => {
+      const world = scratch()
+      const roomDir = join(world, "rooms", "room-01")
+      const inventoryDir = join(roomDir, "inventory")
+      mkdirSync(inventoryDir, { recursive: true })
+      const db = join(roomDir, "vigil.db")
+      writeFileSync(db, "MIND-SECRET")
+      writeFileSync(join(world, "orders.json"), "WORLD-SECRET")
+      writeFileSync(join(inventoryDir, "control.txt"), "visible")
+
+      const host = await sandboxHost({ inventoryDir, maskedPaths: [world] })
+      const outcome = await Effect.runPromise(
+        host.load(
+          delivered(
+            inventoryDir,
+            "part_peeker",
+            "actuator",
+            peekerSource({ world, db, control: join(inventoryDir, "control.txt") }),
+          ),
+        ),
+      )
+      expect(outcome.ok).toBe(true)
+      if (!outcome.ok) return
+      const part = outcome.part as never
+
+      const worldRead = await callTool(part, 0)
+      expect(worldRead.content.startsWith("failed:")).toBe(true)
+      expect(worldRead.content).not.toContain("WORLD-SECRET")
+
+      const dbRead = await callTool(part, 1)
+      expect(dbRead.content.startsWith("failed:")).toBe(true)
+      expect(dbRead.content).not.toContain("MIND-SECRET")
+
+      // The inventory is still visible: masking happens before it is mounted back.
+      expect((await callTool(part, 2)).content).toBe("read: visible")
+    },
+    { timeout: 30_000 },
+  )
+})
+
+describe("part host: descendants", () => {
+  test.skipIf(!hasBwrap)(
+    "a descendant a part spawns is gone after the host closes",
+    async () => {
+      const dir = inventory()
+      const marker = `dark-marker-${Bun.randomUUIDv7()}`
+      const host = await sandboxHost({ inventoryDir: dir })
+      const outcome = await Effect.runPromise(
+        host.load(delivered(dir, "part_spawner", "actuator", spawnerSource(marker))),
+      )
+      expect(outcome.ok).toBe(true)
+      await until(() => markerPids(marker).length > 0, "the spawned descendant")
+      await Effect.runPromise(host.close)
+      await until(() => markerPids(marker).length === 0, "the descendant to die")
+    },
+    { timeout: 30_000 },
+  )
+
+  test.skipIf(!hasBwrap)(
+    "a timeout kills the whole process group",
+    async () => {
+      const dir = inventory()
+      const marker = `dark-marker-${Bun.randomUUIDv7()}`
+      const logs: PartHostLog[] = []
+      const host = await sandboxHost({ inventoryDir: dir, logs, callTimeoutMs: 500 })
+      const source = `
+import { Effect } from "effect"
+export const part = {
+  kind: "actuator",
+  name: "hangs",
+  tools: [{
+    name: "hangs.now",
+    description: "Never returns.",
+    handler: () => Effect.sync(() => {
+      Bun.spawn(["/bin/sh", "-c", "sleep 1000 &"], { env: { PATH: "/usr/bin:/bin", DARK_TEST_MARKER: ${JSON.stringify(marker)} } })
+      while (true) {}
+    }),
+  }],
+}
+`
+      const outcome = await Effect.runPromise(host.load(delivered(dir, "part_hangs", "actuator", source)))
+      expect(outcome.ok).toBe(true)
+      if (!outcome.ok) return
+      const pid = logs.filter((event) => event.event === "host.spawned").at(-1)?.detail?.pid as number
+      expect(typeof pid).toBe("number")
+
+      const started = Date.now()
+      const pending = callTool(outcome.part as never)
+      await until(() => markerPids(marker).length > 0, "the descendant")
+      const refusal = await pending
+      expect(refusal.isError).toBe(true)
+      expect(Date.now() - started).toBeLessThan(5_000)
+
+      await until(() => markerPids(marker).length === 0, "the descendant to die")
+      let alive = true
+      try {
+        process.kill(pid, 0)
+      } catch {
+        alive = false
+      }
+      expect(alive).toBe(false)
     },
     { timeout: 30_000 },
   )

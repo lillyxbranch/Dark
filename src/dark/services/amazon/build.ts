@@ -15,6 +15,8 @@ export const MAX_REPAIR_ATTEMPTS = 2
 export interface AmazonDeps {
   readonly ordersDir: string
   readonly inventoryDir: string
+  /** The world volume; verification's sandbox masks it from generated parts. */
+  readonly worldDir?: string
   readonly generate: (prompt: string, options?: { readonly effort?: ReasoningEffort }) => Effect.Effect<string, unknown>
   readonly decide?: Decide
   readonly now?: () => Date
@@ -147,7 +149,11 @@ export const processOrder = (entry: OrderEntry, deps: AmazonDeps): Effect.Effect
 
       const source = extractTypeScript(generated)
       lastSource = source
-      const verification = yield* Effect.promise(() => verifyGeneratedSource(baseManifest, source))
+      const verification = yield* Effect.promise(() =>
+        verifyGeneratedSource(baseManifest, source, {
+          ...(deps.worldDir === undefined ? {} : { maskedPaths: [deps.worldDir] }),
+        }),
+      )
       if (verification.ok) {
         const partDir = join(deps.inventoryDir, partId)
         mkdirSync(partDir, { recursive: true })

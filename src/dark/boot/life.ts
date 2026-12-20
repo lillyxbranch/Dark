@@ -335,6 +335,9 @@ export const startLife = (options: LifeOptions): Effect.Effect<void, never, Scop
       options.host ??
       (yield* makeSandboxHost({
         inventoryDir,
+        // A part sees the world's volume only as an empty shelf: its own
+        // inventory is mounted back after the mask.
+        maskedPaths: [options.worldDir],
         onQuarantine: (partId, reason) => Queue.offerUnsafe(quarantined, { partId, reason }),
         onLog: (event) => log.emit({ type: "vigil.part.host", source: "vigil", data: { ...event } }),
       }))
