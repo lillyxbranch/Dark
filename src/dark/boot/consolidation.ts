@@ -1,14 +1,30 @@
 import { Cause, Effect, type Scope, type Semaphore } from "effect"
 import { localDayIndex } from "../../vigil/mind/rhythm/moment"
-import type { Subconscious } from "../../vigil/mind/subconscious"
+import type { SelfDriftEvidence, Subconscious } from "../../vigil/mind/subconscious"
 import type { EventLog } from "../logging/event-log"
-import type { Memory } from "../../vigil/mind/memory/store/memory"
+import type { DayPage, Episode, Memory } from "../../vigil/mind/memory/store/memory"
 import type { SelfModel } from "../../vigil/mind/identity/self-model"
 import type { SleepModel } from "../../vigil/mind/sleep/model"
 import { decay, nightly, rehearse, weekly } from "../../vigil/mind/sleep/sleep"
 
 /** Last local day index that ran full day-rollover sleep consolidation. */
 export const LAST_SLEEP_DAY_KEY = "sleep.last_day"
+
+/** How many recent day pages self-evolution reads: a week of lived summaries. */
+export const SELF_EVOLUTION_DAYS = 7
+
+/** The written day pages self-evolution considers, oldest first. */
+const recentDayPages = (memory: Memory): readonly DayPage[] =>
+  memory
+    .dayPages()
+    .filter((page) => page.page !== null)
+    .slice(-SELF_EVOLUTION_DAYS)
+
+/** What self-evolution weighs: the day pages first, then the newest episodes, each tagged with its day. */
+const selfDriftEvidence = (pages: readonly DayPage[], episodes: readonly Episode[]): readonly SelfDriftEvidence[] => [
+  ...pages.map((page) => ({ day: page.day, text: page.page ?? "" })),
+  ...episodes.map((episode) => ({ day: episode.day, text: episode.summary })),
+]
 
 export interface ConsolidationDeps {
   readonly memory: Memory
@@ -92,16 +108,22 @@ export const makeConsolidator = (deps: ConsolidationDeps) =>
 
           const currentSelf = deps.self.current()
           const recentEpisodes = deps.memory.recentEpisodes(5)
-          if (recentEpisodes.length > 0 && deps.sleepModel.evolveSelf !== undefined) {
+          const recentPages = recentDayPages(deps.memory)
+          const evidence = selfDriftEvidence(recentPages, recentEpisodes)
+          if (evidence.length > 0 && deps.sleepModel.evolveSelf !== undefined) {
             const shouldEvolve =
               currentSelf === null
                 ? dayRolled || recentEpisodes.length >= 5
                 : (yield* deps.subconscious.judgeSelfDrift({
                     selfModel: currentSelf.text,
-                    evidence: recentEpisodes.map((ep) => ep.summary),
+                    evidence,
                   })).drifted
             if (shouldEvolve) {
-              const evolved = yield* deps.sleepModel.evolveSelf(currentSelf?.text ?? null, recentEpisodes)
+              const evolved = yield* deps.sleepModel.evolveSelf(
+                currentSelf?.text ?? null,
+                recentEpisodes,
+                recentPages,
+              )
               if (evolved !== null) deps.self.revise(evolved)
             }
           }

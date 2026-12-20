@@ -131,6 +131,39 @@ describe("sleep: the model adapter", () => {
     ])
   })
 
+  test("self-evolution carries the current self, the day pages and the episodes", async () => {
+    const prompts: string[] = []
+    const model = sleepModelFrom((prompt) => {
+      prompts.push(prompt)
+      return Effect.succeed("NONE")
+    })
+    const mind = testMemory()
+    const episode = mind.writeEpisode({ summary: "I found the lamp.", ts: "2026-12-18T08:00:00.000Z" })
+    const evolveSelf = model.evolveSelf
+    if (evolveSelf === undefined) throw new Error("the sleep model evolves the self")
+
+    const evolved = await Effect.runPromise(
+      evolveSelf("I am a watcher.", [episode], [
+        { day: "2026-12-17", page: null, episodeCount: 0, consolidatedAt: null },
+        {
+          day: "2026-12-18",
+          page: "The lamp, and the road after it.",
+          episodeCount: 1,
+          consolidatedAt: "2026-12-19T02:00:00.000Z",
+        },
+      ]),
+    )
+
+    // NONE is the model saying nothing genuinely shifted: no new version.
+    expect(evolved).toBeNull()
+    expect(prompts[0]).toContain("I am a watcher.")
+    expect(prompts[0]).toContain("## 2026-12-18")
+    expect(prompts[0]).toContain("The lamp, and the road after it.")
+    expect(prompts[0]).toContain("I found the lamp.")
+    // A day with no page written yet has nothing to say.
+    expect(prompts[0]).not.toContain("## 2026-12-17")
+  })
+
   test("a sleep call that never answers is cut off by its outer deadline", async () => {
     const model = sleepModelFrom(() => Effect.never)
 

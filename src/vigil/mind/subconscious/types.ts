@@ -136,10 +136,16 @@ export interface TickJudgment {
   readonly recallScores?: Readonly<Record<string, number>>
 }
 
+/** One piece of recent evidence, and the day it was lived: corroboration needs both. */
+export interface SelfDriftEvidence {
+  readonly day: string
+  readonly text: string
+}
+
 /** Input for checking whether new evidence contradicts or outgrows the current self-model. */
 export interface SelfDriftToJudge {
   readonly selfModel: string
-  readonly evidence: readonly string[]
+  readonly evidence: readonly SelfDriftEvidence[]
 }
 
 /** Snap's verdict on whether Vigil's self-model feels stale or contradicted. */

@@ -21,6 +21,11 @@ export interface Moment {
   readonly existedBeats: number
   /** Ticks actually experienced. */
   readonly livedTicks: number
+  /**
+   * Lost beats that are news: what grew since the last count announced.
+   * Zero once the gap has been spoken, however large the whole gap is.
+   */
+  readonly lostDelta: number
 }
 
 /** Beats I existed through without living them (restarts, pauses). */
@@ -64,6 +69,8 @@ export interface MomentInput {
   readonly existedBeats?: number
   /** Defaults to the local beat. */
   readonly livedTicks?: number
+  /** Lost beats not announced yet; defaults to none. */
+  readonly lostDelta?: number
 }
 
 export const momentAt = (input: MomentInput): Moment => ({
@@ -73,4 +80,5 @@ export const momentAt = (input: MomentInput): Moment => ({
   day: localDayName(input.bornAt ?? input.wall, input.localBeat),
   existedBeats: input.existedBeats ?? input.worldBeat,
   livedTicks: input.livedTicks ?? input.localBeat,
+  lostDelta: Math.max(0, input.lostDelta ?? 0),
 })
