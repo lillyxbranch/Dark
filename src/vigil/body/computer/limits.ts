@@ -171,15 +171,14 @@ export const makeLimits = (
       const counted = current.kind === "counted" ? current.counted : fresh(at.day)
 
       if (counted.lastBeat === at.beat) {
-        return { allowed: false, reason: "burst", message: `Only one ${label} per beat.` }
+        return { allowed: false, reason: "burst", message: `${label}: one at a time.` }
       }
       if (rule.perDay !== undefined && counted.used >= rule.perDay) {
         return { allowed: false, reason: "quota", message: `No ${label} left today.` }
       }
       const cooldown = rule.cooldownBeats ?? 0
       if (counted.lastBeat !== null && at.beat - counted.lastBeat < cooldown) {
-        const ready = counted.lastBeat + cooldown - at.beat
-        return { allowed: false, reason: "cooldown", message: `${label} ready again in ${ready} beats.` }
+        return { allowed: false, reason: "cooldown", message: `${label}: ready again soon.` }
       }
       store.write(key, { day: at.day, used: counted.used + 1, lastBeat: at.beat })
       return { allowed: true }

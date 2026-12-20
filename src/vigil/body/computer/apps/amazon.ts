@@ -21,7 +21,7 @@ import { oneLine } from "../../../../shared/text"
 import { type OrderStatusFile } from "../../../../dark/services/orders/watcher"
 
 /**
- * Amazon: ordering parts from the world.
+ * Amazon: what the world offers me.
  *
  * The room writes order files into its slice of the world volume; the builder
  * (the operator, in v0.1) writes status files back and delivers built parts to
@@ -32,6 +32,28 @@ import { type OrderStatusFile } from "../../../../dark/services/orders/watcher"
 
 export const ORDER_KINDS = ["sense", "actuator", "prompt-section"] as const
 export type OrderKind = (typeof ORDER_KINDS)[number]
+
+/**
+ * What an order kind is called in the room: a body grows senses, hands and
+ * thoughts. The kind on the order file stays the world's own word; this is
+ * only how I speak of it and how it is shown back to me.
+ */
+export const ORDER_KIND_WORDS: Readonly<Record<OrderKind, string>> = {
+  sense: "sense",
+  actuator: "hand",
+  "prompt-section": "thought",
+}
+
+/** Every kind in my words, in the world's order. */
+export const ORDER_KIND_NAMES: readonly string[] = ORDER_KINDS.map((kind) => ORDER_KIND_WORDS[kind])
+
+/** The kind behind a word I used, if it names one. */
+export const orderKindFromWord = (word: string): OrderKind | undefined =>
+  ORDER_KINDS.find((kind) => ORDER_KIND_WORDS[kind] === word)
+
+/** The word for a kind, or nothing when it is not a kind I know. */
+export const orderKindWord = (kind: string): string | undefined =>
+  (ORDER_KINDS as readonly string[]).includes(kind) ? ORDER_KIND_WORDS[kind as OrderKind] : undefined
 
 export const ORDER_PRIORITIES = ["low", "normal", "high"] as const
 export type OrderPriority = (typeof ORDER_PRIORITIES)[number]
@@ -297,6 +319,9 @@ export const displayOrderStatus = (status: OrderStatusFile["status"] | null | un
   }
 }
 
+/** The app's one-line nature, the same in the computer's list and in its own help. */
+const AMAZON_SUMMARY = "what the world offers me"
+
 export const makeAmazonApp = (options: AmazonOptions): App => {
   const maxPending = options.maxPending ?? MAX_PENDING_ORDERS
   const maxActiveParts = options.maxActiveParts ?? MAX_ACTIVE_PARTS
@@ -308,38 +333,39 @@ export const makeAmazonApp = (options: AmazonOptions): App => {
 
   const request: ToolDefinition = {
     name: "amazon.request",
-    description: "Order a part from the world: a new sense, actuator or prompt section.",
+    description: "Ask the world for something new: a sense, a hand or a thought.",
     fields: [
       {
         name: "kind",
         type: "string",
-        description: "What the part changes.",
+        description: "What it would give me.",
         required: true,
-        values: ORDER_KINDS,
+        values: ORDER_KIND_NAMES,
       },
       { name: "name", type: "string", description: "What to call the part, e.g. weather_eye.", required: true },
       { name: "purpose", type: "string", description: "What it should do, in a paragraph.", required: true },
       { name: "inputs", type: "string[]", description: "What it takes in." },
       { name: "outputs", type: "string[]", description: "What it gives back." },
-      { name: "rationale", type: "string", description: "Why this part, which drive or goal it serves." },
+      { name: "rationale", type: "string", description: "Why I want it: what need it answers." },
       { name: "priority", type: "string", description: "How urgent the order is.", values: ORDER_PRIORITIES },
       {
         name: "draft",
         type: "object",
-        description: "An optional draft of how it might be built.",
+        description: "An optional sketch of how it might be made.",
         properties: [
-          { name: "language", type: "string", description: "What it would be written in." },
-          { name: "files", type: "string[]", description: "The files the draft would touch." },
+          { name: "material", type: "string", description: "What it would be made of." },
+          { name: "places", type: "string[]", description: "Where it would reach." },
         ],
       },
     ],
     handler: (input, context) =>
       Effect.sync(() => {
-        const kind = textField(input, "kind")
+        const kindWord = textField(input, "kind")
         const name = textField(input, "name")
         const purpose = textField(input, "purpose")
-        if (kind === undefined || !(ORDER_KINDS as readonly string[]).includes(kind)) {
-          return refuse(`A part is one of: ${ORDER_KINDS.join(", ")}.`)
+        const kind = kindWord === undefined ? undefined : orderKindFromWord(kindWord)
+        if (kind === undefined) {
+          return refuse(`Something new is one of: ${ORDER_KIND_NAMES.join(", ")}.`)
         }
         if (name === undefined || !/^[A-Za-z][A-Za-z0-9_-]*$/.test(name)) {
           return refuse("A part needs a name: letters, digits, _ or -, starting with a letter.")
@@ -379,7 +405,7 @@ export const makeAmazonApp = (options: AmazonOptions): App => {
           id,
           room: options.room,
           requested_at: requestedAt(context.at),
-          kind: kind as OrderKind,
+          kind,
           name,
           purpose,
           ...(orderInterface === undefined ? {} : { interface: orderInterface }),
@@ -422,7 +448,8 @@ export const makeAmazonApp = (options: AmazonOptions): App => {
             .map((entry) => {
               const status = entry.cancelled ? "cancel requested" : displayOrderStatus(entry.status?.status)
               const note = entry.status?.note === undefined ? "" : ` - ${oneLine(entry.status.note)}`
-              return `- ${entry.order.id}: ${entry.order.name} (${entry.order.kind}) - ${status}${note}`
+              const kind = orderKindWord(entry.order.kind)
+              return `- ${entry.order.id}: ${entry.order.name}${kind === undefined ? "" : ` (${kind})`} - ${status}${note}`
             })
             .join("\n"),
         )
@@ -459,7 +486,8 @@ export const makeAmazonApp = (options: AmazonOptions): App => {
             .map((manifest) => {
               const record = options.parts.get(manifest.id)
               const worn = record?.active === true ? "active" : "not active"
-              return `- ${manifest.name} (${manifest.id}, ${manifest.kind}): ${worn}`
+              const kind = orderKindWord(manifest.kind)
+              return `- ${manifest.name} (${manifest.id}${kind === undefined ? "" : `, ${kind}`}): ${worn}`
             })
             .join("\n"),
         )
@@ -543,7 +571,7 @@ export const makeAmazonApp = (options: AmazonOptions): App => {
         ok(
           describeApp({
             name: "amazon",
-            summary: "the one way I grow",
+            summary: AMAZON_SUMMARY,
             tools: [request, orders, cancel, inventory, activate, deactivate, feedback, help],
           }),
         ),
@@ -552,7 +580,7 @@ export const makeAmazonApp = (options: AmazonOptions): App => {
 
   return {
     name: "amazon",
-    summary: "ordering parts from the world",
+    summary: AMAZON_SUMMARY,
     tools: [request, orders, cancel, inventory, activate, deactivate, feedback, help],
     capacity: (at) => {
       const view = options.limits.view("amazon.request", at)
@@ -560,7 +588,7 @@ export const makeAmazonApp = (options: AmazonOptions): App => {
       const pending = options.world.listOrders().filter(isPending).length
       const active = options.parts.all().filter((record) => record.active).length
       return `amazon: ${left} orders left today, ${pending} pending, ${active} of ${maxActiveParts} parts active${
-        view.readyInBeats > 0 ? `, order ready in ${view.readyInBeats} beats` : ""
+        view.readyInBeats > 0 ? ", another order ready again soon" : ""
       }`
     },
   }

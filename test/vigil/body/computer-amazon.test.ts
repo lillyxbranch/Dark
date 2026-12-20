@@ -45,7 +45,7 @@ const call = async (app: ReturnType<typeof makeAmazonApp>, name: string, input: 
 const orderFiles = (ordersDir: string): string[] =>
   readdirSync(ordersDir).filter((file) => file.endsWith(".json") && !file.includes(".status.") && !file.includes(".cancel."))
 
-describe("amazon: the one way I grow", () => {
+describe("amazon: what the world offers me", () => {
   test("requesting a part writes an order file the builder can read", async () => {
     const { ordersDir, world: amazonWorld } = world()
     let next = 0
@@ -58,7 +58,7 @@ describe("amazon: the one way I grow", () => {
     })
 
     const result = await call(amazon, "amazon.request", {
-      kind: "actuator",
+      kind: "hand",
       name: "extra_hand",
       purpose: "a second pair of hands for notes",
       rationale: "my curiosity wants more reach",

@@ -121,7 +121,7 @@ export const makeChatApp = (options: ChatOptions): App => {
     capacity: (at) => {
       const view = options.limits.view("chat.send", at)
       const left = view.remaining === null ? "unlimited" : `${view.remaining} of ${view.limit}`
-      return `chat: ${left} messages left today${view.readyInBeats > 0 ? `, ready in ${view.readyInBeats} beats` : ""}`
+      return `chat: ${left} messages left today${view.readyInBeats > 0 ? ", ready again soon" : ""}`
     },
   }
 }

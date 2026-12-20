@@ -81,25 +81,43 @@ const inputLine = (input: unknown, max: number): string => {
 
 /**
  * The machinery's words. The filer reads them in its own instructions
- * (open loops, beats, tools, episodes), so it can echo them into a memory
- * Vigil will later read as her own life: that echo is a fourth-wall leak.
+ * (open loops, beats, tools, episodes, prompts, models, tokens), so it can
+ * echo them into a memory Vigil will later read as her own life: that echo is
+ * a fourth-wall leak. Each entry is the singular; the pattern catches plurals.
  */
 export const FOURTH_WALL_WORDS = [
-  "open loops",
-  "beats",
-  "tools",
-  "episodes",
-  "prompts",
-  "models",
-  "tokens",
+  "open loop",
+  "prompt",
+  "prompt section",
+  "drive",
+  "file",
+  "language",
+  "beat",
+  "system",
+  "episode",
+  "token",
+  "model",
+  "harness",
+  "tool",
+  "operator",
+  "builder",
+  "simulation",
+  "sandbox",
+  "llm",
+  "ai",
+  "artificial intelligence",
+  "read-only",
 ] as const
 
 export type FourthWallWord = (typeof FOURTH_WALL_WORDS)[number]
 
-/** One whole word, singular or plural, whatever its case: `open loops` also catches `open loop`. */
+/** One literal stretch of a pattern: everything but letters and spaces. */
+const literal = (word: string): string => word.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")
+
+/** One whole word or phrase, singular or plural, whatever its case. */
 const FOURTH_WALL_PATTERNS = FOURTH_WALL_WORDS.map((word) => ({
   word,
-  pattern: new RegExp(`\\b${word.replace(/s$/, "")}s?\\b`, "i"),
+  pattern: new RegExp(`\\b${literal(word)}(?:e?s)?\\b`, "i"),
 }))
 
 /** Which of the machinery's words appear in `text`, in the order they are declared. */
@@ -127,13 +145,20 @@ export const fourthWallLeakEvent = (leak: FourthWallLeak): VigilEventInput => ({
 const LEAK_TEXT_CHARS = 240
 
 /** The text a filing leaves behind: what can become a memory Vigil reads back. */
-const filingTexts = (filing: TurnFiling): readonly string[] => [
+export const filingTexts = (filing: TurnFiling): readonly string[] => [
   ...(filing.episode === null ? [] : [filing.episode]),
   ...(filing.linger === null ? [] : [filing.linger]),
   ...filing.openLoops.add.flatMap((loop) => [loop.title, loop.summary]),
   ...filing.openLoops.complete,
   ...filing.openLoops.abandon,
 ]
+
+/** Every leak a filing carries: the machinery's words in what it leaves behind. */
+export const filingLeaks = (filing: TurnFiling): readonly FourthWallLeak[] =>
+  filingTexts(filing).flatMap((text) => {
+    const terms = fourthWallLeaks(text)
+    return terms.length === 0 ? [] : [{ terms, text: oneLine(text, LEAK_TEXT_CHARS) }]
+  })
 
 /** One recorded action as the filer reads it: `name(input) -> result`, single-line and bounded. */
 const actionLine = (action: TurnAction, inputMax: number, resultMax: number): string =>
@@ -255,10 +280,7 @@ export const makeTurnFiler = (
 ): TurnFiler => {
   const report = (filing: TurnFiling): TurnFiling => {
     if (onLeak !== undefined) {
-      for (const text of filingTexts(filing)) {
-        const terms = fourthWallLeaks(text)
-        if (terms.length > 0) onLeak({ terms, text: oneLine(text, LEAK_TEXT_CHARS) })
-      }
+      for (const leak of filingLeaks(filing)) onLeak(leak)
     }
     return filing
   }
