@@ -13,7 +13,13 @@ import { fixedClock, fixedWorld } from "./ports"
 /** The moment most tests live at: one fixed noon, so nothing depends on the wall clock. */
 export const NOW = new Date("2026-12-19T12:00:00.000Z")
 export const DAY = "2026-12-19"
-export const AT = { beat: 5, worldBeat: 12, day: DAY, wall: NOW.toISOString() } satisfies ToolContext["at"]
+export const AT = {
+  beat: 5,
+  worldBeat: 12,
+  day: DAY,
+  wall: NOW.toISOString(),
+  timeOfDay: "08:30",
+} satisfies ToolContext["at"]
 
 /** The fixture moment, with any field overridden. */
 export const atMoment = (overrides: Partial<MomentInput> = {}): Moment =>

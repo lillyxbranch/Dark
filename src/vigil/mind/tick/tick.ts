@@ -3,6 +3,7 @@ import type { Episode, EpisodeInput, Thread } from "../memory/store/memory"
 import { identityCard, type DriveLevels, type IdentityCard } from "../identity/card"
 import { attend, nextFocus, sharedWords, type PendingThread, type ProjectedThread } from "../limbic/attention"
 import type { BreathPace } from "../rhythm/breathing"
+import { timeOfDayOf } from "../rhythm/daylight"
 import {
   drift,
   frustrate,
@@ -418,6 +419,7 @@ export const runTick = (
         worldBeat: moment.worldBeat,
         day: moment.day,
         wall: moment.wall,
+        timeOfDay: timeOfDayOf(moment.localBeat),
       },
     })
 

@@ -2,7 +2,8 @@ import { describe, expect, test } from "bun:test"
 import { makeComputer } from "../../../src/vigil/body/computer/computer"
 import { makeMemory, type Memory } from "../../../src/vigil/mind/memory/store/memory"
 import { attend } from "../../../src/vigil/mind/limbic/attention"
-import { momentAt } from "../../../src/vigil/mind/rhythm/moment"
+import { BEATS_PER_DAY, localDayName, momentAt } from "../../../src/vigil/mind/rhythm/moment"
+import { TIME_BELIEF_STATE_KEY, encodeTimeBelief } from "../../../src/vigil/mind/rhythm/daylight"
 import {
   MAX_THREADS,
   assembleWorkingMemory,
@@ -66,8 +67,11 @@ describe("working memory: what I wake up already perceiving", () => {
 
     expect(text).toContain("I am Vigil")
     expect(text).toContain("## This moment")
-    expect(text).toContain("I have woken 5 times before.")
-    expect(text).toContain("2026-12-19")
+    // Time is qualitative and fresh: light and a fuzzy stretch, never the date.
+    expect(text).toContain("The light in the room is")
+    expect(text).toMatch(/A short while has passed|Not long has gone by|The last moment is close behind me/)
+    expect(text).not.toContain("2026-12-19")
+    expect(text).not.toContain("woken 5 times")
     expect(text).toContain("## How I feel")
     expect(text).toContain("curiosity feels aching")
     expect(text).toContain("## On my mind")
@@ -315,6 +319,39 @@ describe("working memory: what I attend to", () => {
     expect(renderVolatileMoment(afternoon)).toContain("the lamp hummed")
   })
 
+  test("the day page is the local day's, never the wall date's", () => {
+    const bornAt = new Date("2026-12-19T12:00:00.000Z")
+    const localBeat = BEATS_PER_DAY + 3
+    const moment = atMoment({ localBeat, bornAt })
+    const memory = testMemory()
+    memory.writeDayPage({ day: localDayName(bornAt, localBeat), page: "The second day." })
+    memory.writeDayPage({ day: moment.wall.slice(0, 10), page: "The wall's day." })
+
+    const text = renderVolatileMoment(
+      assembleWorkingMemory({ identity: identityCard, drives: initialDrives, moment, memory }),
+    )
+
+    expect(text).toContain("The second day.")
+    expect(text).not.toContain("The wall's day.")
+  })
+
+  test("a clock look corrects the sense of elapsed time", () => {
+    const memory = testMemory()
+    memory.writeState(TIME_BELIEF_STATE_KEY, encodeTimeBelief({ anchorBeat: 4 }))
+    const moment = atMoment({ localBeat: 5 })
+
+    const corrected = assembleWorkingMemory({ identity: identityCard, drives: initialDrives, moment, memory })
+    const uncorrected = assembleWorkingMemory({
+      identity: identityCard,
+      drives: initialDrives,
+      moment,
+      memory: testMemory(),
+    })
+
+    expect(uncorrected.timeLines[1]).toMatch(/A short while has passed|Not long has gone by|The last moment is close behind me/)
+    expect(corrected.timeLines[1]).toMatch(/This moment follows|only just arrived|Nothing has had time to change/)
+  })
+
   test("prompt snapshot: relocating the split leaves the assembled document unchanged", () => {
     const memory = testMemory()
     memory.writeDayPage({ day: "2026-12-19", page: "A quiet day; I listened to the room." })
@@ -349,7 +386,9 @@ describe("working memory: what I attend to", () => {
       Calm.
 
       ## This moment
-      It is 2026-12-19. I have woken 5 times before.
+      I wake again.
+      The light in the room is bright and pale gold. The room feels wide awake.
+      The last moment is close behind me.
 
       ## How I feel right now
       survival feels stirring; energy feels settled; curiosity feels aching; coherence feels stirring; social feels quiet.

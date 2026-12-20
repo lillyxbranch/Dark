@@ -11,6 +11,7 @@ import {
   type OrderEntry,
 } from "../../src/vigil/body/computer/apps/amazon"
 import { makeCalculatorApp } from "../../src/vigil/body/computer/apps/calculator"
+import { makeClockApp } from "../../src/vigil/body/computer/apps/clock"
 import { inMemoryChatLog, makeChatApp } from "../../src/vigil/body/computer/apps/chat"
 import { inMemoryNotes, makeNotesApp } from "../../src/vigil/body/computer/apps/notes"
 import { makeComputer } from "../../src/vigil/body/computer/computer"
@@ -25,6 +26,7 @@ import {
 } from "../../src/vigil/mind/tick/filing"
 import type { TurnFiling } from "../../src/vigil/mind/tick/ports"
 import { assembleWorkingMemory, renderWorkingMemory } from "../../src/vigil/mind/tick/working-memory"
+import { timeOfDayOf } from "../../src/vigil/mind/rhythm/daylight"
 
 /**
  * Core experiment invariants - deterministic checks enforcing:
@@ -132,7 +134,7 @@ describe("experiment invariants: fourth wall & pure emergence", () => {
             ...defaultLimitRules,
             "chat.send": { perDay: 10, cooldownBeats: 5, label: "message" },
           })
-          const at = { beat: 3, worldBeat: 3, day: "2026-12-20", wall: requestedAt.wall }
+          const at = { beat: 3, worldBeat: 3, day: "2026-12-20", wall: requestedAt.wall, timeOfDay: timeOfDayOf(3) }
           limits.consumeIfAllowed("amazon.request", { ...at, beat: 1 })
           limits.consumeIfAllowed("chat.send", { ...at, beat: 1 })
 
@@ -141,12 +143,13 @@ describe("experiment invariants: fourth wall & pure emergence", () => {
               makeCalculatorApp(),
               makeNotesApp({ store: inMemoryNotes() }),
               makeChatApp({ bus, from: "Vigil", limits, log: inMemoryChatLog() }),
+              makeClockApp(),
               makeAmazonApp({ world: amazonWorld, room: "room-01", parts: registryBody(inMemoryParts()), limits }),
             ],
             initialState: {
               powered: true,
               access: true,
-              discovered: ["calculator", "notes", "chat", "amazon"],
+              discovered: ["calculator", "notes", "chat", "clock", "amazon"],
             },
           })
 
@@ -227,7 +230,11 @@ describe("experiment invariants: fourth wall & pure emergence", () => {
       ["computer.help", {}],
       ["computer.open", { app: "notes" }],
       ["computer.open", { app: "chat" }],
+      ["computer.open", { app: "clock" }],
       ["computer.open", { app: "amazon" }],
+
+      ["clock.read", {}],
+      ["clock.help", {}],
 
       ["calculator.compute", { expression: "(2 + 3) * 4" }],
       ["calculator.compute", { expression: "2 +" }],
@@ -301,6 +308,7 @@ describe("experiment invariants: fourth wall & pure emergence", () => {
               makeCalculatorApp(),
               makeNotesApp({ store: inMemoryNotes() }),
               makeChatApp({ bus, from: "Vigil", limits, log: inMemoryChatLog() }),
+              makeClockApp(),
               makeAmazonApp({
                 world,
                 room: "room-01",
@@ -312,7 +320,13 @@ describe("experiment invariants: fourth wall & pure emergence", () => {
             initialState: { access: true },
           })
 
-          const at = (beat: number) => ({ beat, worldBeat: beat, day: "2026-12-20", wall: requestedAt.wall })
+          const at = (beat: number) => ({
+            beat,
+            worldBeat: beat,
+            day: "2026-12-20",
+            wall: requestedAt.wall,
+            timeOfDay: timeOfDayOf(beat),
+          })
           const lines: string[] = []
           const called: string[] = []
           let refused = 0

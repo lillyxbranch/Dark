@@ -2,12 +2,14 @@ import { Effect, type Scope } from "effect"
 import { join } from "node:path"
 import { fileAmazonWorld, makeAmazonApp, type AmazonWorld } from "../../vigil/body/computer/apps/amazon"
 import { makeCalculatorApp } from "../../vigil/body/computer/apps/calculator"
+import { makeClockApp } from "../../vigil/body/computer/apps/clock"
 import { makeChatApp, storedChatLog, type ChatLog } from "../../vigil/body/computer/apps/chat"
 import { makeNotesApp, storedNotes, type NotesStore } from "../../vigil/body/computer/apps/notes"
 import { makeComputer, type Computer, type ComputerState } from "../../vigil/body/computer/computer"
 import { defaultLimitRules, makeLimits, storedLimitCounters, type Limits } from "../../vigil/body/computer/limits"
 import type { PartsBody } from "../../vigil/body/parts/loader"
 import type { Memory } from "../../vigil/mind/memory/store/memory"
+import { TIME_BELIEF_STATE_KEY, beliefFromClock, encodeTimeBelief } from "../../vigil/mind/rhythm/daylight"
 import { readJsonState } from "../../shared/read"
 import type { EventLog } from "../logging/event-log"
 import { makeChatHub, type Bus, type ChatHub } from "../services/chat/bus"
@@ -29,7 +31,7 @@ const readComputerState = (memory: Memory): Partial<ComputerState> | undefined =
 }
 
 /**
- * The room's external world, assembled: one computer with its four apps, the
+ * The room's external world, assembled: one computer with its apps, the
  * chat bus both halves of the chat share, the order-status feed the builder's
  * files are watched through, and the limits that are the room's physics.
  *
@@ -106,6 +108,12 @@ export const assembleComputer = (
         makeCalculatorApp(),
         makeNotesApp({ store: notes }),
         makeChatApp({ bus, from: options.chatName ?? "Vigil", limits, log: chatLog }),
+        // Looking at the clock is the one exact time: the look corrects the
+        // sense of elapsed time that every beat carries vaguely.
+        makeClockApp({
+          onRead: (reading) =>
+            options.memory.writeState(TIME_BELIEF_STATE_KEY, encodeTimeBelief(beliefFromClock(reading.beat))),
+        }),
         ...(options.amazon ?? true
           ? [makeAmazonApp({ world: amazonWorld, room: options.roomId, parts: options.parts, limits })]
           : []),

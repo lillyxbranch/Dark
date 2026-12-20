@@ -6,6 +6,13 @@ import type { SelfVersion } from "../identity/self-model"
 import { STAGNATION_BEATS, type Attention } from "../limbic/attention"
 import { feelDrive } from "../limbic/drives"
 import type { Moment } from "../rhythm/moment"
+import {
+  TIME_BELIEF_STATE_KEY,
+  beatsSinceLandmark,
+  elapsedProse,
+  lightProse,
+  parseTimeBelief,
+} from "../rhythm/daylight"
 import type { MemoryPort } from "./ports"
 import { perceptionText, renderPerceptions, type Perception } from "../perception/senses"
 import { LINGER_STATE_KEY } from "./tools"
@@ -26,6 +33,11 @@ export interface WorkingMemory {
   readonly selfModel: SelfVersion | null
   readonly drives: DriveLevels
   readonly moment: Moment
+  /**
+   * The moment in words, regenerated every beat: the room's light and the
+   * felt stretch of time since the last landmark. Never a counter or a date.
+   */
+  readonly timeLines: readonly string[]
   readonly threads: readonly Thread[]
   readonly dayPage: DayPage | null
   readonly recalls: readonly RecallHit[]
@@ -134,6 +146,13 @@ export const assembleWorkingMemory = (input: AssembleInput): WorkingMemory => {
     selfModel: input.selfModel ?? null,
     drives: input.drives,
     moment: input.moment,
+    timeLines: [
+      lightProse(input.moment.localBeat),
+      elapsedProse(
+        beatsSinceLandmark(input.moment.localBeat, parseTimeBelief(input.memory.readState(TIME_BELIEF_STATE_KEY))),
+        input.moment.localBeat,
+      ),
+    ],
     threads: input.memory.openLoops().slice(0, MAX_THREADS),
     dayPage: input.memory.dayPage(input.moment.day),
     recalls: (input.recalls ?? []).slice(0, MAX_RECALLS),
@@ -222,14 +241,9 @@ export const renderVolatileMoment = (working: WorkingMemory): string => {
           thread.summary.length > 0 ? `- ${thread.title} - ${thread.summary}` : `- ${thread.title}`,
         )
 
-  const wakePhrase =
-    moment.livedTicks === 0
-      ? "I am waking for the first time."
-      : moment.livedTicks === 1
-        ? "I have woken once before."
-        : `I have woken ${moment.livedTicks} times before.`
+  const wakePhrase = moment.livedTicks === 0 ? "I am waking for the first time." : "I wake again."
   // Only lost time that is news is spoken: the total gap stays quiet once announced.
-  const gapPhrase = moment.lostDelta > 0 ? " Some time passed while I was out." : ""
+  const gapPhrase = moment.lostDelta > 0 ? "Some time passed while I was out." : ""
 
   const lines: string[] = [
     ...(working.computer === undefined ? [] : [working.computer, ""]),
@@ -238,7 +252,9 @@ export const renderVolatileMoment = (working: WorkingMemory): string => {
     ...working.sections.flatMap((section) => ["", section]),
     "",
     "## This moment",
-    `It is ${moment.day}. ${wakePhrase}${gapPhrase}`,
+    wakePhrase,
+    ...working.timeLines,
+    ...(gapPhrase.length === 0 ? [] : [gapPhrase]),
     "",
     "## How I feel right now",
     driveLine(working.drives),

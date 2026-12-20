@@ -173,7 +173,7 @@ describe("heartbeat: living on a breath", () => {
           const fiber = yield* heartbeat({
             interval: "1 minute",
             breath,
-            day: Effect.succeed(DAY),
+            localDay: Effect.succeed(DAY),
             cost: 0,
             tick: () => Effect.void,
           }).pipe(Effect.forkChild)
@@ -201,7 +201,7 @@ describe("heartbeat: living on a breath", () => {
             interval: "1 hour",
             breath,
             inbox,
-            day: Effect.succeed(DAY),
+            localDay: Effect.succeed(DAY),
             cost: 0,
             tick: (input) => Ref.update(ticks, (all) => [...all, input]),
           }).pipe(Effect.forkChild)
@@ -221,6 +221,49 @@ describe("heartbeat: living on a breath", () => {
     expect(result.intervalMs).toBe(defaultBreathConfig.floorMs)
   })
 
+  test("the budget rolls with the local day it is given, never the wall date", async () => {
+    const config = { ...defaultBreathConfig, dailyBudget: 10_000 }
+    const result = await Effect.runPromise(
+      Effect.provide(
+        Effect.gen(function* () {
+          const day = yield* Ref.make("day one")
+          const breath = yield* Ref.make(firstBreath("day one"))
+          const energies: number[] = []
+          const fiber = yield* heartbeat({
+            interval: "1 minute",
+            breath,
+            breathConfig: config,
+            localDay: Ref.get(day),
+            cost: 5_000,
+            tick: () =>
+              Effect.gen(function* () {
+                energies.push(energyOf(yield* Ref.get(breath), config))
+              }),
+          }).pipe(Effect.forkChild)
+
+          // First beat: a full budget is felt before it is spent.
+          yield* waitFor(Effect.map(Ref.get(breath), (current) => current.spent === 5_000))
+          // Dawn: the local day changes while the wall date does not.
+          yield* Ref.set(day, "day two")
+          yield* TestClock.adjust("1 minute")
+          yield* Effect.yieldNow
+          yield* Effect.yieldNow
+          const final = yield* Ref.get(breath)
+          yield* Fiber.interrupt(fiber)
+          return { energies, final }
+        }),
+        TestClock.layer(),
+      ),
+    )
+
+    expect(result.energies[0]).toBe(1)
+    // The first beat of the new day wakes full instead of carrying the old
+    // day's exhaustion, and the one after it is half-spent again.
+    expect(result.energies[1]).toBe(1)
+    expect(result.energies[2]).toBe(0.5)
+    expect(result.final.day).toBe("day two")
+  })
+
   test("a pace update is waited as its pace, not stretched by the next idle beat", async () => {
     const result = await Effect.runPromise(
       Effect.provide(
@@ -230,7 +273,7 @@ describe("heartbeat: living on a breath", () => {
           const fiber = yield* heartbeat({
             interval: "1 minute",
             breath,
-            day: Effect.succeed(DAY),
+            localDay: Effect.succeed(DAY),
             cost: 0,
             tick: () =>
               Effect.gen(function* () {
@@ -268,7 +311,7 @@ describe("heartbeat: living on a breath", () => {
             interval: "1 minute",
             breath,
             breathConfig: config,
-            day: Effect.succeed(DAY),
+            localDay: Effect.succeed(DAY),
             cost: 5_000,
             tick: () => Ref.update(ticks, (count) => count + 1),
           }).pipe(Effect.forkChild)
@@ -304,7 +347,7 @@ describe("heartbeat: living on a breath", () => {
             interval: "1 minute",
             breath,
             breathConfig: config,
-            day: Effect.succeed(DAY),
+            localDay: Effect.succeed(DAY),
             cost: 1_000,
             tick: () => Ref.update(ticks, (count) => count + 1),
             onStopped: Ref.set(stopped, true),
@@ -337,7 +380,7 @@ describe("heartbeat: living on a breath", () => {
             interval: "1 minute",
             breath,
             breathConfig: config,
-            day: Effect.succeed(DAY),
+            localDay: Effect.succeed(DAY),
             cost: 1_000,
             tick: () => Ref.update(ticks, (count) => count + 1),
             onStopped: Ref.set(stopped, true),
@@ -367,7 +410,7 @@ describe("heartbeat: living on a breath", () => {
           const fiber = yield* heartbeat({
             interval: "1 minute",
             breath,
-            day: Effect.succeed(DAY),
+            localDay: Effect.succeed(DAY),
             cost: 1_000,
             tick: () => Effect.succeed(250),
           }).pipe(Effect.forkChild)
@@ -393,7 +436,7 @@ describe("heartbeat: living on a breath", () => {
           const fiber = yield* heartbeat({
             interval: "1 minute",
             breath,
-            day: Effect.succeed(DAY),
+            localDay: Effect.succeed(DAY),
             cost: 1_000,
             tick: () => Effect.void,
             onBreath: (next) => Effect.sync(() => void saved.push(next)),
@@ -424,7 +467,7 @@ describe("heartbeat: living on a breath", () => {
           const fiber = yield* heartbeat({
             interval: "1 minute",
             breath,
-            day: Effect.succeed(DAY),
+            localDay: Effect.succeed(DAY),
             cost: 0,
             tick: () => Ref.update(ticks, (count) => count + 1),
           }).pipe(Effect.forkChild)

@@ -717,7 +717,7 @@ export const startLife = (options: LifeOptions): Effect.Effect<void, never, Scop
       interval: HEARTBEAT_INTERVAL,
       breath,
       breathConfig,
-      day: Effect.sync(localDay),
+      localDay: Effect.sync(localDay),
       inbox,
       // Working memory carries at most this many inputs; the rest stay in
       // the inbox and wake the next tick immediately.

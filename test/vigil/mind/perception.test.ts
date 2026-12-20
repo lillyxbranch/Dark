@@ -44,6 +44,9 @@ describe("perception: from the world into a tick", () => {
     )
 
     expect(context).toContain("Nova: are you awake?")
-    expect(context).toContain("It is 2026-12-19. I have woken 5 times before.")
+    // The moment is qualitative: light and a fuzzy stretch, never the date.
+    expect(context).toContain("I wake again.")
+    expect(context).toContain("The light in the room is")
+    expect(context).not.toContain("2026-12-19")
   })
 })

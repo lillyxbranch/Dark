@@ -10,7 +10,7 @@ import { asBoolean, asNumber, asRecord, asText } from "../../../shared/read"
  * the current body, not a constant.
  */
 
-export const APP_NAMES = ["calculator", "notes", "chat", "amazon", "computer"] as const
+export const APP_NAMES = ["calculator", "notes", "chat", "amazon", "clock", "computer"] as const
 
 /** The names the room's own computer ships with; parts may extend them. */
 export type AppName = (typeof APP_NAMES)[number]
@@ -25,6 +25,11 @@ export interface WorldTime {
   readonly day: string
   /** Wall clock, ISO timestamp. */
   readonly wall: string
+  /**
+   * The in-world time of day, `HH:MM`, when the room keeps a clock: dawn is
+   * 06:00 and a day is `BEATS_PER_DAY` beats. Only the clock app shows it.
+   */
+  readonly timeOfDay?: string
 }
 
 /** What a running tool call may use. */

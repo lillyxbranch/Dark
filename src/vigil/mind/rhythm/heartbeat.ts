@@ -1,4 +1,4 @@
-import { type Cause, Clock, Duration, Effect, Ref } from "effect"
+import { type Cause, Duration, Effect, Ref } from "effect"
 import {
   arrive,
   type Breath,
@@ -11,7 +11,8 @@ import {
 } from "./breathing"
 import type { Inbox } from "../perception/inbox"
 
-export interface HeartbeatOptions<A = never> {
+/** What every heartbeat does, breathing or not. */
+interface HeartbeatShape<A> {
   /** Time between ticks when nothing arrives, and no breath adapts it. */
   readonly interval: Duration.Input
   /**
@@ -29,20 +30,8 @@ export interface HeartbeatOptions<A = never> {
   readonly maxInputsPerTick?: number
   /** A failed tick is logged, never fatal. */
   readonly onError?: (cause: Cause.Cause<unknown>) => Effect.Effect<void>
-  /**
-   * The rhythm of this life. When present it replaces the fixed interval: the
-   * wait is the breath's, adapted beat by beat and stretched by the day's
-   * budget. The Ref is updated in place, and every change is handed to
-   * `onBreath` so it can be saved.
-   */
-  readonly breath?: Ref.Ref<Breath>
-  readonly breathConfig?: BreathConfig
-  /** Today, for the budget's day rollover; defaults to the wall date. */
-  readonly day?: Effect.Effect<string>
-  /** What one beat spends; defaults to the config's nominal cost. */
+  /** What one beat spends; defaults to the breath's nominal cost. */
   readonly cost?: number
-  /** After every change of breath, so the caller can persist it. */
-  readonly onBreath?: (breath: Breath) => Effect.Effect<void>
   /**
    * Runs once when the configured hard stop ends the loop, before it returns.
    * Without a hard stop it never runs: the heartbeat lives until interrupted.
@@ -50,8 +39,33 @@ export interface HeartbeatOptions<A = never> {
   readonly onStopped?: Effect.Effect<void>
 }
 
-/** The local day of a moment, `YYYY-MM-DD` - how the budget counts days. */
-export const dayOf = (date: Date): string => date.toISOString().slice(0, 10)
+/** A heartbeat with no budget: the wait is only the rhythm's. */
+export interface StillHeartbeat<A = never> extends HeartbeatShape<A> {
+  readonly breath?: undefined
+  readonly breathConfig?: undefined
+  readonly onBreath?: undefined
+  readonly localDay?: undefined
+}
+
+/** A heartbeat that breathes against the day's budget. */
+export interface BreathingHeartbeat<A = never> extends HeartbeatShape<A> {
+  /**
+   * The rhythm of this life: the wait is the breath's, adapted beat by beat
+   * and stretched by the day's budget. The Ref is updated in place, and every
+   * change is handed to `onBreath` so it can be saved.
+   */
+  readonly breath: Ref.Ref<Breath>
+  readonly breathConfig?: BreathConfig
+  /**
+   * The room's local day, `YYYY-MM-DD`, derived from beats lived - never the
+   * wall-clock date. The budget resets when it changes: dawn is the rollover.
+   */
+  readonly localDay: Effect.Effect<string>
+  /** After every change of breath, so the caller can persist it. */
+  readonly onBreath?: (breath: Breath) => Effect.Effect<void>
+}
+
+export type HeartbeatOptions<A = never> = StillHeartbeat<A> | BreathingHeartbeat<A>
 
 /**
  * The heartbeat: run a tick, wait, repeat, forever.
@@ -73,33 +87,50 @@ export const dayOf = (date: Date): string => date.toISOString().slice(0, 10)
 export const heartbeat = <A = never>(options: HeartbeatOptions<A>): Effect.Effect<void> =>
   Effect.gen(function* () {
     const inbox = options.inbox
-    const breath = options.breath
-    const config = options.breathConfig ?? defaultBreathConfig
-    const cost = options.cost ?? config.costPerTick
-    const day = options.day ?? Effect.map(Clock.currentTimeMillis, (now) => dayOf(new Date(now)))
+    // A breathing life has a budget to keep, and a day it belongs to. Both are
+    // handed in together: the heartbeat itself never reads the wall clock.
+    const beating =
+      options.breath === undefined
+        ? null
+        : {
+            breath: options.breath,
+            config: options.breathConfig ?? defaultBreathConfig,
+            localDay: options.localDay,
+            onBreath: options.onBreath,
+          }
+    const cost = options.cost ?? beating?.config.costPerTick ?? defaultBreathConfig.costPerTick
 
     const persist = (next: Breath): Effect.Effect<void> =>
-      options.onBreath === undefined ? Effect.void : options.onBreath(next)
+      beating?.onBreath === undefined ? Effect.void : beating.onBreath(next)
 
     /** Change the breath in place and optionally report the new state. */
     const breathe = (change: (before: Breath) => Breath, emit = true): Effect.Effect<void> =>
       Effect.gen(function* () {
-        if (breath === undefined) return
-        const next = change(yield* Ref.get(breath))
-        yield* Ref.set(breath, next)
+        const current = beating
+        if (current === null) return
+        const next = change(yield* Ref.get(current.breath))
+        yield* Ref.set(current.breath, next)
         if (emit) yield* persist(next)
       })
 
     const beat = () =>
       Effect.gen(function* () {
         const input = inbox === undefined ? [] : yield* inbox.drain(options.maxInputsPerTick)
+        // Dawn rolls the budget before the beat is lived, so the first beat of
+        // a new local day wakes with a full one instead of yesterday's dregs.
+        // Nothing is emitted: the spend below saves the settled state anyway.
+        if (beating !== null) {
+          const today = yield* beating.localDay
+          yield* breathe((before) => spend(before, 0, today), false)
+        }
         const reported = yield* options.tick(input).pipe(
           Effect.catchCause((cause) => options.onError?.(cause) ?? Effect.void),
         )
         // Compute was spent even when the tick failed; a tick that measured its
-        // own usage is charged that instead of the nominal cost.
-        if (breath !== undefined) {
-          const today = yield* day
+        // own usage is charged that instead of the nominal cost. The day is read
+        // again: a beat lived across dawn is charged to the day it entered.
+        if (beating !== null) {
+          const today = yield* beating.localDay
           const amount = typeof reported === "number" ? reported : cost
           yield* breathe((before) => spend(before, amount, today))
         }
@@ -108,16 +139,20 @@ export const heartbeat = <A = never>(options: HeartbeatOptions<A>): Effect.Effec
     /** Whether the day's hard stop is reached; reports it once and says yes. */
     const stopReached = (): Effect.Effect<boolean> =>
       Effect.gen(function* () {
-        if (breath === undefined) return false
-        if (!hardStopReached(yield* Ref.get(breath), config)) return false
+        const current = beating
+        if (current === null) return false
+        if (!hardStopReached(yield* Ref.get(current.breath), current.config)) return false
         if (options.onStopped !== undefined) yield* options.onStopped
         return true
       })
 
     const wait = Effect.gen(function* () {
-      const before = breath === undefined ? undefined : yield* Ref.get(breath)
+      const current = beating
+      const before = current === null ? undefined : yield* Ref.get(current.breath)
       const interval =
-        before === undefined ? options.interval : Duration.millis(intervalOf(before, config))
+        before === undefined || current === null
+          ? options.interval
+          : Duration.millis(intervalOf(before, current.config))
       const arrived =
         inbox === undefined
           ? yield* Effect.sleep(interval).pipe(Effect.as(false))
@@ -125,8 +160,8 @@ export const heartbeat = <A = never>(options: HeartbeatOptions<A>): Effect.Effec
               Effect.sleep(interval).pipe(Effect.as(false)),
               inbox.awaitInput().pipe(Effect.as(true)),
             )
-      if (before !== undefined) {
-        yield* breathe((current) => (arrived ? arrive(current, config) : idle(current, config)), false)
+      if (current !== null) {
+        yield* breathe((breath) => (arrived ? arrive(breath, current.config) : idle(breath, current.config)), false)
       }
     })
 
