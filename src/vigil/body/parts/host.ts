@@ -1,5 +1,6 @@
 import { Cause, Effect, Exit } from "effect"
 import { pathToFileURL } from "node:url"
+import { adaptPartHandler } from "./adapt"
 import type { DeliveredPart, Part, PromptSectionState } from "./loader"
 import { capPartOutput } from "./sandbox"
 import { validatePartShape } from "./validate"
@@ -34,6 +35,8 @@ export interface PartHost {
   readonly unload: (partId: string) => Effect.Effect<void>
   /** Render one attached prompt section, bounded by the host's timeout. */
   readonly render: (partId: string, state: PromptSectionState) => Effect.Effect<string>
+  /** Part ids whose sense the host still runs; empty once a part is unloaded. */
+  readonly running: () => readonly string[]
   readonly close: Effect.Effect<void>
 }
 
@@ -49,12 +52,15 @@ export interface InProcessHostOptions {
  * A host that runs parts in Dark's own process.
  *
  * This is the fake the loader and harness tests are written against: it keeps
- * the port's semantics (evaluate, validate, render, forget) without a
- * subprocess. It must never be the production host - parts are untrusted.
+ * the port's semantics (evaluate, validate, render, forget, report running
+ * senses) without a subprocess. It must never be the production host - parts
+ * are untrusted - and it does not stand in for the production host's module
+ * resolution either: the `effect` shim is served by the sandboxed host.
  */
 export const inProcessHost = (options: InProcessHostOptions = {}): PartHost => {
   const importModule = options.importModule ?? ((path: string) => import(pathToFileURL(path).href))
   const parts = new Map<string, Part>()
+  const running = new Set<string>()
 
   return {
     available: true,
@@ -75,12 +81,31 @@ export const inProcessHost = (options: InProcessHostOptions = {}): PartHost => {
         }
         const shape = validatePartShape(delivered.manifest, attempt.value)
         if (!shape.ok) return { ok: false as const, reason: `shape: ${shape.message}` }
-        parts.set(delivered.manifest.id, shape.part)
-        return { ok: true as const, part: shape.part }
+        const hosted = shape.part
+        const part: Part =
+          hosted.kind === "sense"
+            ? {
+                ...hosted,
+                start: (emit) => {
+                  running.add(delivered.manifest.id)
+                  return hosted.start(emit).pipe(
+                    Effect.ensuring(Effect.sync(() => running.delete(delivered.manifest.id))),
+                  )
+                },
+              }
+            : hosted.kind === "actuator"
+              ? {
+                  ...hosted,
+                  tools: hosted.tools.map((tool) => ({ ...tool, handler: adaptPartHandler(tool.handler) })),
+                }
+              : hosted
+        parts.set(delivered.manifest.id, part)
+        return { ok: true as const, part }
       }),
 
     unload: (partId) =>
       Effect.sync(() => {
+        running.delete(partId)
         parts.delete(partId)
       }),
 
@@ -95,6 +120,8 @@ export const inProcessHost = (options: InProcessHostOptions = {}): PartHost => {
           return ""
         }
       }),
+
+    running: () => [...running],
 
     close: Effect.void,
   }

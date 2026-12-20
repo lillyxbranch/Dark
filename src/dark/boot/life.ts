@@ -241,8 +241,10 @@ export const startLife = (options: LifeOptions): Effect.Effect<void, never, Scop
     const availability = availabilityOf(computer)
 
     const partSections = yield* Ref.make<readonly SectionPart[]>([])
-    const partScope = yield* Scope.make("sequential")
-    const partScopes = new Map<string, Scope.Closeable>()
+    // The host owns every part fiber. This scope is only the host lifecycle
+    // handle: closing it releases the parts' sense scopes before the host goes.
+    const hostScope = yield* Scope.make("sequential")
+    const hostPartScopes = new Map<string, Scope.Closeable>()
 
     const registerPart = (loaded: LoadedPart): Effect.Effect<void> =>
       Effect.gen(function* () {
@@ -289,8 +291,9 @@ export const startLife = (options: LifeOptions): Effect.Effect<void, never, Scop
           return
         }
         // A sense runs in its own scope with a bounded dropping queue so it can never OOM.
-        const child = yield* Scope.fork(partScope)
-        partScopes.set(loaded.record.partId, child)
+        // The host runs the part's fiber; Dark holds the scope that stops it.
+        const child = yield* Scope.fork(hostScope)
+        hostPartScopes.set(loaded.record.partId, child)
         const heard = yield* Queue.dropping<string>(PART_SENSE_QUEUE_CAPACITY)
         const sense: Sense = {
           name: part.name,
@@ -303,6 +306,14 @@ export const startLife = (options: LifeOptions): Effect.Effect<void, never, Scop
               startSenses([sense], inbox, judged),
             ],
             { discard: true },
+          ),
+        ).pipe(
+          // A sense that could not attach must not leave a fiber behind in the host.
+          Effect.onError(() =>
+            Effect.gen(function* () {
+              hostPartScopes.delete(loaded.record.partId)
+              yield* Scope.close(child, Exit.void)
+            }),
           ),
         )
       })
@@ -320,9 +331,9 @@ export const startLife = (options: LifeOptions): Effect.Effect<void, never, Scop
           yield* Ref.update(partSections, (sections) => sections.filter((section) => section.key !== part.key))
         }
         if (part.kind === "sense") {
-          const child = partScopes.get(loaded.record.partId)
+          const child = hostPartScopes.get(loaded.record.partId)
           if (child !== undefined) {
-            partScopes.delete(loaded.record.partId)
+            hostPartScopes.delete(loaded.record.partId)
             yield* Scope.close(child, Exit.void)
           }
         }
@@ -344,7 +355,7 @@ export const startLife = (options: LifeOptions): Effect.Effect<void, never, Scop
         onLog: (event) => log.emit({ type: "vigil.part.host", source: "vigil", data: { ...event } }),
       }))
     // Shutdown order: the parts stop before the host they run in goes away.
-    yield* Effect.addFinalizer(() => Effect.flatMap(Scope.close(partScope, Exit.void), () => host.close))
+    yield* Effect.addFinalizer(() => Effect.flatMap(Scope.close(hostScope, Exit.void), () => host.close))
     yield* Stream.fromQueue(quarantined).pipe(
       Stream.runForEach(({ partId, reason }) =>
         Effect.gen(function* () {
