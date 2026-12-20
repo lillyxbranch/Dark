@@ -49,6 +49,7 @@ export const roomLife = (
     const log = makeEventLog({
       jsonl,
       tail: runtime.tail ?? stderrSink,
+      context: { room: room.id },
     })
 
     // Registered before the mind's own finalizers, so it runs after them: the

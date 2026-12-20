@@ -11,7 +11,7 @@ import { localDayName } from "../../src/vigil/mind/rhythm/moment"
 import type { Savant } from "../../src/providers/subq/savant"
 import type { Cron } from "../../src/vigil/mind/sleep/schedule"
 import { NOW } from "../support/fixtures"
-import { scriptedModel } from "../support/ports"
+import { reportingUsage, scriptedModel } from "../support/ports"
 import { memorySink } from "../support/sinks"
 
 test("operator notes become durable inbox inputs, not a conversation", () => {
@@ -42,8 +42,9 @@ test(
       },
     }
     const model = scriptedModel({ text: "I woke up and noticed the lamp arrived. I want to know my room." })
+    const reporting = reportingUsage(model, { input: 120, output: 30, reasoning: 12 })
     const savant: Savant = {
-      ...model,
+      ...reporting,
       generate: () =>
         Effect.succeed(
           JSON.stringify({
@@ -89,6 +90,25 @@ test(
     }
     // Closing the scope ran the finalizers: the room said goodbye.
     expect(types).toContain("vigil.shutdown")
+
+    // Every event of the boot carries the same envelope: which room, which
+    // tick, which boot, and one trace tying the whole life together.
+    const envelopes = events.map((event) => event.envelope)
+    expect(envelopes.every((envelope) => envelope !== undefined)).toBe(true)
+    for (const envelope of envelopes) {
+      expect(envelope?.room).toBe("room-test")
+      expect(envelope?.boot).toBe(1)
+      expect(envelope?.tick).toBeGreaterThanOrEqual(1)
+    }
+    expect(typeof envelopes[0]?.traceId).toBe("string")
+    expect(envelopes[0]?.traceId?.length).toBeGreaterThan(0)
+    expect(new Set(envelopes.map((envelope) => envelope?.traceId)).size).toBe(1)
+
+    // The tick's body: its beat, how long it took, and what the model reasoned.
+    const tickEvent = events.find((event) => event.type === "vigil.tick")
+    expect(tickEvent?.data.beat).toBe(1)
+    expect(typeof tickEvent?.data.durationMs).toBe("number")
+    expect(tickEvent?.data.reasoningTokens).toBe(12)
 
     // The operator's note was lived as an input, and the first beat of a life
     // asks the model for high reasoning while it invents its own goals.

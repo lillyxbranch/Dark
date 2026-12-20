@@ -49,7 +49,12 @@ describe("consolidation: one run at a time, and never stuck after a failure", ()
           sleepModel,
           subconscious,
           self: makeSelfModel({ memory }),
-          log: { emit: (event) => void events.push(event.type), flush: async () => {}, flushSync: () => {} },
+          log: {
+            emit: (event) => void events.push(event.type),
+            setContext: () => {},
+            flush: async () => {},
+            flushSync: () => {},
+          },
           scope: yield* Effect.scope,
           semaphore: yield* Semaphore.make(1),
         })
@@ -86,7 +91,7 @@ describe("consolidation: one run at a time, and never stuck after a failure", ()
           sleepModel: fakeSleepModel(),
           subconscious,
           self: makeSelfModel({ memory }),
-          log: { emit: () => {}, flush: async () => {}, flushSync: () => {} },
+          log: { emit: () => {}, setContext: () => {}, flush: async () => {}, flushSync: () => {} },
           scope: yield* Effect.scope,
           semaphore,
         })
@@ -123,7 +128,7 @@ describe("consolidation: the self evolves from day pages and episodes", () => {
           sleepModel: fakeSleepModel({ evolveSelf: () => Effect.succeed(null) }),
           subconscious: driftRecorder(false, judged),
           self,
-          log: { emit: () => {}, flush: async () => {}, flushSync: () => {} },
+          log: { emit: () => {}, setContext: () => {}, flush: async () => {}, flushSync: () => {} },
           scope: yield* Effect.scope,
           semaphore: yield* Semaphore.make(1),
         })
@@ -158,7 +163,7 @@ describe("consolidation: the self evolves from day pages and episodes", () => {
           sleepModel,
           subconscious: driftRecorder(true, judged),
           self,
-          log: { emit: () => {}, flush: async () => {}, flushSync: () => {} },
+          log: { emit: () => {}, setContext: () => {}, flush: async () => {}, flushSync: () => {} },
           scope: yield* Effect.scope,
           semaphore: yield* Semaphore.make(1),
         })

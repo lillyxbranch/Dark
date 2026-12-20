@@ -110,6 +110,8 @@ export interface TickOutcome {
   readonly attentionSource?: "snap" | "heuristic" | "mixed"
   /** Who supplied the episode's valence (`snap` or `heuristic`). */
   readonly valenceSource?: "snap" | "heuristic"
+  /** How long the whole tick took, from waking to its outcome, in milliseconds. */
+  readonly durationMs: number
 }
 
 /**
@@ -552,4 +554,9 @@ export const runTick = (
       ...(valenceSource === undefined ? {} : { valenceSource }),
       ...(report.usage === undefined ? {} : { usage: report.usage }),
     }
-  })
+  }).pipe(
+    // The tick times itself around everything it did, so its event can say
+    // how long the whole living took, not just the model's share.
+    Effect.timed,
+    Effect.map(([elapsed, outcome]) => ({ ...outcome, durationMs: Duration.toMillis(elapsed) })),
+  )
