@@ -178,9 +178,9 @@ export interface FileAmazonWorldOptions {
 
 export const fileAmazonWorld = (options: FileAmazonWorldOptions): AmazonWorld => {
   /** Files matching `pattern` under `dir`, in name order; an unreadable directory is empty. */
-  const scan = (dir: string, pattern: string): string[] => {
+  const scan = (dir: string, pattern: string, dot = true): string[] => {
     try {
-      return [...new Bun.Glob(pattern).scanSync({ cwd: dir, dot: true, followSymlinks: true })].sort()
+      return [...new Bun.Glob(pattern).scanSync({ cwd: dir, dot, followSymlinks: true })].sort()
     } catch {
       return []
     }
@@ -213,7 +213,7 @@ export const fileAmazonWorld = (options: FileAmazonWorldOptions): AmazonWorld =>
     },
 
     listInventory: () =>
-      scan(options.inventoryDir, "*/part.json").flatMap((file) => {
+      scan(options.inventoryDir, "*/part.json", false).flatMap((file) => {
         const manifest = readJson<PartManifest>(join(options.inventoryDir, file))
         return manifest === null || typeof manifest.id !== "string" ? [] : [manifest]
       }),
