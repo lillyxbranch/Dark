@@ -90,6 +90,8 @@ export interface TickTool {
 export interface TurnAction {
   readonly name: string
   readonly result: string
+  /** The world refused it or it failed; the model saw why and moved on. */
+  readonly isError?: boolean
 }
 
 /** The tools of one bounded turn: purely external world/computer tools. */

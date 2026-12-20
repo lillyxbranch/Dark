@@ -154,11 +154,11 @@ describe("working memory: how I feel right now", () => {
 
     expect(text).toContain("## How I feel right now")
     expect(text).toContain("curiosity feels aching")
-    expect(text).toContain("energy feels burning")
+    expect(text).toContain("energy feels settled")
     expect(text).toContain("social feels quiet")
     expect(text).not.toContain("0.70")
     expect(text).not.toContain("0.90")
-    expect(text).toContain("What pulls at me most: energy.")
+    expect(text).toContain("What pulls at me most: curiosity.")
   })
 })
 

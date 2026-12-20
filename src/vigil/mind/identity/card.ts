@@ -40,7 +40,7 @@ export interface Bootstrap {
  */
 export const initialDrives: DriveLevels = {
   survival: 0.5,
-  energy: 0.9,
+  energy: 0.1,
   curiosity: 0.7,
   coherence: 0.5,
   social: 0.2,

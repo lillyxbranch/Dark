@@ -3,10 +3,11 @@ import { Effect, Exit, Scope } from "effect"
 import { mkdtempSync, rmSync } from "node:fs"
 import { tmpdir } from "node:os"
 import { join } from "node:path"
-import { enqueueOperatorNotes, startLife } from "../../src/dark/boot/life"
+import { enqueueOperatorNotes, BREATH_STATE_KEY, startLife } from "../../src/dark/boot/life"
 import type { VigilEvent } from "../../src/dark/logging/event"
 import { makeEventLog } from "../../src/dark/logging/event-log"
 import { makeMemory } from "../../src/vigil/mind/memory/store/memory"
+import { localDayName } from "../../src/vigil/mind/rhythm/moment"
 import type { Savant } from "../../src/providers/subq/savant"
 import type { Cron } from "../../src/vigil/mind/sleep/schedule"
 import { NOW } from "../support/fixtures"
@@ -101,6 +102,66 @@ test(
 
     // Sleep was put on the cron, not run tonight.
     expect(specs).toHaveLength(4)
+  },
+  { timeout: 120_000 },
+)
+
+test(
+  "a depleted breath is felt in the turn, not only logged after it",
+  async () => {
+    const jsonl = memorySink()
+    const log = makeEventLog({ jsonl, tail: memorySink() })
+    const memory = makeMemory({ now: () => NOW })
+    const world = mkdtempSync(join(tmpdir(), "dark-harness-"))
+    const cron: Cron = { schedule: () => ({ stop: () => {} }) }
+    const model = scriptedModel({ text: "I am running on fumes." })
+    const savant: Savant = {
+      ...model,
+      generate: () =>
+        Effect.succeed(
+          JSON.stringify({
+            episode: "I am running on fumes.",
+            linger: null,
+            openLoops: { add: [], complete: [], abandon: [] },
+            focus: null,
+          }),
+        ),
+    }
+    // The day's budget is already gone before the first turn: nothing left to breathe.
+    // The room's day is anchored on the wall clock it boots against.
+    memory.writeState(
+      BREATH_STATE_KEY,
+      JSON.stringify({ intervalMs: 20_000, idleBeats: 0, day: localDayName(new Date(), 0), spent: 1_000 }),
+    )
+
+    try {
+      await Effect.runPromise(
+        Effect.gen(function* () {
+          const scope = yield* Scope.make()
+          yield* startLife({
+            log,
+            memory,
+            roomId: "room-test",
+            worldDir: world,
+            model: savant,
+            decide: () => Effect.succeed([]),
+            cron,
+            breath: { dailyBudget: 1_000, costPerTick: 1_000 },
+          }).pipe(Scope.provide(scope))
+
+          const deadline = Date.now() + 60_000
+          while (!jsonl.text().includes('"type":"vigil.tick"')) {
+            if (Date.now() > deadline) throw new Error(`the room never lived:\n${jsonl.text()}`)
+            yield* Effect.sleep("10 millis")
+          }
+          yield* Scope.close(scope, Exit.void)
+        }),
+      )
+    } finally {
+      rmSync(world, { recursive: true, force: true })
+    }
+
+    expect(model.turns[0]?.prompt).toContain("energy feels burning")
   },
   { timeout: 120_000 },
 )
