@@ -16,6 +16,67 @@ const NOW = new Date("2026-12-19T23:00:00.000Z")
 const memory = () => testMemory({ now: () => NOW })
 
 describe("sleep: nightly", () => {
+  test("a long day makes no page call until it ends, then one page for the whole day", async () => {
+    const mind = memory()
+    for (let index = 0; index < 100; index++) {
+      const hour = String(8 + Math.floor(index / 60)).padStart(2, "0")
+      const minute = String(index % 60).padStart(2, "0")
+      mind.writeEpisode({ summary: `moment ${index}`, ts: `2026-12-19T${hour}:${minute}:00.000Z` })
+    }
+    const model = fakeSleepModel()
+    const today = { day: "2026-12-19" }
+    // One consolidation per five episodes, as the consolidator runs it.
+    for (let batch = 0; batch < 20; batch++) {
+      await Effect.runPromise(nightly({ memory: mind, model, today: () => today.day }))
+    }
+    // The day being lived is digested, never summarized: no page-model calls.
+    expect(model.dayPageCalls).toHaveLength(0)
+    expect(mind.dayPage("2026-12-19")?.consolidatedAt).toBeNull()
+    expect(mind.dayPage("2026-12-19")?.page).toContain("moment 99")
+
+    // The day ends: the page is written once, from every episode.
+    today.day = "2026-12-20"
+    await Effect.runPromise(nightly({ memory: mind, model, today: () => today.day }))
+    expect(model.dayPageCalls).toHaveLength(1)
+    expect(model.dayPageCalls[0]?.episodes).toHaveLength(100)
+    expect(mind.dayPage("2026-12-19")?.consolidatedAt).not.toBeNull()
+
+    // And never again.
+    await Effect.runPromise(nightly({ memory: mind, model, today: () => today.day }))
+    expect(model.dayPageCalls).toHaveLength(1)
+  })
+
+  test("a tick writing mid-page never leaves a page that skips its episode", async () => {
+    const mind = memory()
+    mind.writeEpisode({ summary: "the lamp was lit", ts: "2026-12-19T08:00:00.000Z" })
+    let interleaved = false
+    const model = fakeSleepModel({
+      dayPage: () => {
+        // The tick lands while the page model is thinking, as a real one would.
+        if (!interleaved) {
+          interleaved = true
+          mind.writeEpisode({ summary: "the lamp went out", ts: "2026-12-19T09:00:00.000Z" })
+        }
+        return Effect.succeed("The day the lamp went quiet.")
+      },
+    })
+
+    await Effect.runPromise(nightly({ memory: mind, model, today: () => "2026-12-20" }))
+
+    // The stale page is refused: the day stays open and its digest intact.
+    expect(mind.dayPage("2026-12-19")?.consolidatedAt).toBeNull()
+    expect(mind.dayPage("2026-12-19")?.page).not.toBe("The day the lamp went quiet.")
+
+    // The next pass sees every episode and closes the day once.
+    await Effect.runPromise(nightly({ memory: mind, model, today: () => "2026-12-20" }))
+    expect(model.dayPageCalls).toHaveLength(2)
+    expect(model.dayPageCalls[1]?.episodes.map((episode) => episode.summary)).toEqual([
+      "the lamp was lit",
+      "the lamp went out",
+    ])
+    expect(mind.dayPage("2026-12-19")?.page).toBe("The day the lamp went quiet.")
+  })
+
   test("a simulated day produces a readable day page", async () => {
     const mind = memory()
     mind.writeEpisode({ summary: "I found the lamp.", ts: "2026-12-19T08:00:00.000Z" })
