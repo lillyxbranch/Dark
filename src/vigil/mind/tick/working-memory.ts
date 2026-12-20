@@ -3,9 +3,9 @@ import type { Effect } from "effect"
 import type { Computer } from "../../body/computer/computer"
 import { DRIVE_NAMES, type DriveLevels, type DriveName, type IdentityCard } from "../identity/card"
 import type { SelfVersion } from "../identity/self-model"
-import type { Attention } from "../limbic/attention"
+import { STAGNATION_BEATS, type Attention } from "../limbic/attention"
 import { feelDrive } from "../limbic/drives"
-import { lostTime, type Moment } from "../rhythm/moment"
+import type { Moment } from "../rhythm/moment"
 import type { MemoryPort } from "./ports"
 import { perceptionText, renderPerceptions, type Perception } from "../perception/senses"
 import { LINGER_NOTE_SUBJECT } from "./tools"
@@ -16,7 +16,8 @@ export const MAX_RECALLS = 5
 export const MAX_INBOX = 20
 export const MAX_TENSIONS = 3
 export const MAX_MOOD_EPISODES = 5
-export const STAGNATION_BEATS = 4
+/** Where a focus starts to feel stale: Attention owns the threshold, the beat reports it. */
+export { STAGNATION_BEATS }
 
 /** Everything a tick wakes up already perceiving, gathered from the mind and the world. */
 export interface WorkingMemory {
@@ -174,7 +175,10 @@ const attentionLines = (attention: Attention | null, focusStreak: number): reado
         ? `${attention.focus.title} - ${attention.focus.summary}`
         : attention.focus.title,
     )
-    if (focusStreak >= STAGNATION_BEATS) {
+    // The streak counts the goal I carried into this tick; once attention moves
+    // elsewhere (fatigue or an interruption), it no longer describes what holds me.
+    const held = attention.carried === null || attention.focus.id === attention.carried.id
+    if (focusStreak >= STAGNATION_BEATS && held) {
       lines.push("I have been circling this for a while now.")
     }
   } else if (attention.interruption === null) {
@@ -208,7 +212,6 @@ export const renderStableContext = (working: WorkingMemory): string => {
  */
 export const renderVolatileMoment = (working: WorkingMemory): string => {
   const { moment } = working
-  const lost = lostTime(moment)
   const openLoops =
     working.threads.length === 0
       ? ["Nothing in particular."]
@@ -222,7 +225,8 @@ export const renderVolatileMoment = (working: WorkingMemory): string => {
       : moment.livedTicks === 1
         ? "I have woken once before."
         : `I have woken ${moment.livedTicks} times before.`
-  const gapPhrase = lost > 0 ? " Some time passed while I was out." : ""
+  // Only lost time that is news is spoken: the total gap stays quiet once announced.
+  const gapPhrase = moment.lostDelta > 0 ? " Some time passed while I was out." : ""
 
   const lines: string[] = [
     ...(working.computer === undefined ? [] : [working.computer, ""]),

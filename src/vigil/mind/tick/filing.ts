@@ -1,4 +1,5 @@
 import { Effect } from "effect"
+import type { VigilEventInput } from "../../../dark/logging/event"
 import { asRecord, asText, extractJson } from "../../../shared/read"
 import { oneLine } from "../../../shared/text"
 import { sharedWords } from "../limbic/attention"
@@ -78,6 +79,62 @@ const inputLine = (input: unknown, max: number): string => {
   return oneLine(text, max)
 }
 
+/**
+ * The machinery's words. The filer reads them in its own instructions
+ * (open loops, beats, tools, episodes), so it can echo them into a memory
+ * Vigil will later read as her own life: that echo is a fourth-wall leak.
+ */
+export const FOURTH_WALL_WORDS = [
+  "open loops",
+  "beats",
+  "tools",
+  "episodes",
+  "prompts",
+  "models",
+  "tokens",
+] as const
+
+export type FourthWallWord = (typeof FOURTH_WALL_WORDS)[number]
+
+/** One whole word, singular or plural, whatever its case: `open loops` also catches `open loop`. */
+const FOURTH_WALL_PATTERNS = FOURTH_WALL_WORDS.map((word) => ({
+  word,
+  pattern: new RegExp(`\\b${word.replace(/s$/, "")}s?\\b`, "i"),
+}))
+
+/** Which of the machinery's words appear in `text`, in the order they are declared. */
+export const fourthWallLeaks = (text: string): readonly FourthWallWord[] =>
+  FOURTH_WALL_PATTERNS.filter(({ pattern }) => pattern.test(text)).map(({ word }) => word)
+
+/** The negative fourth-wall rule the filer reads, naming every word it must not write. */
+export const FOURTH_WALL_RULE = `- In the text you write, stay inside Vigil's life: never mention the machinery behind the room - no ${FOURTH_WALL_WORDS.map((word) => `"${word}"`).join(", ")}.`
+
+/** One leaked stretch of filing text: the machinery's words, and what carried them. */
+export interface FourthWallLeak {
+  readonly terms: readonly FourthWallWord[]
+  /** One bounded line of the text that leaked. */
+  readonly text: string
+}
+
+/** The diagnostic event a leak is logged as. It is harness-side only: Vigil never sees it. */
+export const fourthWallLeakEvent = (leak: FourthWallLeak): VigilEventInput => ({
+  type: "fourth-wall",
+  source: "vigil",
+  data: { surface: "filer", terms: leak.terms.join(", "), text: leak.text },
+})
+
+/** How much of a leaked text the event keeps, in characters. */
+const LEAK_TEXT_CHARS = 240
+
+/** The text a filing leaves behind: what can become a memory Vigil reads back. */
+const filingTexts = (filing: TurnFiling): readonly string[] => [
+  ...(filing.episode === null ? [] : [filing.episode]),
+  ...(filing.linger === null ? [] : [filing.linger]),
+  ...filing.openLoops.add.flatMap((loop) => [loop.title, loop.summary]),
+  ...filing.openLoops.complete,
+  ...filing.openLoops.abandon,
+]
+
 /** One recorded action as the filer reads it: `name(input) -> result`, single-line and bounded. */
 const actionLine = (action: TurnAction, inputMax: number, resultMax: number): string =>
   `${action.name}(${inputLine(action.input, inputMax)}) -> ${oneLine(action.result, resultMax)}`
@@ -116,6 +173,7 @@ export const filingPrompt = (input: TurnFilerInput): string => {
     `Current focus: ${input.currentFocus ?? "(none)"}`,
     "",
     "Rules:",
+    FOURTH_WALL_RULE,
     "- episode: 1-3 first-person past-tense sentences of what actually happened this beat (null only if completely empty).",
     "- linger: one brief lingering thought or intention carrying into the next moment (or null).",
     "- openLoops.add: ONLY genuinely new ongoing intentions Vigil committed to (keep list lean; do not duplicate existing loops).",
@@ -192,12 +250,28 @@ export const makeTurnFiler = (
     format: { readonly name: string; readonly schema: Record<string, unknown> },
     options: { readonly effort: ReasoningEffort },
   ) => Effect.Effect<string, unknown>,
-): TurnFiler => ({
-  file: (input) =>
-    generate(filingPrompt(input), filingFormat, { effort: "low" }).pipe(
-      // A beat never waits on its own bookkeeping: fall back to the heuristic.
-      Effect.timeout(FILER_TIMEOUT_MS),
-      Effect.map((raw) => parseTurnFiling(raw) ?? heuristicFiling(input)),
-      Effect.catchCause(() => Effect.succeed(heuristicFiling(input))),
-    ),
-})
+  /** Called for each stretch of filed text that leaks the machinery's language. */
+  onLeak?: (leak: FourthWallLeak) => void,
+): TurnFiler => {
+  const report = (filing: TurnFiling): TurnFiling => {
+    if (onLeak !== undefined) {
+      for (const text of filingTexts(filing)) {
+        const terms = fourthWallLeaks(text)
+        if (terms.length > 0) onLeak({ terms, text: oneLine(text, LEAK_TEXT_CHARS) })
+      }
+    }
+    return filing
+  }
+  return {
+    file: (input) =>
+      generate(filingPrompt(input), filingFormat, { effort: "low" }).pipe(
+        // A beat never waits on its own bookkeeping: fall back to the heuristic.
+        Effect.timeout(FILER_TIMEOUT_MS),
+        Effect.map((raw) => {
+          const filing = parseTurnFiling(raw)
+          return filing === null ? heuristicFiling(input) : report(filing)
+        }),
+        Effect.catchCause(() => Effect.succeed(heuristicFiling(input))),
+      ),
+  }
+}

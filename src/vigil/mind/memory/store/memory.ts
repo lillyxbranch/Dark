@@ -1,4 +1,4 @@
-import { encodeEmbedding } from "../retrieval/embedding"
+import { encodeEmbedding, embeddingView } from "../retrieval/embedding"
 import { makeRecallStore } from "../retrieval/recall"
 import {
   type DayRow,
@@ -148,6 +148,10 @@ export const makeMemory = (options: MemoryOptions = {}): Memory => {
   `)
   const currentNotesStmt = db.prepare(
     `SELECT * FROM notes WHERE valid_to IS NULL AND archived_at IS NULL ORDER BY id`,
+  )
+  // Only the bytes a semantic pass compares: no row is decoded just to be read.
+  const currentNoteVectorsStmt = db.prepare(
+    `SELECT id, embedding FROM notes WHERE embedding IS NOT NULL AND valid_to IS NULL AND archived_at IS NULL ORDER BY id`,
   )
   const recentNotesStmt = db.prepare(
     `SELECT * FROM notes WHERE valid_to IS NULL AND archived_at IS NULL ORDER BY id DESC LIMIT ?`,
@@ -367,6 +371,12 @@ export const makeMemory = (options: MemoryOptions = {}): Memory => {
     },
 
     currentNotes: () => (currentNotesStmt.all() as NoteRow[]).map(toNote),
+
+    currentNoteVectors: () =>
+      (currentNoteVectorsStmt.all() as { id: number; embedding: Uint8Array }[]).map((row) => ({
+        id: `note:${row.id}`,
+        embedding: embeddingView(row.embedding),
+      })),
 
     recentNotes: (limit) =>
       limit <= 0 ? [] : (recentNotesStmt.all(limit) as NoteRow[]).map(toNote),

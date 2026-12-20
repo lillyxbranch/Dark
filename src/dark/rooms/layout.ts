@@ -1,5 +1,6 @@
 import { mkdirSync } from "node:fs"
 import { isAbsolute, join, resolve } from "node:path"
+import { resolveInside } from "../../shared/path"
 import type { RoomOptions } from "../cli/options"
 
 /**
@@ -57,5 +58,15 @@ export const prepareRoom = (options: RoomOptions, cwd: string): RoomLayout => {
   for (const directory of [layout.roomDir, layout.orders, layout.inventory, layout.data, layout.logs]) {
     mkdirSync(directory, { recursive: true })
   }
+  // The shelves must really live where the layout says. A symlinked orders or
+  // inventory directory would quietly move the room's world outside its room.
+  assertInside(layout.world, layout.roomDir)
+  assertInside(layout.roomDir, layout.orders)
+  assertInside(layout.roomDir, layout.inventory)
+  assertInside(layout.data, layout.logs)
   return layout
+}
+
+const assertInside = (root: string, path: string): void => {
+  if (resolveInside(root, path) === null) throw new Error(`${path} is not inside ${root}.`)
 }

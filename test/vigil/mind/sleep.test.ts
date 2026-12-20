@@ -8,7 +8,7 @@ import { sleepJobs } from "../../../src/vigil/mind/sleep/schedule"
 import { autoLink, decay, MAX_LINK_PAIRS, nightly, rehearse, weekly } from "../../../src/vigil/mind/sleep/sleep"
 import type { NotePairToJudge } from "../../../src/vigil/mind/subconscious"
 import { fakeSleepModel, type FakeSleepModel } from "../../support/sleep"
-import { testMemory } from "../../support/fixtures"
+import { semanticFixtureEmbedder, testMemory } from "../../support/fixtures"
 import { faultyMemory } from "../../support/faults"
 
 const NOW = new Date("2026-12-19T23:00:00.000Z")
@@ -63,6 +63,37 @@ describe("sleep: nightly", () => {
     const newId = about.current[0]?.id
     if (oldId === undefined || newId === undefined) throw new Error("expected both versions")
     expect(about.links).toContainEqual({ from: oldId, to: newId, rel: "supersedes" })
+  })
+
+  test("a note carries the episodes it was distilled from, not the whole batch", async () => {
+    const mind = memory()
+    const batch = Array.from({ length: 8 }, (_, index) =>
+      mind.writeEpisode({ summary: `Episode ${index}.`, ts: `2026-12-19T0${index}:00:00.000Z` }),
+    )
+    const model = fakeSleepModel({
+      extract: () =>
+        Effect.succeed([
+          {
+            kind: "fact",
+            subject: "from two",
+            text: "I came from the third and the eighth.",
+            sourceEpisodeIndices: [3, 7],
+          },
+          { kind: "fact", subject: "from all", text: "I came from everywhere." },
+          { kind: "fact", subject: "from junk", text: "My indices were nonsense.", sourceEpisodeIndices: [99, -1] },
+        ]),
+    })
+
+    await Effect.runPromise(nightly({ memory: mind, model }))
+
+    const third = batch[3]
+    const eighth = batch[7]
+    if (third === undefined || eighth === undefined) throw new Error("expected eight episodes")
+    expect(mind.rememberAbout("from two").current[0]?.sourceIds).toEqual([third.id, eighth.id])
+    // A note that names no usable episode still knows it came from this batch.
+    const wholeBatch = batch.map((episode) => episode.id)
+    expect(mind.rememberAbout("from all").current[0]?.sourceIds).toEqual(wholeBatch)
+    expect(mind.rememberAbout("from junk").current[0]?.sourceIds).toEqual(wholeBatch)
   })
 
   test("a skill note is rewritten when its procedure fails again", async () => {
@@ -335,6 +366,65 @@ describe("sleep: weekly", () => {
     const again = await Effect.runPromise(weekly({ memory: mind, model }))
     expect(again.reflection).toBeNull()
     expect(model.reflectCalls).toHaveLength(1)
+  })
+
+  test("paraphrases merge by meaning, keeping the strongest copy and never deleting the other", async () => {
+    const mind = testMemory({ embedder: semanticFixtureEmbedder })
+    const weaker = mind.writeNote({ kind: "reflection", subject: "aloneness", text: "I feel alone", strength: 0.3 })
+    const stronger = mind.writeNote({ kind: "reflection", subject: "company", text: "I feel lonely", strength: 0.8 })
+    const unrelated = mind.writeNote({
+      kind: "fact",
+      subject: "the mountain",
+      text: "The volcano erupts",
+      strength: 0.9,
+    })
+
+    const report = await Effect.runPromise(weekly({ memory: mind, model: fakeSleepModel() }))
+
+    expect(report.merged).toEqual([weaker.id])
+    expect(mind.currentNotes().map((note) => note.id).sort()).toEqual([stronger.id, unrelated.id].sort())
+    // Set aside, never deleted: the weaker copy is archived and still readable.
+    expect(mind.rememberAbout("aloneness").current[0]?.archivedAt).not.toBeNull()
+    expect(mind.rememberAbout("company").links).toContainEqual({
+      from: weaker.id,
+      to: stronger.id,
+      rel: "duplicate",
+    })
+    // An unrelated note, even the strongest, is never folded in.
+    expect(mind.rememberAbout("the mountain").links).toEqual([])
+  })
+
+  test("Snap confirms a paraphrase merge, and a contradicting verdict vetoes it", async () => {
+    const mind = testMemory({ embedder: semanticFixtureEmbedder })
+    const alone = mind.writeNote({ kind: "reflection", subject: "aloneness", text: "I feel alone", strength: 0.3 })
+    const lonely = mind.writeNote({ kind: "reflection", subject: "company", text: "I feel lonely", strength: 0.8 })
+    mind.writeNote({ kind: "fact", subject: "exact", text: "The lamp is dim." })
+    const exactCopy = mind.writeNote({ kind: "fact", subject: "exact copy", text: "The lamp is dim." })
+
+    const judged: NotePairToJudge[] = []
+    const judging =
+      (relation: "related" | "contradicts") =>
+      (pairs: readonly NotePairToJudge[]) => {
+        judged.push(...pairs)
+        return Effect.succeed(pairs.map((pair) => ({ key: pair.key, relation, confidence: 0.9 })))
+      }
+
+    const vetoed = await Effect.runPromise(
+      weekly({ memory: mind, model: fakeSleepModel(), judgeLinks: judging("contradicts") }),
+    )
+    // Only the paraphrase was worth judging: identical text is a certain merge.
+    expect(judged.map((pair) => [pair.from.id, pair.to.id])).toEqual([[alone.id, lonely.id]])
+    expect(vetoed.merged).toEqual([exactCopy.id])
+    expect(mind.rememberAbout("company").links).not.toContainEqual({
+      from: alone.id,
+      to: lonely.id,
+      rel: "duplicate",
+    })
+
+    const confirmed = await Effect.runPromise(
+      weekly({ memory: mind, model: fakeSleepModel(), judgeLinks: judging("related") }),
+    )
+    expect(confirmed.merged).toEqual([alone.id])
   })
 
   test("duplicate notes are merged by archiving the copy, not deleting it", async () => {

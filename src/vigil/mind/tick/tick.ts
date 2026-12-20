@@ -347,6 +347,7 @@ export const runTick = (
       at: now,
       carried: input.focus ?? null,
       inbox: inboxLines,
+      ...(input.focusStreak === undefined ? {} : { focusStreak: input.focusStreak }),
       ...(tickJudgment === undefined ? {} : { relevanceOverrides: tickJudgment.relevance }),
     })
 
