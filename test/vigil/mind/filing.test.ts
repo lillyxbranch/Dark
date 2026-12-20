@@ -3,10 +3,13 @@ import { Effect, Fiber } from "effect"
 import { TestClock } from "effect/testing"
 import {
   FILER_TIMEOUT_MS,
+  FOURTH_WALL_RULE,
   filingPrompt,
+  fourthWallLeakEvent,
   heuristicFiling,
   makeTurnFiler,
   parseTurnFiling,
+  type FourthWallLeak,
 } from "../../../src/vigil/mind/tick/filing"
 import type { TurnAction, TurnFilerInput } from "../../../src/vigil/mind/tick/ports"
 
@@ -107,6 +110,64 @@ describe("filing: the prompt the quiet filer reads", () => {
       "note:2",
     ])
     expect(parseTurnFiling(JSON.stringify(base))?.usedRecalls).toEqual([])
+  })
+})
+
+const filingReply = (episode: string): string =>
+  JSON.stringify({
+    episode,
+    linger: null,
+    openLoops: { add: [], complete: [], abandon: [] },
+    focus: null,
+    usedRecalls: [],
+  })
+
+describe("filing: the quiet filer speaks Vigil's language", () => {
+  test("the prompt carries the fourth-wall rule naming every machinery word", () => {
+    const prompt = filingPrompt(input)
+
+    expect(prompt).toContain(FOURTH_WALL_RULE)
+    for (const word of ["open loops", "beats", "tools", "episodes", "prompts", "models", "tokens"]) {
+      expect(prompt).toContain(`"${word}"`)
+    }
+  })
+
+  test("a reply that speaks the machinery's language is reported, and kept as filed", async () => {
+    const leaks: FourthWallLeak[] = []
+    const reply = filingReply("I finished my open loops after three beats with the tools.")
+    const filer = makeTurnFiler(
+      () => Effect.succeed(reply),
+      (leak) => leaks.push(leak),
+    )
+
+    const filed = await Effect.runPromise(filer.file(input))
+
+    expect(leaks).toEqual([
+      { terms: ["open loops", "beats", "tools"], text: "I finished my open loops after three beats with the tools." },
+    ])
+    // Diagnostic only: the memory is filed exactly as the model wrote it.
+    expect(filed.episode).toBe("I finished my open loops after three beats with the tools.")
+    expect(fourthWallLeakEvent(leaks[0]!)).toEqual({
+      type: "fourth-wall",
+      source: "vigil",
+      data: {
+        surface: "filer",
+        terms: "open loops, beats, tools",
+        text: "I finished my open loops after three beats with the tools.",
+      },
+    })
+  })
+
+  test("a clean reply reports nothing", async () => {
+    const leaks: FourthWallLeak[] = []
+    const filer = makeTurnFiler(
+      () => Effect.succeed(filingReply("The lamp was warm and the room was quiet.")),
+      (leak) => leaks.push(leak),
+    )
+
+    await Effect.runPromise(filer.file(input))
+
+    expect(leaks).toEqual([])
   })
 })
 
