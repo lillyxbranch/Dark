@@ -19,7 +19,7 @@ import { makeInbox } from "../../vigil/mind/perception/inbox"
 import { localDayName, momentAt } from "../../vigil/mind/rhythm/moment"
 import type { Clock, World } from "../../vigil/mind/tick/ports"
 import { chatSense, orderStatusSense, startSenses, type PerceivedInput, type Sense } from "../../vigil/mind/perception/senses"
-import { lostBeats, tickOnce, wake, WORLD_BEAT } from "../../vigil/mind/rhythm/survival"
+import { lostAnnouncement, lostBeats, tickOnce, wake, WORLD_BEAT } from "../../vigil/mind/rhythm/survival"
 import { makeSubconscious, type Decide, type Subconscious } from "../../vigil/mind/subconscious"
 import { defaultTickLimits, runTick, type TickLimits } from "../../vigil/mind/tick/tick"
 import { MAX_INBOX } from "../../vigil/mind/tick/working-memory"
@@ -62,6 +62,8 @@ export const HEARTBEAT_INTERVAL = "60 seconds" satisfies Duration.Input
 export const BREATH_STATE_KEY = "breath"
 /** Where the consecutive focus streak is kept so stagnation survives restarts. */
 export const FOCUS_STREAK_STATE_KEY = "focus_streak"
+/** Where the last announced lost count is kept, so a gap is spoken once, not every beat. */
+export const LOST_ANNOUNCED_STATE_KEY = "lost_announced"
 
 /**
  * Queue the operator's notes as durable inputs. A note is not a conversation:
@@ -458,17 +460,34 @@ export const startLife = (options: LifeOptions): Effect.Effect<void, never, Scop
       reconciled.backlog.length > 0 ? arrive(remembered, breathConfig) : remembered,
     )
 
+    // The last lost count spoken: a gap is announced once, not on every beat.
+    // Kept in the mind so a restart does not repeat what was already said.
+    const readAnnouncedLost = (): number => {
+      const raw = memory.readState(LOST_ANNOUNCED_STATE_KEY)
+      const parsed = raw === null ? Number.NaN : Number(raw)
+      return Number.isFinite(parsed) ? Math.max(0, parsed) : 0
+    }
+    const announcedLost = yield* Ref.make(readAnnouncedLost())
+
     const world: World = {
       computer,
       moment: () =>
         Effect.gen(function* () {
           const now = yield* clock.now()
           const current = currentLife()
+          // Lost time is cumulative; only what grew since the last announcement
+          // is news, and speaking it marks it as said.
+          const news = lostAnnouncement(current, yield* Ref.get(announcedLost))
+          if (news.delta > 0) {
+            yield* Ref.set(announcedLost, news.announced)
+            yield* Effect.sync(() => memory.writeState(LOST_ANNOUNCED_STATE_KEY, String(news.announced)))
+          }
           const moment = momentAt({
             worldBeat: current.worldBeats,
             localBeat: current.livedTicks,
             wall: now,
             bornAt: new Date(current.bornAt),
+            lostDelta: news.delta,
           })
           yield* Ref.set(currentAt, {
             beat: moment.localBeat,

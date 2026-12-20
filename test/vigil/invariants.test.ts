@@ -110,6 +110,7 @@ describe("experiment invariants: fourth wall & pure emergence", () => {
         localBeat: 5,
         existedBeats: 5,
         livedTicks: 5,
+        lostDelta: 0,
         day: "2026-12-20",
         wall: "2026-12-20T05:00:00.000Z",
       },

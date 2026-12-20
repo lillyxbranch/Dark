@@ -24,6 +24,8 @@ export interface ExtractedNote {
   readonly kind: Extract<NoteKind, "fact" | "reflection" | "skill">
   readonly subject: string
   readonly text: string
+  /** Positions in the episode batch this note came from; absent when the model named none. */
+  readonly sourceEpisodeIndices?: readonly number[]
 }
 
 /**
@@ -51,6 +53,7 @@ export interface SleepModel {
   readonly evolveSelf?: (
     currentSelf: string | null,
     episodes: readonly Episode[],
+    dayPages: readonly DayPage[],
   ) => Effect.Effect<string | null, unknown>
 }
 
@@ -104,8 +107,8 @@ export const sleepModelFrom = (
     bounded(generate(reflectPrompt(pages), reflectionFormat, { effort: "max" })).pipe(
       Effect.map(parseReflection),
     ),
-  evolveSelf: (currentSelf, episodes) =>
-    bounded(generate(evolveSelfPrompt(currentSelf, episodes), undefined, { effort: "high" })).pipe(
+  evolveSelf: (currentSelf, episodes, dayPages) =>
+    bounded(generate(evolveSelfPrompt(currentSelf, episodes, dayPages), undefined, { effort: "high" })).pipe(
       Effect.map((raw) => {
         const trimmed = raw.trim()
         return trimmed.length === 0 || trimmed.toUpperCase() === "NONE" ? null : trimmed

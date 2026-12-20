@@ -81,11 +81,22 @@ export const parseRetryAfter = (value: string | null, now: number = Date.now()):
   return Number.isNaN(at) ? undefined : Math.max(0, at - now)
 }
 
-/** Whether a failed call is worth trying again: rate limited, server trouble, or a timeout before anything was received. */
+/**
+ * Whether a failed call is worth trying again: rate limited, server trouble,
+ * or a transient network failure (a dropped connection, a truncated or failed
+ * stream, a timeout before anything was received). A missing key or a bad
+ * request is never retried: asking again cannot help.
+ */
 export const isRetryable = (error: SubqError): boolean =>
-  error.code === "timeout" && error.status === 0
-    ? error.retryable === true
-    : error.status === 429 || error.status >= 500
+  error.status === 429 ||
+  error.status >= 500 ||
+  (error.status === 0 &&
+    (error.code === "network_error" ||
+      error.code === "stream_truncated" ||
+      error.code === "stream_failed" ||
+      // A timeout is replayed only when nothing was received yet: after
+      // stream bytes a retry would duplicate the work and the spend.
+      (error.code === "timeout" && error.retryable === true)))
 
 /**
  * How long to wait before the next attempt (1-based): the API's own

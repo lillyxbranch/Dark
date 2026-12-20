@@ -70,6 +70,28 @@ export const reconcile = (input: ReconcileInput): Reconciliation => {
 /** Beats I existed through without living them. */
 export const lostBeats = (life: LifeRecord): number => Math.max(0, life.worldBeats - life.livedTicks)
 
+/** What of the lost time is news, and the count to remember so it is said once. */
+export interface LostAnnouncement {
+  /** Lost beats not shown before: the gap sentence is news only when this is positive. */
+  readonly delta: number
+  /** The lost count to persist: what has now been announced. */
+  readonly announced: number
+}
+
+/**
+ * Announce lost time once per gap.
+ *
+ * Lost time is cumulative - a restart adds to it and it never goes away - so
+ * speaking it raw would say "some time passed" on every beat forever. What is
+ * news is only what grew since the last count announced; a clock that went
+ * backwards is never news.
+ */
+export const lostAnnouncement = (life: LifeRecord, announced: number): LostAnnouncement => {
+  const known = Number.isFinite(announced) ? Math.max(0, announced) : 0
+  const lost = lostBeats(life)
+  return { delta: Math.max(0, lost - known), announced: Math.max(known, lost) }
+}
+
 /** One beat of world time passed, but it was not lived to rest (a failed tick). */
 export const passBeat = (life: LifeRecord, now: Date): LifeRecord => ({
   ...life,

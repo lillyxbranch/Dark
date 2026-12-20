@@ -1,5 +1,5 @@
 import { describe, expect, test } from "bun:test"
-import { mkdtempSync, rmSync, statSync } from "node:fs"
+import { mkdirSync, mkdtempSync, rmSync, statSync, symlinkSync } from "node:fs"
 import { tmpdir } from "node:os"
 import { join } from "node:path"
 import { parseRoomArgs } from "../../src/dark/cli/options"
@@ -168,6 +168,24 @@ describe("prepareRoom", () => {
           root,
         ),
       ).toEqual(layout)
+    } finally {
+      rmSync(root, { recursive: true, force: true })
+    }
+  })
+
+  test("a room shelf that escapes the room is refused at boot", () => {
+    const root = mkdtempSync(join(tmpdir(), "dark-room-"))
+    try {
+      const world = join(root, "world")
+      const roomDir = join(world, "rooms", "room-09")
+      mkdirSync(roomDir, { recursive: true })
+      const outside = join(root, "outside")
+      mkdirSync(outside)
+      symlinkSync(outside, join(roomDir, "orders"), "dir")
+
+      expect(() =>
+        prepareRoom({ roomId: "room-09", worldDir: world, dataDir: join(root, "data"), capacity: 100 }, root),
+      ).toThrow()
     } finally {
       rmSync(root, { recursive: true, force: true })
     }
