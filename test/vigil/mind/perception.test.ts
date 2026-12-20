@@ -7,7 +7,7 @@ import { chatSense, startSenses, type PerceivedInput } from "../../../src/vigil/
 import { runTick } from "../../../src/vigil/mind/tick/tick"
 import { availabilityOf } from "../../../src/vigil/body/computer/computer"
 import { makeMemory } from "../../../src/vigil/mind/memory/store/memory"
-import { makeLoopbackBus } from "../../../src/dark/services/chat/bus"
+import { makeChatHub } from "../../../src/dark/services/chat/bus"
 import { fixedClock, fixedWorld, scriptedModel } from "../../support/ports"
 import { NOW, atMoment, nextInput, poweredComputer, stubApp, testMemory } from "../../support/fixtures"
 
@@ -19,11 +19,13 @@ describe("perception: from the world into a tick", () => {
       Effect.scoped(
         Effect.gen(function* () {
           const computer = yield* poweredComputer([stubApp("chat")])
-          const bus = yield* makeLoopbackBus()
+          const hub = yield* makeChatHub()
+          const vigil = yield* hub.join("Vigil")
+          const nova = yield* hub.join("Nova")
           const inbox = yield* makeInbox<PerceivedInput>()
-          yield* startSenses([chatSense(bus.incoming, availabilityOf(computer))], inbox)
+          yield* startSenses([chatSense(vigil.incoming, availabilityOf(computer))], inbox)
 
-          yield* bus.send({ from: "Nova", text: "are you awake?" })
+          yield* nova.send("are you awake?")
           const input = yield* nextInput(inbox)
           if (input === undefined) throw new Error("nothing was perceived")
 

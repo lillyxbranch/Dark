@@ -3,13 +3,23 @@ import type { Episode, Note, Thread } from "../memory/store/memory"
 import { identityCard, type DriveLevels, type IdentityCard } from "../identity/card"
 import { attend, nextFocus, sharedWords } from "../limbic/attention"
 import type { BreathPace } from "../rhythm/breathing"
-import { drift, normalizeLevels, satisfactionOf, satisfy, valenceOf } from "../limbic/drives"
+import {
+  drift,
+  frustrate,
+  frustrationOf,
+  normalizeLevels,
+  satisfactionOf,
+  satisfy,
+  valenceOf,
+  type TickActions,
+} from "../limbic/drives"
 import { heuristicFiling } from "./filing"
 import { TickError, type ReasoningEffort, type TickPorts, type TokenUsage, type TurnFiling } from "./ports"
 import { perceptionText, type Perception } from "../perception/senses"
 import { LINGER_NOTE_SUBJECT, makeTickTools } from "./tools"
 import {
   MAX_RECALLS,
+  STAGNATION_BEATS,
   assembleWorkingMemory,
   renderStableContext,
   renderVolatileMoment,
@@ -176,7 +186,7 @@ const applyOpenLoopUpdates = (memory: TickPorts["memory"], updates: TurnFiling["
  * The day's energy budget, felt: a low budget raises the energy drive, but it
  * can never quiet a need that is already louder.
  */
-const withBudget = (drives: DriveLevels, energy: number | undefined): DriveLevels => {
+export const withBudget = (drives: DriveLevels, energy: number | undefined): DriveLevels => {
   if (energy === undefined || !Number.isFinite(energy)) return drives
   return { ...drives, energy: Math.max(drives.energy, Math.min(1, Math.max(0, energy))) }
 }
@@ -209,7 +219,9 @@ export const runTick = (
         ? (input.drives ?? identity.drives)
         : normalizeLevels(persisted.levels, identity.drives)
     const elapsed = persisted === null ? 0 : now.getTime() - Date.parse(persisted.updatedAt)
-    const felt = drift(remembered, elapsed)
+    // The day's budget is part of how I feel before I act: an exhausted breath
+    // is felt during the turn, not only discovered after it.
+    const felt = withBudget(drift(remembered, elapsed), input.energy)
 
     const inboxLines = (input.inbox ?? []).map(perceptionText)
     const candidateQuery = [
@@ -366,17 +378,19 @@ export const runTick = (
 
     for (const hit of working.recalls) ports.memory.touch(hit.id)
 
+    const refusals = actions.filter((action) => action.isError === true)
+    const lived: TickActions = {
+      perceived: (input.inbox ?? []).length,
+      recalled: working.recalls.length,
+      journaled: filing.episode !== null,
+      noted: filing.linger !== null,
+      focused: attention.focus !== null || filing.focus !== null,
+      refused: refusals.length,
+      failedOrders: refusals.filter((action) => action.name.startsWith("amazon.")).length,
+      stagnated: (input.focusStreak ?? 0) >= STAGNATION_BEATS,
+    }
     const drives = withBudget(
-      satisfy(
-        felt,
-        satisfactionOf({
-          perceived: (input.inbox ?? []).length,
-          recalled: working.recalls.length,
-          journaled: filing.episode !== null,
-          noted: filing.linger !== null,
-          focused: attention.focus !== null || filing.focus !== null,
-        }),
-      ),
+      frustrate(satisfy(felt, satisfactionOf(lived)), frustrationOf(lived)),
       input.energy,
     )
 

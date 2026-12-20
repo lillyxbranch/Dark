@@ -21,6 +21,11 @@ export class SubqError extends Data.TaggedError("SubqError")<{
   readonly retryAfterMs?: number
   /** The request field the API blamed, when it named one. */
   readonly param?: string
+  /**
+   * Whether trying again can help: a timeout before any response or stream
+   * bytes is safe to replay, one after them would duplicate work and spend.
+   */
+  readonly retryable?: boolean
 }> {}
 
 export interface RetryOptions {
@@ -28,6 +33,8 @@ export interface RetryOptions {
   readonly attempts?: number
   readonly baseDelayMs?: number
   readonly maxDelayMs?: number
+  /** How long one attempt may wait for the response's first byte. Defaults to 60 s. */
+  readonly connectTimeoutMs?: number
   /** Where the waiting happens; tests pass a recorder to stay instant. */
   readonly sleep?: (ms: number) => Effect.Effect<void>
   /** A 0..1 jitter source; deterministic in tests. */
@@ -38,6 +45,26 @@ export const DEFAULT_RETRY_ATTEMPTS = 3
 export const DEFAULT_RETRY_BASE_MS = 500
 /** A Retry-After longer than this is clamped: a room waits at most a few minutes. */
 export const DEFAULT_RETRY_MAX_MS = 60_000
+/** How long one attempt may wait for the response's first byte before it is aborted. */
+export const CONNECT_TIMEOUT_MS = 60_000
+
+/** A deadline that expired: one error shape wherever the wait was. */
+export const timeoutError = (message: string, retryable: boolean): SubqError =>
+  new SubqError({ status: 0, code: "timeout", message, retryable })
+
+/**
+ * Bound an effect by a deadline, turning the clock's `TimeoutError` into a
+ * SubQ timeout. Interrupting the effect aborts whatever it was waiting on.
+ */
+export const withDeadline = <A, E>(
+  effect: Effect.Effect<A, E>,
+  duration: Duration.Input,
+  onTimeout: () => SubqError,
+): Effect.Effect<A, E | SubqError> =>
+  effect.pipe(
+    Effect.timeout(duration),
+    Effect.catchTag("TimeoutError", () => Effect.fail(onTimeout())),
+  )
 
 /**
  * `Retry-After` is either a number of seconds or an HTTP date; read it as
@@ -53,8 +80,11 @@ export const parseRetryAfter = (value: string | null, now: number = Date.now()):
   return Number.isNaN(at) ? undefined : Math.max(0, at - now)
 }
 
-/** Whether a failed call is worth trying again: rate limited or server trouble. */
-export const isRetryable = (error: SubqError): boolean => error.status === 429 || error.status >= 500
+/** Whether a failed call is worth trying again: rate limited, server trouble, or a timeout before anything was received. */
+export const isRetryable = (error: SubqError): boolean =>
+  error.code === "timeout" && error.status === 0
+    ? error.retryable === true
+    : error.status === 429 || error.status >= 500
 
 /**
  * How long to wait before the next attempt (1-based): the API's own

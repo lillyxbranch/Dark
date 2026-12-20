@@ -1,3 +1,4 @@
+import * as acorn from "acorn"
 import { Effect } from "effect"
 import { refuse, type ToolDefinition, type ToolResult } from "../computer/app"
 import type { Part } from "./loader"
@@ -33,9 +34,11 @@ export const PART_QUARANTINE_THRESHOLD = 3
 
 /**
  * Globals and escape primitives banned in part source code.
- * Checked on code tokens outside comments, string literals, and `.property` access.
+ * Checked by the AST walk against every identifier's decoded name, so a
+ * unicode escape (`\u0065val`) or a computed property cannot slip past.
  */
 export const PART_BANNED_IDENTIFIERS: readonly string[] = [
+  // The host runtimes and their module systems.
   "Bun",
   "Deno",
   "process",
@@ -43,21 +46,42 @@ export const PART_BANNED_IDENTIFIERS: readonly string[] = [
   "global",
   "window",
   "self",
+  "require",
+  "__dirname",
+  "__filename",
+  // Evaluation and reflection.
   "eval",
   "Function",
+  "Reflect",
+  "Proxy",
+  "Symbol",
+  // Network, timers, and concurrency.
   "fetch",
   "WebSocket",
+  "XMLHttpRequest",
+  "EventSource",
+  "Request",
+  "Response",
+  "URL",
   "Worker",
   "SharedArrayBuffer",
   "Atomics",
-  "Reflect",
-  "Proxy",
-  "require",
   "setInterval",
   "setTimeout",
-  "__dirname",
-  "__filename",
+  "setImmediate",
+  "queueMicrotask",
+  // Host globals and the prototype machinery's front doors.
+  "Object",
+  "Error",
+  "Promise",
+  "WeakRef",
+  "FinalizationRegistry",
+  "console",
+  "BigInt",
 ]
+
+/** Property names that open the prototype machinery, computed or not. */
+export const PART_BANNED_MEMBERS: readonly string[] = ["constructor", "__proto__", "prototype"]
 
 /** The module specifiers a source imports, read by Bun's own parser. */
 export const importSpecifiersOf = (source: string): readonly string[] => {
@@ -73,91 +97,283 @@ export interface SourceCheck {
 
 export type ImportCheck = SourceCheck
 
-/**
- * Strip comments and string/template literal contents so static identifier
- * checks inspect only executable code tokens without false positives on docs
- * or tool descriptions.
- */
-const stripCommentsAndStrings = (source: string): string => {
-  let out = ""
-  let i = 0
-  const n = source.length
-  while (i < n) {
-    const ch = source[i]!
-    const next = source[i + 1]
-    // Line comment
-    if (ch === "/" && next === "/") {
-      i += 2
-      while (i < n && source[i] !== "\n") i++
-      continue
+// ---------------------------------------------------------------------------
+// The static sandbox: an AST allowlist over the erased program
+// ---------------------------------------------------------------------------
+
+/** An ESTree node: acorn's shape, read field by field. */
+type AstNode = acorn.Node & { readonly [key: string]: unknown }
+
+const isAstNode = (value: unknown): value is AstNode =>
+  typeof value === "object" && value !== null && typeof (value as { type?: unknown }).type === "string"
+
+const nodeField = (node: AstNode, key: string): AstNode | null => {
+  const value = node[key]
+  return isAstNode(value) ? value : null
+}
+
+const stringField = (node: AstNode, key: string): string | null => {
+  const value = node[key]
+  return typeof value === "string" ? value : null
+}
+
+const arrayField = (node: AstNode, key: string): readonly unknown[] => {
+  const value = node[key]
+  return Array.isArray(value) ? value : []
+}
+
+/** Every child node of an ESTree node, whatever its kind - a walk that cannot miss a branch. */
+const childNodes = (node: AstNode): AstNode[] => {
+  const children: AstNode[] = []
+  for (const [key, value] of Object.entries(node)) {
+    if (key === "type" || key === "start" || key === "end" || key === "loc" || key === "range") continue
+    if (Array.isArray(value)) {
+      for (const item of value) if (isAstNode(item)) children.push(item)
+    } else if (isAstNode(value)) {
+      children.push(value)
     }
-    // Block comment
-    if (ch === "/" && next === "*") {
-      i += 2
-      while (i < n && !(source[i] === "*" && source[i + 1] === "/")) i++
-      i += 2
-      out += " "
-      continue
-    }
-    // Single or double quoted string
-    if (ch === '"' || ch === "'") {
-      const quote = ch
-      i++
-      out += " "
-      while (i < n) {
-        if (source[i] === "\\") {
-          i += 2
-          continue
-        }
-        if (source[i] === quote) {
-          i++
-          break
-        }
-        i++
-      }
-      continue
-    }
-    // Template literal (preserve `${...}` expressions as code, strip static text)
-    if (ch === "`") {
-      i++
-      out += " "
-      while (i < n) {
-        if (source[i] === "\\") {
-          i += 2
-          continue
-        }
-        if (source[i] === "`") {
-          i++
-          break
-        }
-        if (source[i] === "$" && source[i + 1] === "{") {
-          i += 2
-          out += " "
-          let depth = 1
-          while (i < n && depth > 0) {
-            if (source[i] === "{") depth++
-            else if (source[i] === "}") depth--
-            if (depth > 0) out += source[i]
-            i++
-          }
-          out += " "
-          continue
-        }
-        i++
-      }
-      continue
-    }
-    out += ch
-    i++
   }
-  return out
+  return children
+}
+
+/** Depth-first walk; returns the first violation the visitor reports, if any. */
+const findViolation = (root: AstNode, visit: (node: AstNode) => string | null): string | null => {
+  const pending: AstNode[] = [root]
+  while (pending.length > 0) {
+    const node = pending.pop()!
+    const violation = visit(node)
+    if (violation !== null) return violation
+    for (const child of childNodes(node)) pending.push(child)
+  }
+  return null
+}
+
+/** The static name a property or literal carries, decoded; null when dynamic. */
+const staticName = (node: AstNode): string | null => {
+  if (node.type === "Identifier") return stringField(node, "name")
+  if (node.type === "Literal") return stringField(node, "value")
+  if (node.type !== "TemplateLiteral" || arrayField(node, "expressions").length > 0) return null
+  const first = arrayField(node, "quasis")[0]
+  if (!isAstNode(first)) return null
+  const templateValue = first["value"]
+  if (typeof templateValue !== "object" || templateValue === null) return null
+  const cooked = (templateValue as { cooked?: unknown }).cooked
+  return typeof cooked === "string" ? cooked : null
+}
+
+/** Statically known truthiness of an expression, or null when it depends on the world. */
+const constantTruth = (node: AstNode, alwaysTrue: ReadonlySet<string>): boolean | null => {
+  switch (node.type) {
+    case "Literal":
+      return Boolean(node["value"])
+    case "Identifier": {
+      const name = staticName(node)
+      return name !== null && alwaysTrue.has(name) ? true : null
+    }
+    case "TemplateLiteral":
+      return arrayField(node, "expressions").length === 0 ? staticName(node) !== "" : null
+    case "ArrayExpression":
+    case "ObjectExpression":
+    case "FunctionExpression":
+    case "ArrowFunctionExpression":
+    case "ClassExpression":
+      // Object-like values are always truthy.
+      return true
+    case "SequenceExpression": {
+      const expressions = arrayField(node, "expressions")
+      const last = expressions[expressions.length - 1]
+      return isAstNode(last) ? constantTruth(last, alwaysTrue) : null
+    }
+    case "UnaryExpression": {
+      const operator = stringField(node, "operator")
+      if (operator === "void") return false
+      const argument = nodeField(node, "argument")
+      if (operator === "!" && argument !== null) {
+        const inner = constantTruth(argument, alwaysTrue)
+        return inner === null ? null : !inner
+      }
+      if ((operator === "-" || operator === "+") && argument !== null) {
+        const value = argument["value"]
+        if (argument.type === "Literal" && typeof value === "number") {
+          return Boolean(operator === "-" ? -value : value)
+        }
+      }
+      return null
+    }
+  }
+  return null
+}
+
+/**
+ * Names that can only ever hold a truthy constant: `const spin = true` with no
+ * other binding or write of `spin` anywhere in the module. A loop testing one
+ * of these is as unbounded as `while (true)`.
+ */
+const alwaysTrueNames = (root: AstNode): ReadonlySet<string> => {
+  const initializers = new Map<string, AstNode | null>()
+  const tainted = new Set<string>()
+
+  const bind = (name: string, init: AstNode | null): void => {
+    initializers.set(name, initializers.has(name) ? null : init)
+  }
+  const bindPattern = (pattern: AstNode): void => {
+    if (pattern.type === "Identifier") {
+      const name = stringField(pattern, "name")
+      if (name !== null) tainted.add(name)
+      return
+    }
+    if (pattern.type === "MemberExpression") return
+    for (const child of childNodes(pattern)) bindPattern(child)
+  }
+
+  findViolation(root, (node) => {
+    switch (node.type) {
+      case "VariableDeclarator": {
+        const id = nodeField(node, "id")
+        if (id === null) return null
+        if (id.type === "Identifier") {
+          const name = stringField(id, "name")
+          if (name !== null) bind(name, nodeField(node, "init"))
+        } else {
+          bindPattern(id)
+        }
+        return null
+      }
+      case "AssignmentExpression":
+      case "UpdateExpression": {
+        const target = nodeField(node, node.type === "UpdateExpression" ? "argument" : "left")
+        if (target !== null) bindPattern(target)
+        return null
+      }
+      case "ForInStatement":
+      case "ForOfStatement": {
+        const left = nodeField(node, "left")
+        if (left !== null && left.type !== "VariableDeclaration") bindPattern(left)
+        return null
+      }
+      case "FunctionDeclaration":
+      case "FunctionExpression":
+      case "ArrowFunctionExpression": {
+        const id = nodeField(node, "id")
+        if (id !== null) bindPattern(id)
+        for (const param of arrayField(node, "params")) if (isAstNode(param)) bindPattern(param)
+        return null
+      }
+      case "CatchClause": {
+        const param = nodeField(node, "param")
+        if (param !== null) bindPattern(param)
+        return null
+      }
+      case "ImportSpecifier":
+      case "ImportDefaultSpecifier":
+      case "ImportNamespaceSpecifier": {
+        const local = nodeField(node, "local")
+        if (local !== null) bindPattern(local)
+        return null
+      }
+      case "ClassDeclaration":
+      case "ClassExpression": {
+        const id = nodeField(node, "id")
+        if (id !== null) bindPattern(id)
+        return null
+      }
+    }
+    return null
+  })
+
+  const resolved = new Set<string>()
+  let changed = true
+  while (changed) {
+    changed = false
+    for (const [name, init] of initializers) {
+      if (init === null || tainted.has(name) || resolved.has(name)) continue
+      if (constantTruth(init, resolved) === true) {
+        resolved.add(name)
+        changed = true
+      }
+    }
+  }
+  return resolved
+}
+
+const bannedIdentifiers: ReadonlySet<string> = new Set(PART_BANNED_IDENTIFIERS)
+const bannedMembers: ReadonlySet<string> = new Set(PART_BANNED_MEMBERS)
+
+/** Walk the parsed program and report the first construct the allowlist refuses. */
+const findPartViolation = (program: AstNode): string | null => {
+  const alwaysTrue = alwaysTrueNames(program)
+
+  return findViolation(program, (node) => {
+    switch (node.type) {
+      case "Identifier": {
+        const name = stringField(node, "name")
+        return name !== null && bannedIdentifiers.has(name) ? `identifier "${name}" is not allowed` : null
+      }
+      case "MemberExpression": {
+        const property = nodeField(node, "property")
+        const name = property === null ? null : staticName(property)
+        return name !== null && bannedMembers.has(name) ? `member access to "${name}" is not allowed` : null
+      }
+      case "Literal": {
+        const value = node["value"]
+        return typeof value === "string" && bannedMembers.has(value)
+          ? `member access to "${value}" is not allowed`
+          : null
+      }
+      case "TemplateLiteral": {
+        const name = staticName(node)
+        return name !== null && bannedMembers.has(name) ? `member access to "${name}" is not allowed` : null
+      }
+      case "NewExpression":
+        return "new is not allowed"
+      case "ImportExpression":
+        return "dynamic import() is not allowed"
+      case "MetaProperty": {
+        const meta = nodeField(node, "meta")
+        return meta !== null && meta.type === "Identifier" && stringField(meta, "name") === "import"
+          ? "import.meta is not allowed"
+          : null
+      }
+      case "ImportDeclaration":
+      case "ExportAllDeclaration":
+      case "ExportNamedDeclaration": {
+        const source = nodeField(node, "source")
+        if (source === null || source.type !== "Literal") return null
+        const specifier = stringField(source, "value")
+        if (specifier === null || PART_IMPORT_ALLOWLIST.includes(specifier)) return null
+        return specifier.startsWith(".")
+          ? `relative import "${specifier}" is not allowed; parts must be a single self-contained file`
+          : `import "${specifier}" is not allowed`
+      }
+      case "WhileStatement":
+      case "DoWhileStatement": {
+        const test = nodeField(node, "test")
+        return test !== null && constantTruth(test, alwaysTrue) === true
+          ? "unbounded loop is not allowed"
+          : null
+      }
+      case "ForStatement": {
+        const test = nodeField(node, "test")
+        return test === null || constantTruth(test, alwaysTrue) === true
+          ? "unbounded loop is not allowed"
+          : null
+      }
+    }
+    return null
+  })
 }
 
 /**
  * Full static validation of a single self-contained `.ts` part file:
  * size limit, valid TypeScript syntax, strict import allowlist (no relative
- * files), no dynamic `import()`, no banned globals/escape hatches, and no
- * trivial unbounded loops.
+ * files), no dynamic `import()`, no `new`, no banned globals/escape hatches,
+ * no prototype machinery, and no statically unbounded loops.
+ *
+ * The source is read once: Bun erases the TypeScript syntax (it is already
+ * the runtime that reads these files), acorn parses the erased program into a
+ * real ESTree AST, and that AST is walked once. Comments, strings, template
+ * substitutions, and regex literals are the parser's business, so nothing
+ * here can be desynchronized by a `/*` inside a regex or a quote inside `${}`.
  */
 export const checkPartSource = (source: string): SourceCheck => {
   const bytes = Buffer.byteLength(source, "utf8")
@@ -166,38 +382,16 @@ export const checkPartSource = (source: string): SourceCheck => {
     return { ok: false, reason: `source exceeds ${MAX_PART_SOURCE_BYTES} bytes (${bytes} bytes)` }
   }
 
-  let specifiers: readonly string[]
+  let program: acorn.Program
   try {
-    specifiers = importSpecifiersOf(source)
+    const javascript = new Bun.Transpiler({ loader: "ts" }).transformSync(source)
+    program = acorn.parse(javascript, { ecmaVersion: "latest", sourceType: "module" })
   } catch {
     return { ok: false, reason: "source is not valid TypeScript" }
   }
 
-  for (const specifier of specifiers) {
-    if (PART_IMPORT_ALLOWLIST.includes(specifier)) continue
-    if (specifier.startsWith(".")) {
-      return { ok: false, reason: `relative import "${specifier}" is not allowed; parts must be a single self-contained file` }
-    }
-    return { ok: false, reason: `import "${specifier}" is not allowed` }
-  }
-
-  const code = stripCommentsAndStrings(source)
-
-  if (/\bimport\s*\(/.test(code)) {
-    return { ok: false, reason: "dynamic import() is not allowed" }
-  }
-
-  for (const ident of PART_BANNED_IDENTIFIERS) {
-    const pattern = new RegExp(`(?<![.\\w$])\\b${ident}\\b(?![\\w$])`)
-    if (pattern.test(code)) {
-      return { ok: false, reason: `identifier "${ident}" is not allowed` }
-    }
-  }
-
-  if (/\bwhile\s*\(\s*true\s*\)/.test(code) || /\bfor\s*\(\s*;\s*;\s*\)/.test(code)) {
-    return { ok: false, reason: "unbounded loop is not allowed" }
-  }
-
+  const violation = findPartViolation(program as unknown as AstNode)
+  if (violation !== null) return { ok: false, reason: violation }
   return { ok: true, reason: "" }
 }
 

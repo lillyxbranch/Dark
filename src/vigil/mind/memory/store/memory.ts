@@ -24,10 +24,17 @@ export const makeMemory = (options: MemoryOptions = {}): Memory => {
   const db = openMemoryDatabase(options.filename ?? ":memory:")
   const now = options.now ?? (() => new Date())
   const embed = options.embedder?.embed ?? options.embed
+  // The room's local beat, read fresh each time: it advances as life is lived.
+  const localBeat = (): number | null => {
+    const source = options.localBeat
+    if (source === undefined) return null
+    const value = typeof source === "function" ? source() : source
+    return Number.isFinite(value) ? Math.max(0, Math.floor(value)) : null
+  }
 
   const insertEpisode = db.prepare(`
-    INSERT INTO episodes (ts, day, kind, summary, detail, embedding, importance, valence, strength, last_access, work_key)
-    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+    INSERT INTO episodes (ts, day, kind, summary, detail, embedding, importance, valence, strength, last_access, local_beat, last_access_beat, work_key)
+    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
     RETURNING id
   `)
   const episodeByWork = db.prepare(`SELECT * FROM episodes WHERE work_key = ?`)
@@ -39,8 +46,8 @@ export const makeMemory = (options: MemoryOptions = {}): Memory => {
     LIMIT ?
   `)
   const insertNote = db.prepare(`
-    INSERT INTO notes (created, updated, kind, subject, text, embedding, strength, valid_from, source_ids, last_access)
-    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+    INSERT INTO notes (created, updated, kind, subject, text, embedding, strength, valid_from, source_ids, last_access, local_beat, last_access_beat)
+    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
     RETURNING id
   `)
   const getNote = db.prepare(`SELECT * FROM notes WHERE id = ?`)
@@ -66,13 +73,13 @@ export const makeMemory = (options: MemoryOptions = {}): Memory => {
   // of what is left to gain, and harder-won strength makes decay slower.
   const touchEpisode = db.prepare(`
     UPDATE episodes
-    SET access_count = access_count + 1, last_access = ?,
+    SET access_count = access_count + 1, last_access = ?, last_access_beat = ?,
         strength = strength + (1 - strength) / (2 + access_count)
     WHERE id = ? RETURNING *
   `)
   const touchNote = db.prepare(`
     UPDATE notes
-    SET access_count = access_count + 1, last_access = ?,
+    SET access_count = access_count + 1, last_access = ?, last_access_beat = ?,
         strength = strength + (1 - strength) / (2 + access_count),
         archived_at = NULL
     WHERE id = ? RETURNING *
@@ -131,7 +138,7 @@ export const makeMemory = (options: MemoryOptions = {}): Memory => {
     ORDER BY created DESC, from_id, to_id
   `)
 
-  const recallStore = makeRecallStore({ db, now, embed, searchEpisodes, searchNotes })
+  const recallStore = makeRecallStore({ db, now, localBeat, embed, searchEpisodes, searchNotes })
   const stateStore = makeStateStore(db, now)
 
   return {
@@ -148,6 +155,7 @@ export const makeMemory = (options: MemoryOptions = {}): Memory => {
       const embedding =
         input.embedding ??
         embed?.([input.summary, input.detail ?? ""].join("\n").trim())
+      const beat = localBeat()
       const inserted = db.transaction(() => {
         const row = insertEpisode.get(
           ts,
@@ -160,6 +168,8 @@ export const makeMemory = (options: MemoryOptions = {}): Memory => {
           valence,
           importance / 10,
           ts,
+          beat,
+          beat,
           input.workKey ?? null,
         ) as { id: number }
         bumpDay.run(day)
@@ -170,6 +180,7 @@ export const makeMemory = (options: MemoryOptions = {}): Memory => {
 
     writeNote: (input) => {
       const at = now().toISOString()
+      const beat = localBeat()
       const current = findCurrentNote.get(input.kind, input.subject) as NoteRow | null
       if (current !== null && current.text === input.text) return toNote(current)
 
@@ -188,6 +199,8 @@ export const makeMemory = (options: MemoryOptions = {}): Memory => {
           at,
           JSON.stringify(input.sourceIds ?? []),
           at,
+          beat,
+          beat,
         ) as { id: number }
         if (current !== null) insertLink.run(`note:${current.id}`, `note:${inserted.id}`, "supersedes", at)
         return inserted.id
@@ -218,15 +231,16 @@ export const makeMemory = (options: MemoryOptions = {}): Memory => {
       const parsed = parseMemoryId(id)
       if (parsed === null) return null
       const at = now().toISOString()
+      const beat = localBeat()
       if (parsed.type === "episode") {
-        const row = touchEpisode.get(at, parsed.rowId) as EpisodeRow | null
+        const row = touchEpisode.get(at, beat, parsed.rowId) as EpisodeRow | null
         return row === null ? null : toEpisode(row)
       }
       if (parsed.type === "thread") {
         const row = touchThread.get(at, parsed.rowId) as ThreadRow | null
         return row === null ? null : toThread(row)
       }
-      const row = touchNote.get(at, parsed.rowId) as NoteRow | null
+      const row = touchNote.get(at, beat, parsed.rowId) as NoteRow | null
       return row === null ? null : toNote(row)
     },
 

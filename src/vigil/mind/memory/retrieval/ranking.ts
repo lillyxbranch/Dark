@@ -11,6 +11,7 @@
  */
 
 import { clamp01 } from "../../../../shared/text"
+import { BEATS_PER_DAY } from "../../rhythm/moment"
 
 export const DAY_MS = 86_400_000
 
@@ -23,7 +24,19 @@ export const STABILITY_BASE_DAYS = 7
 /** The usual RRF damping constant. */
 export const RRF_K = 60
 
-export const ageInDays = (iso: string, now: Date): number => Math.max(0, (now.getTime() - Date.parse(iso)) / DAY_MS)
+/**
+ * How old a memory is, in the room's local days: beats lived since it was last
+ * touched, over the beats in a day. Wall time never enters it.
+ */
+export const ageInDays = (lastAccessBeat: number, currentBeat: number): number =>
+  Math.max(0, (currentBeat - lastAccessBeat) / BEATS_PER_DAY)
+
+/**
+ * Age read off the wall clock, for rows written before memory carried beats
+ * (or a mind with no beat clock at all). The best estimate those rows allow.
+ */
+export const wallAgeInDays = (iso: string, now: Date): number =>
+  Math.max(0, (now.getTime() - Date.parse(iso)) / DAY_MS)
 
 export const recency = (ageDays: number): number => Math.exp(-ageDays / RECENCY_DECAY_DAYS)
 

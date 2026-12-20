@@ -2,9 +2,12 @@ import { Effect } from "effect"
 import type { Decide, DecisionAnswer, DecisionQuestion } from "../../vigil/mind/subconscious"
 import { asNumber, asRecord, asText, parseJson } from "../../shared/read"
 import {
+  CONNECT_TIMEOUT_MS,
   metadataOf,
   parseRetryAfter,
   SubqError,
+  timeoutError,
+  withDeadline,
   withRetry,
   type RequestMetadata,
   type RetryOptions,
@@ -128,6 +131,9 @@ export interface SnapOptions extends RetryOptions {
 
 const describe = (cause: unknown): string => (cause instanceof Error ? cause.message : String(cause))
 
+/** The total budget of one Snap decision, retries included. */
+export const SNAP_TIMEOUT_MS = 2 * 60_000
+
 /** The Decisions API's error out of its `detail` object, keeping status and Retry-After. */
 export const decisionError = (response: Response, text: string): SubqError => {
   const detail = asRecord(asRecord(parseJson(text))?.detail)
@@ -149,6 +155,7 @@ export const makeSnap = (options: SnapOptions = {}): Decide => {
   const fetchImpl = options.fetch ?? fetch
   const baseUrl = options.baseUrl ?? SUBQ_BASE_URL
   const model = options.model ?? SNAP_MODEL
+  const connectTimeoutMs = options.connectTimeoutMs ?? CONNECT_TIMEOUT_MS
 
   return (request) =>
     withRetry(
@@ -165,21 +172,25 @@ export const makeSnap = (options: SnapOptions = {}): Decide => {
         for (const question of request.questions) questions[question.name] = snapQuestion(question)
         const metadata = options.metadata === undefined ? {} : metadataOf(options.metadata())
 
-        const response = yield* Effect.tryPromise({
-          try: (signal) =>
-            fetchImpl(`${baseUrl}/systemone`, {
-              method: "POST",
-              headers: { authorization: `Bearer ${apiKey}`, "content-type": "application/json" },
-              body: JSON.stringify({
-                model,
-                state: request.input.length === 1 ? request.input[0] : request.input,
-                questions,
-                ...(Object.keys(metadata).length === 0 ? {} : { metadata }),
+        const response = yield* withDeadline(
+          Effect.tryPromise({
+            try: (signal) =>
+              fetchImpl(`${baseUrl}/systemone`, {
+                method: "POST",
+                headers: { authorization: `Bearer ${apiKey}`, "content-type": "application/json" },
+                body: JSON.stringify({
+                  model,
+                  state: request.input.length === 1 ? request.input[0] : request.input,
+                  questions,
+                  ...(Object.keys(metadata).length === 0 ? {} : { metadata }),
+                }),
+                signal,
               }),
-              signal,
-            }),
-          catch: (cause) => new SubqError({ status: 0, code: "network_error", message: describe(cause) }),
-        })
+            catch: (cause) => new SubqError({ status: 0, code: "network_error", message: describe(cause) }),
+          }),
+          connectTimeoutMs,
+          () => timeoutError("SubQ did not start answering in time.", true),
+        )
 
         if (!response.ok) {
           const text = yield* Effect.tryPromise({
@@ -199,5 +210,10 @@ export const makeSnap = (options: SnapOptions = {}): Decide => {
         return request.questions.map((question) => snapAnswer(question.name, answers[question.name]))
       }),
       options,
+    ).pipe(
+      Effect.timeout(SNAP_TIMEOUT_MS),
+      Effect.catchTag("TimeoutError", () =>
+        Effect.fail(timeoutError("The SubQ call ran past its total deadline.", false)),
+      ),
     )
 }
