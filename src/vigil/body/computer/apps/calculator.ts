@@ -19,6 +19,9 @@ import {
 /** Longest expression it will read: a calculator, not a program. */
 export const MAX_EXPRESSION = 500
 
+/** How deep parentheses and unary signs may nest before the parser refuses. */
+export const MAX_DEPTH = 32
+
 type Token =
   | { readonly kind: "number"; readonly value: number }
   | { readonly kind: "op"; readonly value: "+" | "-" | "*" | "/" | "%" | "**" }
@@ -70,12 +73,24 @@ class ArithmeticError extends Error {}
 /** Recursive descent: unary → power → product → sum, exponent right-associative. */
 const evaluate = (tokens: readonly Token[]): number => {
   let position = 0
+  let depth = 0
   const peek = (): Token | undefined => tokens[position]
   const take = (): Token => {
     const token = tokens[position]
     if (token === undefined) throw new ParseError("The expression ended early.")
     position += 1
     return token
+  }
+
+  /** One level of parser nesting: a parenthesis or a unary sign. */
+  const descend = <T>(parse: () => T): T => {
+    depth += 1
+    try {
+      if (depth > MAX_DEPTH) throw new ParseError(`That expression nests deeper than ${MAX_DEPTH} levels.`)
+      return parse()
+    } finally {
+      depth -= 1
+    }
   }
 
   const sum = (): number => {
@@ -105,11 +120,11 @@ const evaluate = (tokens: readonly Token[]): number => {
     const token = peek()
     if (token?.kind === "op" && token.value === "-") {
       take()
-      return -unary()
+      return descend(() => -unary())
     }
     if (token?.kind === "op" && token.value === "+") {
       take()
-      return unary()
+      return descend(() => unary())
     }
     return power()
   }
@@ -129,10 +144,12 @@ const evaluate = (tokens: readonly Token[]): number => {
     const token = take()
     if (token.kind === "number") return token.value
     if (token.kind === "(") {
-      const value = sum()
-      const close = take()
-      if (close.kind !== ")") throw new ParseError("Expected a closing parenthesis.")
-      return value
+      return descend(() => {
+        const value = sum()
+        const close = take()
+        if (close.kind !== ")") throw new ParseError("Expected a closing parenthesis.")
+        return value
+      })
     }
     throw new ParseError("Expected a number.")
   }
