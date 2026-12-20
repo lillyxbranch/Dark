@@ -1,4 +1,4 @@
-import { Cause, Effect, Ref, type Scope } from "effect"
+import { Cause, Effect, type Scope, type Semaphore } from "effect"
 import { localDayIndex } from "../../vigil/mind/rhythm/moment"
 import type { Subconscious } from "../../vigil/mind/subconscious"
 import type { EventLog } from "../logging/event-log"
@@ -17,6 +17,11 @@ export interface ConsolidationDeps {
   readonly self: SelfModel
   readonly log: EventLog
   readonly scope: Scope.Scope
+  /**
+   * The room's one sleep permit, shared with the maintenance worker: a run
+   * starts only when no other sleep work holds it, and never waits for it.
+   */
+  readonly semaphore: Semaphore.Semaphore
 }
 
 /**
@@ -28,8 +33,6 @@ export interface ConsolidationDeps {
  */
 export const makeConsolidator = (deps: ConsolidationDeps) =>
   Effect.gen(function* () {
-    const busy = yield* Ref.make(false)
-
     return (livedTicks: number): Effect.Effect<void> =>
       Effect.gen(function* () {
         const dayIndex = localDayIndex(livedTicks)
@@ -39,11 +42,8 @@ export const makeConsolidator = (deps: ConsolidationDeps) =>
         const hasBatch = deps.memory.undistilledEpisodes(5).length >= 5
         if (!dayRolled && !hasBatch) return
 
-        const acquired = yield* Ref.modify(busy, (running) => (running ? [false, true] : [true, true]))
-        if (!acquired) return
-
         const trigger = dayRolled ? "day-rollover" : "continuous"
-        yield* Effect.gen(function* () {
+        const work = Effect.gen(function* () {
           const ports = {
             memory: deps.memory,
             model: deps.sleepModel,
@@ -115,8 +115,13 @@ export const makeConsolidator = (deps: ConsolidationDeps) =>
               }),
             ),
           ),
-          Effect.ensuring(Ref.set(busy, false)),
-          Effect.forkIn(deps.scope),
         )
+
+        // The permit is taken inside the forked fiber and released in its
+        // ensuring, however the run ends - failed, finished or interrupted
+        // with the life scope.
+        yield* deps.semaphore
+          .withPermitsIfAvailable(1)(work)
+          .pipe(Effect.forkIn(deps.scope), Effect.asVoid)
       })
   })
