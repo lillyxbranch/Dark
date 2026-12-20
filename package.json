@@ -4,14 +4,14 @@
   "private": true,
   "type": "module",
   "exports": {
-    "./parts": "./src/body/parts/sdk.ts"
+    "./parts": "./src/vigil/body/parts/sdk.ts"
   },
-  "description": "Vigil - a continuously living autonomous agent harness.",
+  "description": "Dark - a sealed world where Vigil lives and grows.",
   "scripts": {
-    "vigil": "bun run src/main.ts",
-    "build": "bun build --compile --outfile dist/vigil src/main.ts",
-    "test": "bun test",
-    "typecheck": "bunx tsc --noEmit"
+    "dark": "bun run src/main.ts",
+    "test": "mkdir -p .scratch && TMPDIR=\"$PWD/.scratch\" bun test",
+    "typecheck": "bunx tsc --noEmit",
+    "check": "bun run typecheck && bun run test"
   },
   "dependencies": {
     "@effect/platform-bun": "4.1.0",

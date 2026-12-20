@@ -1,6 +1,6 @@
 import { Effect } from "effect"
-import type { Moment } from "../../src/mind/rhythm/moment"
-import type { Clock, Model, ModelTurn, ToolCall, World } from "../../src/mind/tick/ports"
+import type { Moment } from "../../src/vigil/mind/rhythm/moment"
+import type { Clock, Model, ModelTurn, ToolCall, World } from "../../src/vigil/mind/tick/ports"
 
 /** One scripted model step: either it calls tools and the turn continues, or it speaks and the turn ends. */
 export type ScriptStep =

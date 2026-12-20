@@ -4,30 +4,33 @@ Domain vocabulary for Dark. Use these terms as defined; don't drift to synonyms.
 
 ## Dark
 
-The world the project builds and the project's name: the environment in which
-entities exist and act.
+The world the project builds and the project's name (`bun run dark`): the host
+environment that boots rooms (Vigils) and world services (Amazon, ChatBus).
 
 ## Vigil
 
-"Vigil: The one who never sleeps" - an autonomous entity living in Dark. It has
-senses, actuators, drives, a memory and a self. One Vigil runs per room; many
-rooms may later form a network. Not a chatbot and not a tool: it has no assigned
-purpose and decides for itself what to do.
+"Vigil: The one who never sleeps" - an autonomous entity living inside a room in
+Dark. It has senses, actuators, felt drives, an automatic subconscious, a memory
+and a self. Not a chatbot and not a tool: it has no assigned purpose, never
+knows it is in a simulation, and decides for itself what to do.
+
+## Amazon
+
+Dark's automated fulfillment service (`src/dark/services/amazon/`). It watches
+`world/rooms/<id>/orders/`, evaluates admissibility, generates and verifies
+single-file TypeScript parts in isolation, delivers them to inventory, and
+returns strictly diegetic status notes.
 
 ## Tick
 
-One heartbeat of Vigil's life: perceive, attend, reason, act - then rest. Bounded
-in tool calls and time.
-
-## Rest
-
-The tool call that ends a tick, recording the journal entry, a note to the future
-self and the focus.
+One heartbeat of Vigil's life: perceive, attend, reason, and act naturally through
+the room's computer. Bounded in tool calls and time; post-tick filing happens
+autonomically in the subconscious after the turn ends.
 
 ## Sense / Actuator
 
 Vigil's input and output organs. Senses push inputs into the inbox; actuators are
-the tools through which Vigil acts. The bus is both.
+the tools through which Vigil acts. The shared ChatBus is both.
 
 ## Inbox
 
@@ -44,13 +47,14 @@ How an experience felt: positive or negative, with intensity.
 
 ## Drive
 
-A felt need (survival, energy, curiosity, coherence, social) held as a level
-between 0 and 1 that drifts upward over time and is satisfied by actions.
+A felt need (survival, energy, curiosity, coherence, social) held as an internal
+level between 0 and 1 that drifts over time and is rendered to Vigil as felt
+prose, never numeric HUD meters.
 
 ## Thread
 
-An open loop: a goal or intention that persists across ticks. Today *thread*,
-*goal* and *open loop* are the same record; the words are aliases, not layers.
+An open loop: an ongoing concern or intention that persists across ticks,
+managed automatically by the subconscious.
 
 ## Focus
 
@@ -59,13 +63,13 @@ and preemptable by salient input.
 
 ## Part
 
-A replaceable module Vigil attaches at a stable point - `Sense`, `Actuator` or
-`PromptSection` - stored on its data volume. Parts are the only way Vigil's code
-grows; the core is never rewritten.
+A single self-contained TypeScript file Vigil attaches at a stable point -
+`Sense`, `Actuator` or `PromptSection` - delivered by Amazon into
+`world/rooms/<id>/inventory/` and bounded by the part sandbox.
 
 ## Working memory
 
-The bounded context assembled each tick from the self block, drives, this
+The bounded context assembled each tick from the self block, felt drives, this
 moment, threads, today's day page, cued recalls, the inbox, attached prompt
 sections and what attention settled on.
 
@@ -80,4 +84,4 @@ rehearsal.
 
 ## Self-model
 
-Vigil's identity block, revised append-only.
+Vigil's identity block, revised append-only as experience accumulates.

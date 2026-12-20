@@ -1,0 +1,173 @@
+import { describe, expect, test } from "bun:test"
+import { makeMemory } from "../../../src/vigil/mind/memory/store/memory"
+
+const at = (iso: string) => new Date(iso)
+
+describe("memory: days waiting to be slept over", () => {
+  test("a day is unconsolidated until its page is written, and again when new episodes arrive", () => {
+    let now = at("2026-12-19T10:00:00.000Z")
+    const memory = makeMemory({ now: () => now })
+    memory.writeEpisode({ summary: "morning", ts: "2026-12-19T08:00:00.000Z" })
+    memory.writeEpisode({ summary: "yesterday", ts: "2026-12-18T22:00:00.000Z" })
+
+    expect(memory.unconsolidatedDays()).toEqual(["2026-12-18", "2026-12-19"])
+
+    memory.writeDayPage({ day: "2026-12-19", page: "The day I found the lamp." })
+    expect(memory.unconsolidatedDays()).toEqual(["2026-12-18"])
+
+    now = at("2026-12-19T23:00:00.000Z")
+    memory.writeEpisode({ summary: "night", ts: "2026-12-19T22:30:00.000Z" })
+    expect(memory.unconsolidatedDays()).toEqual(["2026-12-18", "2026-12-19"])
+  })
+
+  test("a day's episodes read back in order and written pages list oldest first", () => {
+    const memory = makeMemory({ now: () => at("2026-12-19T23:00:00.000Z") })
+    memory.writeEpisode({ summary: "morning", ts: "2026-12-19T08:00:00.000Z" })
+    memory.writeEpisode({ summary: "night", ts: "2026-12-19T22:00:00.000Z" })
+    memory.writeEpisode({ summary: "yesterday", ts: "2026-12-18T22:00:00.000Z" })
+    memory.writeDayPage({ day: "2026-12-19", page: "A day." })
+    memory.writeDayPage({ day: "2026-12-18", page: "The day before." })
+
+    expect(memory.episodesOfDay("2026-12-19").map((episode) => episode.summary)).toEqual([
+      "morning",
+      "night",
+    ])
+    expect(memory.episodesOfDay("2026-12-17")).toEqual([])
+    expect(memory.dayPages().map((page) => page.day)).toEqual(["2026-12-18", "2026-12-19"])
+  })
+})
+
+describe("memory: distillation", () => {
+  test("episodes stay undistilled until marked, and marking is idempotent", () => {
+    const memory = makeMemory({ now: () => at("2026-12-19T12:00:00.000Z") })
+    const first = memory.writeEpisode({ summary: "the lamp was dim" })
+    const second = memory.writeEpisode({ summary: "the door was cold" })
+    const third = memory.writeEpisode({ summary: "the window was open" })
+
+    expect(memory.undistilledEpisodes(10).map((episode) => episode.id)).toEqual([
+      first.id,
+      second.id,
+      third.id,
+    ])
+    expect(memory.undistilledEpisodes(2)).toHaveLength(2)
+
+    expect(memory.markDistilled([first.id, "episode:999"])).toBe(1)
+    expect(memory.undistilledEpisodes(10).map((episode) => episode.id)).toEqual([second.id, third.id])
+
+    // Marking again neither counts nor moves the original timestamp.
+    const stamped = memory.undistilledEpisodes(10)[0]
+    if (stamped === undefined) throw new Error("expected an episode")
+    memory.markDistilled([second.id])
+    const distilled = memory.episodesOfDay(stamped.day).find((episode) => episode.id === second.id)
+    expect(distilled?.distilledAt).not.toBeNull()
+    expect(memory.markDistilled([second.id])).toBe(0)
+  })
+})
+
+describe("memory: compression to gist", () => {
+  test("a fading episode keeps its row and gains a gist instead of being deleted", () => {
+    const memory = makeMemory({ now: () => at("2026-12-19T12:00:00.000Z") })
+    const episode = memory.writeEpisode({
+      summary: "I watched the volcano erupt",
+      detail: "Smoke curled over the ridge for a long time before the lava came.",
+    })
+
+    const compressed = memory.compressEpisode(episode.id, "Volcano erupted; smoke, then lava.")
+    expect(compressed?.gist).toBe("Volcano erupted; smoke, then lava.")
+    expect(compressed?.compressedAt).toBe("2026-12-19T12:00:00.000Z")
+    expect(compressed?.summary).toBe("I watched the volcano erupt")
+
+    // Still there, still findable - what surfaces is now the gist.
+    expect(memory.dayPage("2026-12-19")?.episodeCount).toBe(1)
+    const hits = memory.recall("volcano", 5)
+    expect(hits.map((hit) => hit.id)).toEqual([episode.id])
+    expect(hits[0]?.text).toBe("Volcano erupted; smoke, then lava.")
+
+    // Compressing twice changes nothing.
+    const twice = memory.compressEpisode(episode.id, "another gist")
+    expect(twice?.gist).toBe("Volcano erupted; smoke, then lava.")
+  })
+
+  test("only episodes can be compressed", () => {
+    const memory = makeMemory()
+    const note = memory.writeNote({ kind: "fact", subject: "lamp", text: "The lamp is dim" })
+
+    expect(memory.compressEpisode(note.id, "gist")).toBeNull()
+    expect(memory.compressEpisode("episode:999", "gist")).toBeNull()
+  })
+})
+
+describe("memory: archiving notes", () => {
+  test("an archived note is set aside, not deleted: out of recall and current notes, still readable", () => {
+    const memory = makeMemory({ now: () => at("2026-12-19T12:00:00.000Z") })
+    const note = memory.writeNote({ kind: "fact", subject: "the lamp", text: "The lamp is dim" })
+    const kept = memory.writeNote({ kind: "fact", subject: "the door", text: "The door is cold" })
+
+    expect(memory.currentNotes().map((entry) => entry.id)).toEqual([note.id, kept.id])
+
+    const archived = memory.archiveNote(note.id)
+    expect(archived?.archivedAt).toBe("2026-12-19T12:00:00.000Z")
+    expect(memory.currentNotes().map((entry) => entry.id)).toEqual([kept.id])
+    expect(memory.recall("lamp", 5)).toEqual([])
+
+    // The belief is still there, just set aside.
+    const about = memory.rememberAbout("the lamp")
+    expect(about.current.map((entry) => entry.id)).toEqual([note.id])
+    expect(about.current[0]?.archivedAt).toBe("2026-12-19T12:00:00.000Z")
+
+    expect(memory.archiveNote(note.id)?.archivedAt).toBe("2026-12-19T12:00:00.000Z")
+    expect(memory.archiveNote("note:999")).toBeNull()
+  })
+})
+
+describe("memory: fading", () => {
+  test("retention falls with age and rises with importance, and the most faded come first", () => {
+    const now = at("2026-12-19T12:00:00.000Z")
+    const memory = makeMemory({ now: () => now })
+    const old = memory.writeEpisode({
+      summary: "an old ordinary day",
+      ts: "2026-11-19T12:00:00.000Z",
+      importance: 2,
+    })
+    const important = memory.writeEpisode({
+      summary: "an old important day",
+      ts: "2026-11-19T12:00:00.000Z",
+      importance: 9,
+    })
+    const fresh = memory.writeEpisode({ summary: "just now", ts: "2026-12-19T12:00:00.000Z" })
+
+    const fading = memory.fadingMemories(10)
+    expect(fading.map((entry) => entry.id)).toEqual([old.id, important.id, fresh.id])
+    expect(fading[0]?.retention).toBeLessThan(fading[1]?.retention ?? 0)
+    expect(fading[2]?.retention).toBe(1)
+    expect(fading[0]?.type).toBe("episode")
+    expect(fading[0]?.importance).toBeCloseTo(0.2)
+    expect(fading[0]?.compressed).toBe(false)
+    expect(fading[0]?.archived).toBe(false)
+
+    expect(memory.fadingMemories(1).map((entry) => entry.id)).toEqual([old.id])
+  })
+
+  test("a touched memory stops fading; notes fade too and carry their archived state", () => {
+    const now = at("2026-12-19T12:00:00.000Z")
+    const memory = makeMemory({ now: () => now })
+    const episode = memory.writeEpisode({
+      summary: "an old day",
+      ts: "2026-11-01T12:00:00.000Z",
+      importance: 5,
+    })
+    const note = memory.writeNote({ kind: "fact", subject: "old belief", text: "The lamp is dim" })
+    memory.archiveNote(note.id)
+
+    expect(memory.fadingMemories(10).map((entry) => entry.id)).toContain(note.id)
+    const archivedEntry = memory.fadingMemories(10).find((entry) => entry.id === note.id)
+    expect(archivedEntry?.archived).toBe(true)
+    expect(archivedEntry?.type).toBe("note")
+
+    const before = memory.fadingMemories(10).find((entry) => entry.id === episode.id)?.retention ?? 0
+    memory.touch(episode.id)
+    const after = memory.fadingMemories(10).find((entry) => entry.id === episode.id)?.retention ?? 0
+    expect(after).toBeGreaterThan(before)
+    expect(after).toBe(1)
+  })
+})

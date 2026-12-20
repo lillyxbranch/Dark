@@ -1,11 +1,21 @@
-import { operatorNotes, room } from "./runtime/cli/configure"
-import { runRoom } from "./runtime/room/run"
+import { runDark } from "./dark/boot/dark"
+import { parseDarkArgs, usage } from "./dark/cli/options"
 
 /**
- * The room entrypoint: `bun run vigil` (or the compiled binary).
+ * The Dark world entrypoint: `bun run dark`.
  *
- * One room is one process: `configure` reads its arguments and makes its
- * volumes, then it opens its mind and starts the harness loop. Nothing here
- * runs when the module is imported as a library.
+ * Dark boots the world itself — the Amazon fulfillment service and every Vigil
+ * room inside `world/rooms/` — as concurrent supervised fibers until interrupted.
  */
-if (import.meta.main) runRoom(room, operatorNotes)
+if (import.meta.main) {
+  const parsed = parseDarkArgs({ args: Bun.argv.slice(2), env: Bun.env })
+  if (parsed.kind === "help") {
+    console.log(usage)
+    process.exit(0)
+  }
+  if (parsed.kind === "error") {
+    console.error(`error: ${parsed.message}\n\n${usage}`)
+    process.exit(2)
+  }
+  runDark(parsed.options)
+}

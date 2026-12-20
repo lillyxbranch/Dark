@@ -1,6 +1,6 @@
 import { Effect } from "effect"
-import type { DayPage, Episode, FadingMemory } from "../../src/mind/memory/store/memory"
-import type { DayToSleep, ExtractedNote, SleepModel } from "../../src/mind/sleep/model"
+import type { DayPage, Episode, FadingMemory } from "../../src/vigil/mind/memory/store/memory"
+import type { DayToSleep, ExtractedNote, SleepModel } from "../../src/vigil/mind/sleep/model"
 
 /** A SleepModel with a script, recording every call the harness makes. */
 export interface FakeSleepModel extends SleepModel {

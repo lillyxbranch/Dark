@@ -1,6 +1,6 @@
 import { describe, expect, test } from "bun:test"
-import { reasoningEffortFor } from "../../src/mind/tick/tick"
-import type { Thread } from "../../src/mind/memory/store/memory"
+import { reasoningEffortFor } from "../../src/vigil/mind/tick/tick"
+import type { Thread } from "../../src/vigil/mind/memory/store/memory"
 import {
   SAVANT_MODEL,
   SNAP_MODEL,

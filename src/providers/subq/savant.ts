@@ -8,8 +8,8 @@ import type {
   TokenUsage,
   ToolSpec,
   TurnReport,
-} from "../../mind/tick/ports"
-import { TickError as TickFailure } from "../../mind/tick/ports"
+} from "../../vigil/mind/tick/ports"
+import { TickError as TickFailure } from "../../vigil/mind/tick/ports"
 import { asRecord, asText, parseJson } from "../../shared/read"
 import {
   metadataOf,

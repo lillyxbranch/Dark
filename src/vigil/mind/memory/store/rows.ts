@@ -1,0 +1,181 @@
+import { wordsOf } from "../../../../shared/text"
+import type {
+  DayPage,
+  Episode,
+  InboxItem,
+  LifeRecord,
+  MemoryId,
+  Note,
+  NoteKind,
+  PartState,
+  Thread,
+  ThreadStatus,
+} from "../types"
+
+export interface EpisodeRow {
+  readonly id: number
+  readonly ts: string
+  readonly day: string
+  readonly kind: string
+  readonly summary: string
+  readonly detail: string
+  readonly embedding: Uint8Array | null
+  readonly importance: number
+  readonly valence: number
+  readonly strength: number
+  readonly access_count: number
+  readonly last_access: string
+  readonly gist: string | null
+  readonly distilled_at: string | null
+  readonly compressed_at: string | null
+}
+
+export interface NoteRow {
+  readonly id: number
+  readonly created: string
+  readonly updated: string
+  readonly kind: NoteKind
+  readonly subject: string
+  readonly text: string
+  readonly embedding: Uint8Array | null
+  readonly strength: number
+  readonly valid_from: string
+  readonly valid_to: string | null
+  readonly archived_at: string | null
+  readonly source_ids: string
+  readonly access_count: number
+  readonly last_access: string
+}
+
+export interface ThreadRow {
+  readonly id: number
+  readonly title: string
+  readonly status: ThreadStatus
+  readonly summary: string
+  readonly created: string
+  readonly last_touched: string
+}
+
+export interface DayRow {
+  readonly day: string
+  readonly page: string | null
+  readonly episode_count: number
+  readonly consolidated_at: string | null
+}
+
+export interface LifeRow {
+  readonly born_at: string
+  readonly world_beats: number
+  readonly lived_ticks: number
+  readonly boots: number
+  readonly last_seen_at: string
+}
+
+export interface InboxRow {
+  readonly id: number
+  readonly item: string
+  readonly source: string
+  readonly received_at: string
+  readonly consumed_at: string | null
+}
+
+export interface DriveRow {
+  readonly name: string
+  readonly level: number
+  readonly updated_at: string
+}
+
+export interface PartRow {
+  readonly part_id: string
+  readonly active: number
+  readonly activated_at: string | null
+}
+
+export const toEpisode = (row: EpisodeRow): Episode => ({
+  id: `episode:${row.id}`,
+  type: "episode",
+  ts: row.ts,
+  day: row.day,
+  kind: row.kind,
+  summary: row.summary,
+  detail: row.detail,
+  importance: row.importance,
+  valence: row.valence,
+  strength: row.strength,
+  accessCount: row.access_count,
+  lastAccess: row.last_access,
+  gist: row.gist,
+  distilledAt: row.distilled_at,
+  compressedAt: row.compressed_at,
+})
+
+export const toNote = (row: NoteRow): Note => ({
+  id: `note:${row.id}`,
+  type: "note",
+  kind: row.kind,
+  subject: row.subject,
+  text: row.text,
+  strength: row.strength,
+  accessCount: row.access_count,
+  validFrom: row.valid_from,
+  validTo: row.valid_to,
+  archivedAt: row.archived_at,
+  sourceIds: JSON.parse(row.source_ids) as MemoryId[],
+})
+
+export const toThread = (row: ThreadRow): Thread => ({
+  id: `thread:${row.id}`,
+  type: "thread",
+  title: row.title,
+  status: row.status,
+  summary: row.summary,
+  createdAt: row.created,
+  lastTouched: row.last_touched,
+})
+
+export const toDayPage = (row: DayRow): DayPage => ({
+  day: row.day,
+  page: row.page,
+  episodeCount: row.episode_count,
+  consolidatedAt: row.consolidated_at,
+})
+
+export const toLife = (row: LifeRow): LifeRecord => ({
+  bornAt: row.born_at,
+  worldBeats: row.world_beats,
+  livedTicks: row.lived_ticks,
+  boots: row.boots,
+  lastSeenAt: row.last_seen_at,
+})
+
+export const toInboxItem = (row: InboxRow): InboxItem => ({
+  id: row.id,
+  item: row.item,
+  source: row.source,
+  receivedAt: row.received_at,
+})
+
+export const toPartState = (row: PartRow): PartState => ({
+  partId: row.part_id,
+  active: row.active === 1,
+  activatedAt: row.activated_at,
+})
+
+/** Turn free text into a safe FTS5 MATCH expression (any term may match). */
+export const toFtsQuery = (query: string): string | null => {
+  const terms = wordsOf(query)
+  if (terms.length === 0) return null
+  return terms.map((term) => `"${term}"`).join(" OR ")
+}
+
+export interface ParsedMemoryId {
+  readonly type: "episode" | "note" | "thread"
+  readonly rowId: number
+}
+
+/** Split a public memory id like `episode:12` back into table and row. */
+export const parseMemoryId = (id: MemoryId): ParsedMemoryId | null => {
+  const match = /^(episode|note|thread):(\d+)$/.exec(id)
+  if (match === null) return null
+  return { type: match[1] as ParsedMemoryId["type"], rowId: Number(match[2]) }
+}

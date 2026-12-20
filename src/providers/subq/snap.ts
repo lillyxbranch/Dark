@@ -1,5 +1,5 @@
 import { Effect } from "effect"
-import type { Decide, DecisionAnswer, DecisionQuestion } from "../../mind/subconscious"
+import type { Decide, DecisionAnswer, DecisionQuestion } from "../../vigil/mind/subconscious"
 import { asNumber, asRecord, asText, parseJson } from "../../shared/read"
 import {
   metadataOf,

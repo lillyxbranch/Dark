@@ -1,0 +1,108 @@
+import { Effect, type Scope } from "effect"
+import { join } from "node:path"
+import { fileAmazonWorld, makeAmazonApp, type AmazonWorld } from "../../vigil/body/computer/apps/amazon"
+import { makeCalculatorApp } from "../../vigil/body/computer/apps/calculator"
+import { makeChatApp, storedChatLog, type ChatLog } from "../../vigil/body/computer/apps/chat"
+import { makeNotesApp, storedNotes, type NotesStore } from "../../vigil/body/computer/apps/notes"
+import { makeComputer, type Computer, type ComputerState } from "../../vigil/body/computer/computer"
+import { readJsonState } from "../../shared/read"
+
+export const COMPUTER_STATE_KEY = "computer"
+
+const readComputerState = (memory: Memory): Partial<ComputerState> | undefined => {
+  const parsed = readJsonState(memory, COMPUTER_STATE_KEY)
+  if (parsed === null) return undefined
+  return {
+    ...(typeof parsed.powered === "boolean" ? { powered: parsed.powered } : {}),
+    ...(typeof parsed.access === "boolean" ? { access: parsed.access } : {}),
+    ...(typeof parsed.notifications === "boolean" ? { notifications: parsed.notifications } : {}),
+    ...(Array.isArray(parsed.discovered)
+      ? { discovered: parsed.discovered.filter((name): name is string => typeof name === "string") }
+      : {}),
+  }
+}
+import { defaultLimitRules, makeLimits, storedLimitCounters, type Limits } from "../../vigil/body/computer/limits"
+import type { PartsBody } from "../../vigil/body/parts/loader"
+import type { EventLog } from "../logging/event-log"
+import type { Memory } from "../../vigil/mind/memory/store/memory"
+import { makeLoopbackBus, type LoopbackBus } from "../services/chat/bus"
+import { makeOrderStatusFeed, watchOrderStatus, type OrderStatusFeed } from "../services/orders/watcher"
+
+/**
+ * The room's external world, assembled: one computer with its four apps, the
+ * chat bus both halves of the chat share, the order-status feed the builder's
+ * files are watched through, and the limits that are the room's physics.
+ *
+ * Nothing here knows about the tick loop: the harness hands in the mind and the
+ * body, and gets back the machine it acts through.
+ */
+
+export interface RoomComputer {
+  readonly computer: Computer
+  readonly bus: LoopbackBus
+  readonly chatLog: ChatLog
+  readonly notes: NotesStore
+  readonly amazonWorld: AmazonWorld
+  readonly orderFeed: OrderStatusFeed
+  readonly limits: Limits
+}
+
+export interface AssembleComputerOptions {
+  readonly log: EventLog
+  readonly memory: Memory
+  readonly roomId: string
+  readonly worldDir: string
+  /** The body parts are attached to; the Amazon app reads and wears them. */
+  readonly parts: PartsBody
+  /** Optional shared world chat bus (used when Dark boots multiple rooms together). */
+  readonly bus?: LoopbackBus
+  /** Sender identity used on the chat bus; defaults to `"Vigil"`. */
+  readonly chatName?: string
+}
+
+export const assembleComputer = (
+  options: AssembleComputerOptions,
+): Effect.Effect<RoomComputer, never, Scope.Scope> =>
+  Effect.gen(function* () {
+    // Counters are the room's physics and live in its database: a restart
+    // must not refund today's orders or cooldowns.
+    const limits = makeLimits(defaultLimitRules, storedLimitCounters(options.memory))
+    const bus = options.bus ?? (yield* makeLoopbackBus())
+    const chatLog = storedChatLog(options.memory)
+    const notes = storedNotes(options.memory)
+    const roomDir = join(options.worldDir, "rooms", options.roomId)
+    const ordersDir = join(roomDir, "orders")
+    const amazonWorld = fileAmazonWorld({
+      ordersDir,
+      inventoryDir: join(roomDir, "inventory"),
+    })
+
+    const computer = makeComputer({
+      apps: [
+        makeCalculatorApp(),
+        makeNotesApp({ store: notes }),
+        makeChatApp({ bus, from: options.chatName ?? "Vigil", limits, log: chatLog }),
+        makeAmazonApp({ world: amazonWorld, room: options.roomId, parts: options.parts, limits }),
+      ],
+      initialState: readComputerState(options.memory),
+      onStateChange: (state) => options.memory.writeState(COMPUTER_STATE_KEY, JSON.stringify(state)),
+      onCall: (record) =>
+        options.log.emit({ type: "computer.call", source: "vigil", data: { ...record } }),
+    })
+
+    // The order-status feed: instant fs.watch + lossless delivery gated on
+    // amazon availability and notifications being enabled.
+    const orderFeed = yield* makeOrderStatusFeed()
+    yield* watchOrderStatus({
+      source: { listOrders: () => amazonWorld.listOrders() },
+      feed: orderFeed,
+      watchDir: ordersDir,
+      store: options.memory,
+      canDeliver: () =>
+        Effect.sync(
+          () => computer.power() && computer.discovered().includes("amazon") && computer.notifications(),
+        ),
+    }).pipe(Effect.forkScoped)
+
+    return { computer, bus, chatLog, notes, amazonWorld, orderFeed, limits }
+  })

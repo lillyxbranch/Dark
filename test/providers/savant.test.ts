@@ -1,8 +1,8 @@
 import { describe, expect, test } from "bun:test"
 import { Deferred, Effect } from "effect"
-import type { ModelTurn, TickTool, TickTools, ToolSpec } from "../../src/mind/tick/ports"
-import { TickError } from "../../src/mind/tick/ports"
-import { makeTickTools } from "../../src/mind/tick/tools"
+import type { ModelTurn, TickTool, TickTools, ToolSpec } from "../../src/vigil/mind/tick/ports"
+import { TickError } from "../../src/vigil/mind/tick/ports"
+import { makeTickTools } from "../../src/vigil/mind/tick/tools"
 import { makeSavant } from "../../src/providers/subq/savant"
 
 /** One recorded call the fake fetch answered. */

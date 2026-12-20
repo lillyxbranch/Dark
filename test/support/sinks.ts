@@ -1,4 +1,4 @@
-import type { LogSink } from "../../src/runtime/logging/event-log"
+import type { LogSink } from "../../src/dark/logging/event-log"
 
 export interface MemorySink extends LogSink {
   /** Every chunk written, joined. */

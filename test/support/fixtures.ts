@@ -1,10 +1,10 @@
 import { Effect } from "effect"
-import type { App, ToolContext } from "../../src/body/computer/app"
-import { makeComputer, type Computer, type ComputerError } from "../../src/body/computer/computer"
-import type { Inbox } from "../../src/mind/perception/inbox"
-import { momentAt, type Moment, type MomentInput } from "../../src/mind/rhythm/moment"
-import type { Model, TickPorts, TurnFiling } from "../../src/mind/tick/ports"
-import { makeMemory, type Memory, type MemoryOptions } from "../../src/mind/memory/store/memory"
+import type { App, ToolContext } from "../../src/vigil/body/computer/app"
+import { makeComputer, type Computer, type ComputerError } from "../../src/vigil/body/computer/computer"
+import type { Inbox } from "../../src/vigil/mind/perception/inbox"
+import { momentAt, type Moment, type MomentInput } from "../../src/vigil/mind/rhythm/moment"
+import type { Model, TickPorts, TurnFiling } from "../../src/vigil/mind/tick/ports"
+import { makeMemory, type Memory, type MemoryOptions } from "../../src/vigil/mind/memory/store/memory"
 import { fixedClock, fixedWorld } from "./ports"
 
 /** The moment most tests live at: one fixed noon, so nothing depends on the wall clock. */
