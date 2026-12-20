@@ -12,6 +12,11 @@ import { probabilityOf, type Decide } from "../../../vigil/mind/subconscious"
  *
  * When refused, Vigil only sees a vague catalog/fulfillment note while Dark
  * logs the real technical reason internally.
+ *
+ * The regex heuristic is a cheap UX pre-filter that can keep an obviously bad
+ * order from ever costing a Snap call. It is NOT the security boundary: a
+ * regex bypass only means the order is looked at more closely - the isolate
+ * (W4-W5) is what actually contains a generated part.
  */
 
 export const ADMISSIBILITY_THRESHOLD = 0.5
