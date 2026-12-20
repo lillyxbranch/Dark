@@ -1,5 +1,6 @@
 import { Data, type Deferred, type Effect } from "effect"
 import type { Computer } from "../../body/computer/computer"
+import type { ProjectedThread } from "../limbic/attention"
 import type { EpisodeInput, Memory, MemoryId, Thread } from "../memory/store/memory"
 import type { DriveLevels } from "../identity/card"
 import type { SelfModel } from "../identity/self-model"
@@ -211,8 +212,11 @@ export interface TickCommit {
   readonly linger: string | null
   /** How the turn changed the open loops. */
   readonly openLoops: TurnFiling["openLoops"]
-  /** The open loop autonomic filing settled on, to hold and strengthen. */
-  readonly focus: Thread | null
+  /**
+   * The open loop autonomic filing settled on, to hold and strengthen. A loop
+   * filing just added has no id yet: it is held by title once opened.
+   */
+  readonly focus: ProjectedThread | null
   /** How I feel after the turn. */
   readonly drives: DriveLevels
   /**

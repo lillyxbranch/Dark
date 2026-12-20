@@ -3,6 +3,7 @@ import type { LinkJudgment, NotePairToJudge } from "../subconscious"
 import type { Episode, Link, MaintenanceReport, Memory, MemoryId, Note } from "../memory/store/memory"
 import { cosineSimilarity } from "../memory/retrieval/embedding"
 import { termsOf } from "../../../shared/text"
+import { DAY_MS } from "../../../shared/time"
 import { LINGER_NOTE_SUBJECT } from "../tick/tools"
 import type { ExtractedNote, SleepModel } from "./model"
 
@@ -144,8 +145,6 @@ export interface NightlyReport {
 
 /** How long consumed inbox rows and chat lines are kept before the sweep. */
 export const RETENTION_DAYS = 30
-
-const DAY_MS = 24 * 60 * 60 * 1_000
 
 /**
  * The housekeeping pass that follows consolidation: forget what is older than

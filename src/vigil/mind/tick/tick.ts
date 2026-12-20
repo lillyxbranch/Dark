@@ -1,7 +1,7 @@
 import { Deferred, Duration, Effect } from "effect"
 import type { Episode, EpisodeInput, Thread } from "../memory/store/memory"
 import { identityCard, type DriveLevels, type IdentityCard } from "../identity/card"
-import { attend, nextFocus, sharedWords } from "../limbic/attention"
+import { attend, nextFocus, sharedWords, type PendingThread, type ProjectedThread } from "../limbic/attention"
 import type { BreathPace } from "../rhythm/breathing"
 import {
   drift,
@@ -71,9 +71,10 @@ export interface TickInput {
   readonly identity?: IdentityCard
   /**
    * The goal I was attending to on my last beat. Attention carries it into
-   * this tick unless something more alive or a salient input takes over.
+   * this tick unless something more alive or a salient input takes over. A
+   * just-added loop has no id yet and cannot be attended to.
    */
-  readonly focus?: Thread | null
+  readonly focus?: ProjectedThread | null
   /** How many consecutive beats the current focus has been held. */
   readonly focusStreak?: number
   /**
@@ -95,8 +96,8 @@ export interface TickOutcome {
   readonly filing: TurnFiling
   /** Everything this tick leaves in the mind; the beat that lives it applies it in one step. */
   readonly commit: TickCommit
-  /** The open loop carried into the next tick. */
-  readonly focus: Thread | null
+  /** The open loop carried into the next tick; a just-added one is provisional until its commit opens it. */
+  readonly focus: ProjectedThread | null
   readonly toolCalls: number
   /** What the turn spent in tokens, when the model could measure it. */
   readonly usage?: TokenUsage
@@ -137,10 +138,15 @@ export const reasoningEffortFor = (input: {
 export const wakePrompt = (first = false): string =>
   first ? "You wake in the dark." : "You wake."
 
-/** Find an open loop by exact id or case-insensitive title. */
-const findOpenLoop = (open: readonly Thread[], key: string): Thread | undefined => {
+/** Whether a loop in the projected view was just added and has no store id. */
+const isPending = (thread: ProjectedThread): thread is PendingThread => "pending" in thread
+
+/** Find an open loop by exact id (stored) or case-insensitive title. */
+const findOpenLoop = <T extends { readonly title: string }>(open: readonly T[], key: string): T | undefined => {
   const wanted = key.trim().toLowerCase()
-  return open.find((thread) => thread.id === key || thread.title.trim().toLowerCase() === wanted)
+  return open.find(
+    (thread) => ("id" in thread && thread.id === key) || thread.title.trim().toLowerCase() === wanted,
+  )
 }
 
 /**
@@ -151,29 +157,32 @@ const findOpenLoop = (open: readonly Thread[], key: string): Thread | undefined 
  * commit - including the Snap match, which must never sit inside a transaction.
  */
 const resolveFocus = (
-  open: readonly Thread[],
+  open: readonly ProjectedThread[],
   subconscious: TickPorts["subconscious"],
   focus: string,
-): Effect.Effect<Thread | null> =>
+): Effect.Effect<ProjectedThread | null> =>
   Effect.gen(function* () {
     if (open.length === 0) return null
     const exact = findOpenLoop(open, focus)
     if (exact !== undefined) return exact
 
-    if (subconscious?.matchFocus !== undefined) {
+    // Only stored loops have an id for Snap to match; a just-added one is
+    // found by its title and overlap like any other loop.
+    const stored = open.filter((thread): thread is Thread => !isPending(thread))
+    if (subconscious?.matchFocus !== undefined && stored.length > 0) {
       const matchedId = yield* subconscious
         .matchFocus(
           focus,
-          open.map((t) => ({ id: t.id, title: t.title, summary: t.summary })),
+          stored.map((t) => ({ id: t.id, title: t.title, summary: t.summary })),
         )
         .pipe(Effect.catchCause(() => Effect.succeed(null)))
       if (matchedId !== null) {
-        const matched = open.find((thread) => thread.id === matchedId)
+        const matched = stored.find((thread) => thread.id === matchedId)
         if (matched !== undefined) return matched
       }
     }
 
-    let best: { readonly thread: Thread; readonly overlap: number } | null = null
+    let best: { readonly thread: ProjectedThread; readonly overlap: number } | null = null
     for (const thread of open) {
       const overlap = sharedWords(`${thread.title} ${thread.summary}`, focus)
       if (overlap >= 2 && (best === null || overlap > best.overlap)) best = { thread, overlap }
@@ -189,30 +198,20 @@ const resolveFocus = (
 const projectedOpenLoops = (
   goals: readonly Thread[],
   updates: TurnFiling["openLoops"],
-  at: Date,
-): readonly Thread[] => {
+): readonly ProjectedThread[] => {
   const kept = goals.filter(
     (goal) =>
       !updates.complete.some((key) => findOpenLoop([goal], key) !== undefined) &&
       !updates.abandon.some((key) => findOpenLoop([goal], key) !== undefined),
   )
-  const added: Thread[] = []
+  const added: PendingThread[] = []
   for (const entry of updates.add) {
     const title = entry.title.trim()
     if (title.length === 0) continue
     if (findOpenLoop(kept, title) !== undefined || findOpenLoop(added, title) !== undefined) continue
-    const ts = at.toISOString()
-    added.push({
-      id: `thread:pending:${title}`,
-      type: "thread",
-      title,
-      status: "open",
-      summary: entry.summary.trim(),
-      createdAt: ts,
-      lastTouched: ts,
-    })
+    added.push({ pending: true, title, summary: entry.summary.trim() })
   }
-  // New loops carry the newest ids, so they sort ahead of the rest, as the store orders them.
+  // New loops come first, as the store will order them: newest id ahead of the rest.
   return [...added, ...kept]
 }
 
@@ -243,10 +242,10 @@ export interface TickWrites {
 }
 
 /** Hold the loop filing chose, finding a just-added one by its title. */
-const holdFocus = (memory: CommitMemoryPort, wanted: Thread): Thread | null => {
+const holdFocus = (memory: CommitMemoryPort, wanted: ProjectedThread): Thread | null => {
   const open = memory.openLoops()
   const found =
-    open.find((goal) => goal.id === wanted.id) ??
+    (isPending(wanted) ? undefined : open.find((goal) => goal.id === wanted.id)) ??
     open.find((goal) => goal.title.trim().toLowerCase() === wanted.title.trim().toLowerCase())
   if (found === undefined) return null
   return (memory.touch(found.id) as Thread | null) ?? found
@@ -350,7 +349,7 @@ export const runTick = (
       goals,
       drives: felt,
       at: now,
-      carried: input.focus ?? null,
+      carried: input.focus !== undefined && input.focus !== null && !isPending(input.focus) ? input.focus : null,
       inbox: inboxLines,
       ...(input.focusStreak === undefined ? {} : { focusStreak: input.focusStreak }),
       ...(tickJudgment === undefined ? {} : { relevanceOverrides: tickJudgment.relevance }),
@@ -521,7 +520,7 @@ export const runTick = (
 
     // The loops as the commit will leave them: focus is chosen against that
     // view now, and the beat that applies the commit holds the real thread.
-    const goalsAfter = projectedOpenLoops(goals, filing.openLoops, now)
+    const goalsAfter = projectedOpenLoops(goals, filing.openLoops)
     const thread =
       filing.focus === null ? null : yield* resolveFocus(goalsAfter, ports.subconscious, filing.focus)
 
@@ -537,7 +536,9 @@ export const runTick = (
     const focus = nextFocus({
       attended: attention.interruption === null ? attention.focus : attention.carried,
       chosenFocus: thread,
-      goals: goalsAfter,
+      // A pending loop has no id to rank by: only stored loops are goals here,
+      // and a just-added one is carried by the chosen focus above.
+      goals: goalsAfter.filter((goal): goal is Thread => !isPending(goal)),
       drives,
       at: now,
     })

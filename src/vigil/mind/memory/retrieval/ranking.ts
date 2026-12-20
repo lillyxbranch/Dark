@@ -12,9 +12,8 @@
  */
 
 import { clamp01 } from "../../../../shared/text"
+import { DAY_MS } from "../../../../shared/time"
 import { BEATS_PER_DAY } from "../../rhythm/moment"
-
-export const DAY_MS = 86_400_000
 
 /** How quickly recency alone fades, in days. */
 export const RECENCY_DECAY_DAYS = 14
@@ -44,13 +43,27 @@ export const recency = (ageDays: number): number => Math.exp(-ageDays / RECENCY_
 /** Importance on a 0..1 scale: episodes carry 1..10, notes carry strength 0..1. */
 export const importanceFactor = (importance: number): number => clamp01(importance)
 
+/** Importance weighs a memory between half and one and a half. */
+const IMPORTANCE_BASE = 0.5
+const importanceWeight = (importance01: number): number => IMPORTANCE_BASE + clamp01(importance01)
+
+/** Use adds a logarithmically damped factor: each access helps less than the one before. */
+const useWeight = (accessCount: number): number => 1 + Math.log1p(Math.max(0, accessCount))
+
 /**
  * Stability from importance and use: important memories fade slower, and each
  * access helps, but less than the one before (logarithmic), so a memory that is
  * recalled constantly can never become immortal and freeze the top of recall.
  */
 export const stabilityDays = (importance01: number, accessCount: number): number =>
-  STABILITY_BASE_DAYS * (0.5 + clamp01(importance01)) * (1 + Math.log1p(Math.max(0, accessCount)))
+  STABILITY_BASE_DAYS * importanceWeight(importance01) * useWeight(accessCount)
+
+/**
+ * `stabilityDays` as a SQL expression over columns `importance` (0..1) and
+ * `access_count`, so the fading scan ranks and limits by the very curve the
+ * rerank reports. SQLite spells log1p as `ln(1 + x)`.
+ */
+export const STABILITY_SQL = `(${STABILITY_BASE_DAYS} * (${IMPORTANCE_BASE} + MIN(1.0, MAX(0.0, importance))) * (1 + ln(1 + MAX(0, access_count))))`
 
 export const retention = (ageDays: number, stability: number): number =>
   stability <= 0 ? 0 : Math.exp(-ageDays / stability)

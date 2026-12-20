@@ -636,9 +636,14 @@ export const startLife = (options: LifeOptions): Effect.Effect<void, never, Scop
           Effect.tap(() => Ref.set(failures, 0)),
           Effect.tapError(() => Ref.update(failures, (count) => count + 1)),
         )
-        yield* Ref.set(focus, lived.outcome.focus)
+        // A just-added loop has no id until its commit is applied: only stored
+        // threads are carried into the next tick.
+        const carriedFocus = lived.outcome.focus !== null && lived.outcome.focus.id !== undefined
+          ? lived.outcome.focus
+          : null
+        yield* Ref.set(focus, carriedFocus)
         const nextStreak = yield* Ref.updateAndGet(focusStreak, (prev) => {
-          const nextId = lived.outcome.focus?.id ?? null
+          const nextId = carriedFocus?.id ?? null
           if (nextId === null) return { id: null, beats: 0 }
           return { id: nextId, beats: prev.id === nextId ? prev.beats + 1 : 1 }
         })
@@ -671,7 +676,7 @@ export const startLife = (options: LifeOptions): Effect.Effect<void, never, Scop
               episode: lived.written.episode?.id ?? null,
               linger: lived.written.linger,
               thread: lived.written.thread?.id ?? null,
-              focus: lived.outcome.focus?.id ?? null,
+              focus: carriedFocus?.id ?? null,
               effort: lived.outcome.effort,
               effortSource: lived.outcome.effortSource,
               attentionSource: lived.outcome.attentionSource,
