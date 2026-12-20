@@ -128,6 +128,67 @@ describe("dark amazon service: Snap admissibility + Savant single-file codegen +
     expect(amazon.listInventory()).toEqual([])
   })
 
+  test("rejects impossible physical-room sensor orders like room_eye with a vague diegetic note", async () => {
+    const { ordersDir, inventoryDir, amazon } = scratchRoom()
+    const order = makeOrder({
+      id: "ord_room_eye",
+      kind: "sense",
+      name: "room_eye",
+      purpose: "Let me perceive the small sealed room: its walls, ceiling, seams and vents.",
+    })
+    amazon.writeOrder(order)
+
+    let generated = 0
+    const events: AmazonEvent[] = []
+    const result = await Effect.runPromise(
+      processOrder(amazon.listOrders()[0]!, {
+        ordersDir,
+        inventoryDir,
+        // Even a confident Snap approval cannot build what the room cannot contain.
+        decide: () => Effect.succeed([{ type: "predicate", name: "admissible", probability: 0.9 }]),
+        generate: () =>
+          Effect.sync(() => {
+            generated += 1
+            return ""
+          }),
+        onEvent: (event) => events.push(event),
+      }),
+    )
+
+    expect(result.status).toBe("rejected")
+    expect(generated).toBe(0)
+    const status = JSON.parse(readFileSync(join(ordersDir, "ord_room_eye.status.json"), "utf8")) as { note: string }
+    expect(VAGUE_UNAVAILABLE_NOTES).toContain(status.note)
+    const rejected = events.find((event) => event.type === "amazon.rejected")
+    expect(rejected?.type === "amazon.rejected" && rejected.reason.length > 0).toBe(true)
+  })
+
+  test("a hung generation attempt times out and is logged as an attempt, then the order fails", async () => {
+    const { ordersDir, inventoryDir, amazon } = scratchRoom()
+    amazon.writeOrder(makeOrder({ id: "ord_hang" }))
+
+    const events: AmazonEvent[] = []
+    const result = await Effect.runPromise(
+      processOrder(amazon.listOrders()[0]!, {
+        ordersDir,
+        inventoryDir,
+        generateTimeoutMs: 5,
+        generate: () => Effect.never,
+        onEvent: (event) => events.push(event),
+      }),
+    )
+
+    expect(result.status).toBe("failed")
+    const attempts = events.filter((event) => event.type === "amazon.attempt")
+    // The first try plus both repair attempts, each cut at the same ceiling.
+    expect(attempts.map((event) => event.attempt)).toEqual([1, 2, 3])
+    for (const attempt of attempts) {
+      expect(attempt.error).toContain("timed out")
+    }
+    const status = JSON.parse(readFileSync(join(ordersDir, "ord_hang.status.json"), "utf8")) as { status: string }
+    expect(status.status).toBe("failed")
+  })
+
   test("a regex bypass does not imply escape: the isolate refuses what admissibility lets through", async () => {
     const { ordersDir, inventoryDir, amazon } = scratchRoom()
     const order = makeOrder({

@@ -145,7 +145,11 @@ export const darkMain = (options: DarkOptions, runtime: DarkRuntime = {}) =>
           once: options.once,
           decide: snap,
           generate: (prompt, opts) => savant.generate(prompt, opts),
-          onEvent: (event) => amazonLog.emit({ type: event.type, source: "world", data: { ...event } }),
+          onEvent: (event) => {
+            // The event type names the line; the data keeps only its own fields.
+            const { type, ...data } = event
+            amazonLog.emit({ type, source: "world", data })
+          },
         })
 
         if (options.onlyAmazon && options.once) {

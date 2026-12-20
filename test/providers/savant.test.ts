@@ -581,17 +581,18 @@ describe("savant: the tick's Chat Completions client", () => {
     expect(error.message).toContain("stream")
   })
 
-  test("a tool call over the turn's budget aborts the turn", async () => {
+  test("runaway tool calls past the hard ceiling abort the turn", async () => {
     const made = await Effect.runPromise(makeTickTools({ maxToolCalls: 1, extras: [echo] }))
     const model = makeSavant({
       apiKey: "test-key",
       fetch: fakeFetch(
         sse([
           delta({
-            tool_calls: [
-              { index: 0, ...(callOf("echo", { text: "one" }, "a") as object) },
-              { index: 1, ...(callOf("echo", { text: "two" }, "b") as object) },
-            ],
+            // The soft cap refuses calls two through six; the seventh is runaway.
+            tool_calls: Array.from({ length: 7 }, (_, index) => ({
+              index,
+              ...(callOf("echo", { text: `call-${index}` }, `id-${index}`) as object),
+            })),
           }),
         ]),
       ).fetch,

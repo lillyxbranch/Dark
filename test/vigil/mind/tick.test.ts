@@ -43,10 +43,37 @@ describe("tick: one bounded natural turn of Vigil's life", () => {
     expect(episodes(mem)).toBe(1)
   })
 
-  test("the turn is capped: the eleventh external tool call aborts the tick", async () => {
+  test("past the soft tool cap, extra calls are gently refused so the tick still completes and writes memory", async () => {
     const mem = memory()
     const computer = makeComputer({ apps: [] })
+    // One call over the default cap: refused, not fatal.
     const calls = Array.from({ length: 11 }, (_, index) => ({
+      id: `call-${index}`,
+      name: "computer.power",
+      input: { on: index % 2 === 0 },
+    }))
+    const outcome = await Effect.runPromise(
+      runTick(
+        {},
+        {
+          model: scriptedModel({ calls, text: "Pausing here." }),
+          memory: mem,
+          world: { moment: () => Effect.succeed(atMoment()), computer },
+          clock: { now: () => Effect.succeed(NOW) },
+        },
+      ),
+    )
+    applyTickCommit(mem, outcome.commit)
+
+    expect(outcome.toolCalls).toBe(11)
+    expect(episodes(mem)).toBe(1)
+  })
+
+  test("ignoring the soft cap repeatedly hits the runaway ceiling and aborts with budget", async () => {
+    const mem = memory()
+    const computer = makeComputer({ apps: [] })
+    // Five past the cap is the hard ceiling: the sixteenth call aborts.
+    const calls = Array.from({ length: 16 }, (_, index) => ({
       id: `call-${index}`,
       name: "computer.power",
       input: { on: index % 2 === 0 },
