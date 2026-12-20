@@ -13,6 +13,7 @@ const options = (root: string): DarkOptions => ({
   worldDir: root,
   rooms: ["room-a", "room-b"],
   capacity: 10,
+  maxConcurrentRequests: 4,
   amazon: false,
   onlyAmazon: false,
   once: false,

@@ -1,5 +1,5 @@
 import { BunRuntime } from "@effect/platform-bun"
-import { Cause, Effect, Exit, Runtime, Scope } from "effect"
+import { Cause, Data, Effect, Exit, Runtime, Scope, Semaphore } from "effect"
 import { mkdirSync } from "node:fs"
 import { join, resolve } from "node:path"
 import { makeSavant } from "../../providers/subq/savant"
@@ -25,6 +25,22 @@ export const resolveBootRooms = (options: DarkOptions, worldDir: string): readon
   const existing = listRoomDirs(worldDir)
   return existing.length > 0 ? existing : [DEFAULT_ROOM_ID]
 }
+
+/**
+ * A boot the world refuses to start: a configuration mistake an operator can
+ * fix, not a room crash to supervise.
+ */
+export class DarkBootError extends Data.TaggedError("DarkBootError")<{
+  readonly message: string
+}> {}
+
+/** Why these rooms may not boot, when the world is not made to hold them all. */
+export const capacityRefusal = (roomIds: readonly string[], capacity: number): DarkBootError | undefined =>
+  roomIds.length > capacity
+    ? new DarkBootError({
+        message: `cannot boot ${roomIds.length} rooms with capacity ${capacity} (${roomIds.join(", ")}): raise --capacity or boot fewer rooms`,
+      })
+    : undefined
 
 /** How one room's life is started; production uses `roomLife`. */
 export type RoomProgram = (
@@ -54,6 +70,11 @@ export const darkMain = (options: DarkOptions, runtime: DarkRuntime = {}) =>
     Effect.gen(function* () {
       const worldDir = resolve(process.cwd(), options.worldDir)
       const roomIds = resolveBootRooms(options, worldDir)
+      // `--capacity` is the world's real size: refuse before anything of the
+      // world is created, rather than silently booting past it.
+      const refusal = capacityRefusal(roomIds, options.capacity)
+      if (refusal !== undefined) return yield* Effect.fail(refusal)
+
       const logsDir = join(worldDir, "logs")
       mkdirSync(logsDir, { recursive: true })
       const worldLogPath = join(logsDir, "dark.jsonl")
@@ -62,6 +83,11 @@ export const darkMain = (options: DarkOptions, runtime: DarkRuntime = {}) =>
       // to dark.jsonl through this single buffered sink, so their lines stay
       // in order and one flush covers them all.
       const worldJsonl = fileSink(worldLogPath)
+      // One semaphore for the whole world: every room's Savant and Snap and
+      // the Amazon service's clients share it, so the API sees a bounded
+      // number of requests no matter how many rooms are alive.
+      const limiter = yield* Semaphore.make(options.maxConcurrentRequests)
+
       const worldLog = makeEventLog({
         jsonl: worldJsonl,
         tail: prefixedSink("dark", stderrSink),
@@ -94,8 +120,8 @@ export const darkMain = (options: DarkOptions, runtime: DarkRuntime = {}) =>
           jsonl: worldJsonl,
           tail: prefixedSink("amazon", stderrSink),
         })
-        const savant = makeSavant({ metadata: () => ({ role: "amazon" }) })
-        const snap = makeSnap({ metadata: () => ({ role: "amazon" }) })
+        const savant = makeSavant({ metadata: () => ({ role: "amazon" }), limiter })
+        const snap = makeSnap({ metadata: () => ({ role: "amazon" }), limiter })
 
         yield* Effect.sync(() =>
           amazonLog.emit({ type: "amazon.ready", source: "world", data: { world: worldDir, once: options.once } }),
@@ -151,6 +177,7 @@ export const darkMain = (options: DarkOptions, runtime: DarkRuntime = {}) =>
             superviseRoom(
               startRoom(layout, {
                 hub,
+                limiter,
                 tail: prefixedSink(roomId, stderrSink),
                 ...(multiRoom ? { chatName: roomId } : {}),
               }),
@@ -170,5 +197,15 @@ export const darkMain = (options: DarkOptions, runtime: DarkRuntime = {}) =>
 
 /** Run the Dark world as the process's main effect. */
 export const runDark = (options: DarkOptions): void => {
-  BunRuntime.runMain({ teardown: cleanInterruptTeardown })(darkMain(options))
+  const program = darkMain(options).pipe(
+    // A refused boot is the operator's mistake, told plainly like a bad flag:
+    // not a crash report with a stack trace.
+    Effect.catchTag("DarkBootError", (error) =>
+      Effect.sync(() => {
+        console.error(`error: ${error.message}`)
+        process.exit(2)
+      }),
+    ),
+  )
+  BunRuntime.runMain({ teardown: cleanInterruptTeardown })(program)
 }

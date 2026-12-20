@@ -124,6 +124,7 @@ test("the shutdown finalizer writes the last events", async () => {
       worldDir: root,
       rooms: ["room-a"],
       capacity: 10,
+      maxConcurrentRequests: 4,
       amazon: false,
       onlyAmazon: false,
       once: false,

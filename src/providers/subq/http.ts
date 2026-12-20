@@ -1,4 +1,4 @@
-import { Data, Duration, Effect, Result } from "effect"
+import { Data, Duration, Effect, Result, type Semaphore } from "effect"
 import { asNumber, asRecord, asText } from "../../shared/read"
 
 /**
@@ -51,6 +51,19 @@ export const CONNECT_TIMEOUT_MS = 60_000
 /** A deadline that expired: one error shape wherever the wait was. */
 export const timeoutError = (message: string, retryable: boolean): SubqError =>
   new SubqError({ status: 0, code: "timeout", message, retryable })
+
+/**
+ * Run one request through the world's limiter, when the world has one: every
+ * SubQ call - Savant's turns and generations, Snap's judgments - shares a
+ * single semaphore, so a hundred rooms cannot fire at the API at once.
+ *
+ * The permit is held for the whole request, response body included, and
+ * released between retry attempts so backoff never occupies a slot.
+ */
+export const limited = <A, E, R>(
+  limiter: Semaphore.Semaphore | undefined,
+  effect: Effect.Effect<A, E, R>,
+): Effect.Effect<A, E, R> => (limiter === undefined ? effect : limiter.withPermit(effect))
 
 /**
  * Bound an effect by a deadline, turning the clock's `TimeoutError` into a

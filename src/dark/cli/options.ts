@@ -28,6 +28,8 @@ export interface DarkOptions {
   /** Optional explicit data dir (when booting a single room). */
   readonly dataDir?: string
   readonly capacity: number
+  /** How many SubQ requests may be in flight across the whole world at once. */
+  readonly maxConcurrentRequests: number
   readonly amazon: boolean
   readonly onlyAmazon: boolean
   readonly once: boolean
@@ -48,6 +50,8 @@ export interface ParseInput {
 export const DEFAULT_ROOM_ID = "room-01"
 export const DEFAULT_WORLD_DIR = "world"
 export const DEFAULT_ROOM_CAPACITY = 100
+/** Enough SubQ requests in flight to keep a world busy without a 429 storm. */
+export const DEFAULT_MAX_CONCURRENT_REQUESTS = 32
 
 /** A room id names directories, so it must be exactly one safe path segment. */
 export const ROOM_ID_PATTERN = /^[A-Za-z0-9][A-Za-z0-9._-]*$/
@@ -69,6 +73,8 @@ Options:
   --room <id>          boot one specific room (env DARK_ROOM_ID)
   --data <dir>         override data directory when booting one room (env DARK_DATA_DIR)
   --capacity <n>       how many rooms the world holds (default: ${DEFAULT_ROOM_CAPACITY}; env DARK_ROOM_CAPACITY)
+  --max-concurrent-requests <n>
+                       SubQ requests in flight across the world (default: ${DEFAULT_MAX_CONCURRENT_REQUESTS}; env DARK_MAX_CONCURRENT_REQUESTS)
   --no-amazon          run rooms without the Amazon fulfillment service
   --only-amazon        run only the Amazon fulfillment service (no rooms)
   --once               with --only-amazon, process pending orders once and exit
@@ -87,6 +93,7 @@ export const parseDarkArgs = (input: ParseInput): ParsedDark => {
   let worldDir: string | undefined
   let dataDir: string | undefined
   let capacity: string | undefined
+  let maxConcurrentRequests: string | undefined
   let amazon = true
   let onlyAmazon = false
   let once = false
@@ -119,6 +126,7 @@ export const parseDarkArgs = (input: ParseInput): ParsedDark => {
       option !== "--world" &&
       option !== "--data" &&
       option !== "--capacity" &&
+      option !== "--max-concurrent-requests" &&
       option !== "--note"
     ) {
       return { kind: "error", message: `unknown option: ${option}` }
@@ -139,6 +147,7 @@ export const parseDarkArgs = (input: ParseInput): ParsedDark => {
     } else if (option === "--world") worldDir = value
     else if (option === "--data") dataDir = value
     else if (option === "--capacity") capacity = value
+    else if (option === "--max-concurrent-requests") maxConcurrentRequests = value
     else notes.push(value)
   }
 
@@ -159,6 +168,15 @@ export const parseDarkArgs = (input: ParseInput): ParsedDark => {
     return { kind: "error", message: `invalid room capacity: ${JSON.stringify(capacityText)} (a positive whole number)` }
   }
 
+  const concurrentText = maxConcurrentRequests ?? input.env.DARK_MAX_CONCURRENT_REQUESTS
+  const inFlight = concurrentText === undefined ? DEFAULT_MAX_CONCURRENT_REQUESTS : Number(concurrentText)
+  if (!Number.isSafeInteger(inFlight) || inFlight <= 0) {
+    return {
+      kind: "error",
+      message: `invalid max concurrent requests: ${JSON.stringify(concurrentText)} (a positive whole number)`,
+    }
+  }
+
   const resolvedWorld = worldDir ?? input.env.DARK_WORLD_DIR ?? DEFAULT_WORLD_DIR
   const resolvedData = dataDir ?? input.env.DARK_DATA_DIR
   if (resolvedData !== undefined && uniqueRooms.length > 1) {
@@ -172,6 +190,7 @@ export const parseDarkArgs = (input: ParseInput): ParsedDark => {
       rooms: uniqueRooms,
       ...(resolvedData === undefined ? {} : { dataDir: resolvedData }),
       capacity: held,
+      maxConcurrentRequests: inFlight,
       amazon,
       onlyAmazon,
       once,
