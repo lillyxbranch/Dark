@@ -121,12 +121,7 @@ export const makeComputer = (options: ComputerOptions = {}): Computer => {
         revision += 1
         notifyState()
         if (!on) return ok("The screen goes dark.")
-        const icons = apps.map((app) => app.name)
-        return ok(
-          icons.length === 0
-            ? "The computer hums to life."
-            : `The computer hums to life. On the screen: ${icons.join(", ")}.`,
-        )
+        return ok("The computer hums to life. Its screen is blank until I open something.")
       }),
   }
 
@@ -205,7 +200,7 @@ export const makeComputer = (options: ComputerOptions = {}): Computer => {
           summary: "the machine in front of me",
           tools: all().filter((tool) => tool.name.startsWith("computer.")),
         })
-        const icons = apps.map((app) => app.name)
+        const icons = apps.filter((app) => discovered.has(app.name)).map((app) => app.name)
         return ok(icons.length === 0 ? base : `${base}\n\nApps on the screen: ${icons.join(", ")}.`)
       }),
   }
@@ -220,13 +215,9 @@ export const makeComputer = (options: ComputerOptions = {}): Computer => {
     lines.push("There is a computer in front of me. It is on.")
     lines.push(access ? "It is mine to use." : "My access to it is off.")
     const known = apps.filter((app) => discovered.has(app.name))
-    const unopened = apps.filter((app) => !discovered.has(app.name))
     if (known.length > 0) {
       lines.push("Its apps:", ...known.map((app) => `- ${app.name}: ${app.summary}`))
-    }
-    if (unopened.length > 0) {
-      lines.push(`Not yet opened: ${unopened.map((app) => app.name).join(", ")}.`)
-    } else if (known.length === 0) {
+    } else {
       lines.push("Nothing is on the screen.")
     }
     lines.push(`Notifications are ${notifications ? "on" : "off"}.`)
