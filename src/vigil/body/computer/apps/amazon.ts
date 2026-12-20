@@ -284,6 +284,10 @@ export const makeAmazonApp = (options: AmazonOptions): App => {
   const maxPending = options.maxPending ?? MAX_PENDING_ORDERS
   const maxActiveParts = options.maxActiveParts ?? MAX_ACTIVE_PARTS
   const newOrderId = options.newOrderId ?? defaultOrderId
+  // Attaching a part spans an async load. This synchronous reservation is
+  // taken in the same turn as the cap check, so a second activation that
+  // starts while the first is still loading already counts against the cap.
+  let attaching = 0
 
   const request: ToolDefinition = {
     name: "amazon.request",
@@ -341,13 +345,15 @@ export const makeAmazonApp = (options: AmazonOptions): App => {
         })
         if (problem !== null) return refuse(problem)
 
-        const decision = options.limits.check("amazon.request", context.at)
-        if (!decision.allowed) return refuse(decision.message)
-
         const pending = options.world.listOrders().filter(isPending).length
         if (pending >= maxPending) {
           return refuse(`The world already has ${pending} pending orders of mine; it will not take another yet.`)
         }
+
+        // Spend before filing: the decision and the spend are one step, so two
+        // interleaved requests can never both pass on the last allowance.
+        const decision = options.limits.consumeIfAllowed("amazon.request", context.at)
+        if (!decision.allowed) return refuse(decision.message)
 
         const draft = asRecord(input)?.draft
         const id = newOrderId()
@@ -367,7 +373,6 @@ export const makeAmazonApp = (options: AmazonOptions): App => {
               : "normal",
         }
         options.world.writeOrder(order)
-        options.limits.consume("amazon.request", context.at)
         return ok(`I filed order ${id}: ${name}. The world will answer on its own time.`)
       }),
   }
@@ -453,11 +458,14 @@ export const makeAmazonApp = (options: AmazonOptions): App => {
         const manifest = options.world.listInventory().find((candidate) => candidate.id === partId)
         if (manifest === undefined) return refuse(`No part ${partId} has been delivered to me.`)
         if (options.parts.get(partId)?.active === true) return refuse(`Part ${partId} is already active.`)
-        const active = options.parts.all().filter((record) => record.active).length
+        const active = options.parts.all().filter((record) => record.active).length + attaching
         if (active >= maxActiveParts) {
           return refuse(`My body holds at most ${maxActiveParts} active parts; something must be retired first.`)
         }
-        const outcome = yield* options.parts.activate(partId, context.at.wall)
+        attaching += 1
+        const outcome = yield* options.parts
+          .activate(partId, context.at.wall)
+          .pipe(Effect.ensuring(Effect.sync(() => (attaching -= 1))))
         return outcome.ok
           ? ok(`I attach ${manifest.name} (${partId}).`)
           : refuse(outcome.message)
