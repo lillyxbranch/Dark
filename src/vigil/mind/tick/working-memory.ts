@@ -3,7 +3,7 @@ import type { Effect } from "effect"
 import type { Computer } from "../../body/computer/computer"
 import { DRIVE_NAMES, type DriveLevels, type DriveName, type IdentityCard } from "../identity/card"
 import type { SelfVersion } from "../identity/self-model"
-import type { Attention } from "../limbic/attention"
+import { STAGNATION_BEATS, type Attention } from "../limbic/attention"
 import { feelDrive } from "../limbic/drives"
 import { lostTime, type Moment } from "../rhythm/moment"
 import type { MemoryPort } from "./ports"
@@ -16,7 +16,8 @@ export const MAX_RECALLS = 5
 export const MAX_INBOX = 20
 export const MAX_TENSIONS = 3
 export const MAX_MOOD_EPISODES = 5
-export const STAGNATION_BEATS = 4
+/** Where a focus starts to feel stale: Attention owns the threshold, the beat reports it. */
+export { STAGNATION_BEATS }
 
 /** Everything a tick wakes up already perceiving, gathered from the mind and the world. */
 export interface WorkingMemory {
@@ -174,7 +175,10 @@ const attentionLines = (attention: Attention | null, focusStreak: number): reado
         ? `${attention.focus.title} - ${attention.focus.summary}`
         : attention.focus.title,
     )
-    if (focusStreak >= STAGNATION_BEATS) {
+    // The streak counts the goal I carried into this tick; once attention moves
+    // elsewhere (fatigue or an interruption), it no longer describes what holds me.
+    const held = attention.carried === null || attention.focus.id === attention.carried.id
+    if (focusStreak >= STAGNATION_BEATS && held) {
       lines.push("I have been circling this for a while now.")
     }
   } else if (attention.interruption === null) {
