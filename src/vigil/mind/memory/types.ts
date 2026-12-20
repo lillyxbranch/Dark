@@ -94,6 +94,12 @@ export interface Link {
   readonly rel: string
 }
 
+/** Two notes a linking pass might connect: no link exists between them yet. */
+export interface NotePair {
+  readonly from: MemoryId
+  readonly to: MemoryId
+}
+
 /** An unresolved contradiction between two notes that are both still current. */
 export interface Contradiction {
   readonly from: Note
@@ -280,6 +286,13 @@ export interface Memory {
   readonly archiveNote: (id: MemoryId) => Note | null
   /** Notes currently in play: valid and not archived, oldest first. */
   readonly currentNotes: () => readonly Note[]
+  /** The newest current notes first, bounded - what a linking pass considers. */
+  readonly recentNotes: (limit: number) => readonly Note[]
+  /**
+   * Pairs of the newest current notes with no link between them yet - either
+   * direction, any relation - newest pair first.
+   */
+  readonly unlinkedNotePairs: (noteLimit: number) => readonly NotePair[]
   /** Active contradictions where both linked notes are still current and unarchived. */
   readonly contradictions: (limit?: number) => readonly Contradiction[]
   /** Most recent episodes, newest first. */

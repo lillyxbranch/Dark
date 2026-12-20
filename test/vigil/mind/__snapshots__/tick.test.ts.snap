@@ -1,7 +1,10 @@
 // Bun Snapshot v1, https://bun.sh/docs/test/snapshots
 
 exports[`tick: one recall, shared fairly prompt snapshot: what Vigil wakes to with two cues sharing one recall 1`] = `
-"## This moment
+"## Today
+No page for today yet.
+
+## This moment
 It is 2026-12-19. I have woken 5 times before. Some time passed while I was out.
 
 ## How I feel right now
