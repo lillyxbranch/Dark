@@ -5,7 +5,13 @@ import { makeCalculatorApp } from "../../vigil/body/computer/apps/calculator"
 import { makeChatApp, storedChatLog, type ChatLog } from "../../vigil/body/computer/apps/chat"
 import { makeNotesApp, storedNotes, type NotesStore } from "../../vigil/body/computer/apps/notes"
 import { makeComputer, type Computer, type ComputerState } from "../../vigil/body/computer/computer"
+import { defaultLimitRules, makeLimits, storedLimitCounters, type Limits } from "../../vigil/body/computer/limits"
+import type { PartsBody } from "../../vigil/body/parts/loader"
+import type { Memory } from "../../vigil/mind/memory/store/memory"
 import { readJsonState } from "../../shared/read"
+import type { EventLog } from "../logging/event-log"
+import { makeChatHub, type Bus, type ChatHub } from "../services/chat/bus"
+import { makeOrderStatusFeed, watchOrderStatus, type OrderStatusFeed } from "../services/orders/watcher"
 
 export const COMPUTER_STATE_KEY = "computer"
 
@@ -21,12 +27,6 @@ const readComputerState = (memory: Memory): Partial<ComputerState> | undefined =
       : {}),
   }
 }
-import { defaultLimitRules, makeLimits, storedLimitCounters, type Limits } from "../../vigil/body/computer/limits"
-import type { PartsBody } from "../../vigil/body/parts/loader"
-import type { EventLog } from "../logging/event-log"
-import type { Memory } from "../../vigil/mind/memory/store/memory"
-import { makeChatHub, type Bus, type ChatHub } from "../services/chat/bus"
-import { makeOrderStatusFeed, watchOrderStatus, type OrderStatusFeed } from "../services/orders/watcher"
 
 /**
  * The room's external world, assembled: one computer with its four apps, the
