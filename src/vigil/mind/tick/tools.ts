@@ -46,8 +46,8 @@ export const makeTickTools = (options: TickToolsOptions): Effect.Effect<TickTool
       })),
     ]
 
-    const record = (name: string, result: string): Effect.Effect<void> =>
-      Ref.update(actions, (prev) => [...prev, { name, result }])
+    const record = (name: string, input: unknown, result: string): Effect.Effect<void> =>
+      Ref.update(actions, (prev) => [...prev, { name, input, result }])
 
     const execute: ToolExecute = (call: ToolCall) =>
       Effect.gen(function* () {
@@ -63,7 +63,11 @@ export const makeTickTools = (options: TickToolsOptions): Effect.Effect<TickTool
         const extra = extras.find((tool) => tool.spec.name === call.name)
         if (extra !== undefined) {
           const outcome = yield* extra.execute(call)
-          yield* record(call.name, outcome.content ?? (outcome.output === undefined ? "Done." : JSON.stringify(outcome.output)))
+          yield* record(
+            call.name,
+            call.input,
+            outcome.content ?? (outcome.output === undefined ? "Done." : JSON.stringify(outcome.output)),
+          )
           return outcome
         }
         const computer = options.computer
@@ -86,7 +90,7 @@ export const makeTickTools = (options: TickToolsOptions): Effect.Effect<TickTool
                 : new TickError({ reason: "unknown-tool", message: error.message }),
             ),
           )
-        yield* record(call.name, outcome.content)
+        yield* record(call.name, call.input, outcome.content)
         return outcome
       })
 
