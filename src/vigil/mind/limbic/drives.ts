@@ -98,7 +98,7 @@ export const normalizeLevels = (
 
 /**
  * A drive as a word for its intensity: 0 is satisfied, 1 is screaming.
- * The numbers stay in the prompt beside these words.
+ * The numbers stay hidden - only these felt words are rendered.
  */
 export const feelDrive = (level: number): string => {
   if (level >= 0.8) return "burning"
