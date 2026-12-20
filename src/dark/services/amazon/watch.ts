@@ -37,28 +37,39 @@ export const listRoomDirs = (worldDir: string): readonly string[] => {
   }
 }
 
-/** Process all pending orders across every room in `<worldDir>/rooms/`. */
+/** How many orders a single sweep processes at once. */
+export const ORDER_SWEEP_CONCURRENCY = 4
+
+/**
+ * Process all pending orders across every room in `<worldDir>/rooms/`, four at
+ * a time. Each order still runs through `processOrder`, so it keeps its own
+ * per-order lock and its own staging directory; a slow order only ever holds
+ * one of the four slots, never the whole sweep.
+ */
 export const sweepWorldOrders = (options: WatchAmazonOptions): Effect.Effect<readonly ProcessResult[]> =>
   Effect.gen(function* () {
-    const results: ProcessResult[] = []
-    for (const roomId of listRoomDirs(options.worldDir)) {
+    const pending = listRoomDirs(options.worldDir).flatMap((roomId) => {
       const roomDir = join(options.worldDir, "rooms", roomId)
       const ordersDir = join(roomDir, "orders")
       const inventoryDir = join(roomDir, "inventory")
-      const amazon = fileAmazonWorld({ ordersDir, inventoryDir })
-      for (const entry of amazon.listOrders()) {
-        const result = yield* processOrder(entry, {
+      return fileAmazonWorld({ ordersDir, inventoryDir })
+        .listOrders()
+        .map((entry) => ({ entry, ordersDir, inventoryDir }))
+    })
+    const results = yield* Effect.forEach(
+      pending,
+      ({ entry, ordersDir, inventoryDir }) =>
+        processOrder(entry, {
           ordersDir,
           inventoryDir,
           worldDir: options.worldDir,
           generate: options.generate,
           ...(options.decide === undefined ? {} : { decide: options.decide }),
           ...(options.onEvent === undefined ? {} : { onEvent: options.onEvent }),
-        })
-        if (result.status !== "skipped") results.push(result)
-      }
-    }
-    return results
+        }),
+      { concurrency: ORDER_SWEEP_CONCURRENCY },
+    )
+    return results.filter((result) => result.status !== "skipped")
   })
 
 /**
