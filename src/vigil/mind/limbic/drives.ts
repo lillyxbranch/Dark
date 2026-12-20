@@ -159,6 +159,24 @@ export const FRUSTRATION = {
 } as const satisfies Record<string, Satisfaction>
 
 /**
+ * Gather weighted contributions into one drive record: every drive starts at
+ * zero, each contribution is added times its count, and the total is capped -
+ * no single turn can move a need past what the cap allows.
+ */
+const combine = (
+  cap: number,
+  gather: (add: (contribution: Satisfaction, times?: number) => void) => void,
+): Satisfaction => {
+  const total = {} as Record<DriveName, number>
+  for (const name of DRIVE_NAMES) total[name] = 0
+  gather((contribution, times = 1) => {
+    for (const name of DRIVE_NAMES) total[name] += (contribution[name] ?? 0) * times
+  })
+  for (const name of DRIVE_NAMES) total[name] = Math.min(total[name], cap)
+  return total
+}
+
+/**
  * What a tick's living took off my needs.
  *
  * The turn is always finished when this is asked, so survival and energy are
@@ -166,38 +184,22 @@ export const FRUSTRATION = {
  * that merely surfaced is not relief: only what is actually used will be
  * (see the recall work), so `recalled` is deliberately absent here.
  */
-export const satisfactionOf = (actions: TickActions): Satisfaction => {
-  const relief = {} as Record<DriveName, number>
-  for (const name of DRIVE_NAMES) relief[name] = 0
-  const add = (satisfaction: Satisfaction, times = 1): void => {
-    for (const name of DRIVE_NAMES) relief[name] += (satisfaction[name] ?? 0) * times
-  }
-
-  add(RELIEF.finishedTurn)
-  add(RELIEF.perceived, actions.perceived)
-  if (actions.focused) add(RELIEF.focused)
-  if (actions.journaled) add(RELIEF.journaled)
-  if (actions.noted) add(RELIEF.noted)
-
-  for (const name of DRIVE_NAMES) relief[name] = Math.min(relief[name], MAX_RELIEF_PER_TICK)
-  return relief
-}
+export const satisfactionOf = (actions: TickActions): Satisfaction =>
+  combine(MAX_RELIEF_PER_TICK, (add) => {
+    add(RELIEF.finishedTurn)
+    add(RELIEF.perceived, actions.perceived)
+    if (actions.focused) add(RELIEF.focused)
+    if (actions.journaled) add(RELIEF.journaled)
+    if (actions.noted) add(RELIEF.noted)
+  })
 
 /** What a tick's setbacks put an edge on, gathered from the same actions. */
-export const frustrationOf = (actions: TickActions): Satisfaction => {
-  const friction = {} as Record<DriveName, number>
-  for (const name of DRIVE_NAMES) friction[name] = 0
-  const add = (frustration: Satisfaction, times = 1): void => {
-    for (const name of DRIVE_NAMES) friction[name] += (frustration[name] ?? 0) * times
-  }
-
-  add(FRUSTRATION.refused, actions.refused)
-  add(FRUSTRATION.failedOrder, actions.failedOrders)
-  if (actions.stagnated) add(FRUSTRATION.stagnated)
-
-  for (const name of DRIVE_NAMES) friction[name] = Math.min(friction[name], MAX_FRUSTRATION_PER_TICK)
-  return friction
-}
+export const frustrationOf = (actions: TickActions): Satisfaction =>
+  combine(MAX_FRUSTRATION_PER_TICK, (add) => {
+    add(FRUSTRATION.refused, actions.refused)
+    add(FRUSTRATION.failedOrder, actions.failedOrders)
+    if (actions.stagnated) add(FRUSTRATION.stagnated)
+  })
 
 /**
  * How often ordinary life puts something in front of me in a minute - a

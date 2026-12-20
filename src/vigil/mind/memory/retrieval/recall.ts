@@ -12,7 +12,7 @@ import {
   rerankScore,
   retention,
   stabilityDays,
-  STABILITY_BASE_DAYS,
+  STABILITY_SQL,
   wallAgeInDays,
 } from "./ranking"
 import { STOPWORDS, wordsOf } from "../../../../shared/text"
@@ -86,8 +86,8 @@ const topMatches = (statement: Statement, query: readonly number[], limit: numbe
  * Retention is `exp(-age / stability)`, strictly decreasing, so the most faded
  * memory sorts by `age / stability` descending. `age_days` mirrors `ageOf`:
  * local beats when both ends carry one, wall-clock days otherwise. The
- * denominator mirrors `stabilityDays`, with its constants interpolated so they
- * cannot drift from ranking.ts.
+ * denominator is `STABILITY_SQL` - the very curve `stabilityDays` evaluates -
+ * so the scan can never rank by a model the rerank does not share.
  */
 const FADING_SQL = `
   SELECT type, id, text, importance, access_count, age_days, compressed, archived
@@ -116,7 +116,7 @@ const FADING_SQL = `
            0, n.archived_at IS NOT NULL
     FROM notes n WHERE n.valid_to IS NULL
   )
-  ORDER BY age_days / ((0.5 + importance) * ${STABILITY_BASE_DAYS} * (1 + MAX(0, access_count))) DESC,
+  ORDER BY age_days / ${STABILITY_SQL} DESC,
            importance DESC, type || ':' || id ASC
   LIMIT ?3
 `

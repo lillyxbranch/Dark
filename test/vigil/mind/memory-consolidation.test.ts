@@ -224,6 +224,24 @@ describe("memory: fading", () => {
     expect(memory.fadingMemories(1).map((entry) => entry.id)).toEqual([old.id])
   })
 
+  test("the scan ranks by the same retention it reports: use cannot make a memory fade faster", () => {
+    let now = at("2026-08-01T12:00:00.000Z")
+    const memory = makeMemory({ now: () => now })
+    const recalled = memory.writeEpisode({ summary: "often recalled", importance: 5 })
+    for (let count = 0; count < 10; count++) memory.touch(recalled.id)
+    now = at("2026-11-29T12:00:00.000Z")
+    const quiet = memory.writeEpisode({ summary: "never recalled", importance: 5 })
+    now = at("2026-12-19T12:00:00.000Z")
+
+    // The recalled memory is older, but use earns it slower fading: the
+    // retention curve says it is the less faded of the two, and the scan must
+    // order and limit by the retention it returns, not by a different curve.
+    const fading = memory.fadingMemories(10)
+    expect(fading.map((entry) => entry.id)).toEqual([recalled.id, quiet.id])
+    expect(fading[0]?.retention ?? 1).toBeLessThan(fading[1]?.retention ?? 0)
+    expect(memory.fadingMemories(1).map((entry) => entry.id)).toEqual([recalled.id])
+  })
+
   test("a touched memory stops fading; notes fade too and carry their archived state", () => {
     const now = at("2026-12-19T12:00:00.000Z")
     const memory = makeMemory({ now: () => now })

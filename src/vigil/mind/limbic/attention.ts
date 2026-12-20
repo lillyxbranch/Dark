@@ -311,11 +311,27 @@ export const attend = (input: AttendInput): Attention => {
   return { focus, carried, ranked, interruption }
 }
 
+/**
+ * An open loop filing just added, as the tick's projected view sees it before
+ * the store has opened it: a thread without an id, since no row exists yet.
+ * Reading `id` is always undefined - never a fabricated reference - and the
+ * commit finds the loop by title once it is real.
+ */
+export interface PendingThread {
+  readonly pending: true
+  readonly id?: undefined
+  readonly title: string
+  readonly summary: string
+}
+
+/** An open loop as the projected view sees it: one already stored, or one just added. */
+export type ProjectedThread = Thread | PendingThread
+
 export interface NextFocusInput {
   /** The goal this tick had in focus; an interrupted tick hands back what it carried. */
   readonly attended: Thread | null
-  /** The open loop chosen by autonomic filing, if any. */
-  readonly chosenFocus?: Thread | null
+  /** The open loop chosen by autonomic filing, if any: stored, or just added. */
+  readonly chosenFocus?: ProjectedThread | null
   /** The goals still open after the turn. */
   readonly goals: readonly Thread[]
   readonly drives: DriveLevels
@@ -324,9 +340,10 @@ export interface NextFocusInput {
 
 /**
  * What I carry into the next tick: what filing chose, else the goal I was
- * attending if it is still open, else the best remaining goal.
+ * attending if it is still open, else the best remaining goal. A just-added
+ * loop is carried provisionally until its commit gives it a real id.
  */
-export const nextFocus = (input: NextFocusInput): Thread | null => {
+export const nextFocus = (input: NextFocusInput): ProjectedThread | null => {
   if (input.chosenFocus !== undefined && input.chosenFocus !== null) return input.chosenFocus
   const stillOpen = input.goals.find((goal) => goal.id === input.attended?.id)
   return stillOpen ?? rankGoals(input.goals, input.drives, input.at)[0]?.thread ?? null

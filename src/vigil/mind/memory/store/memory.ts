@@ -268,11 +268,12 @@ export const makeMemory = (options: MemoryOptions = {}): Memory => {
     SELECT COALESCE(SUM(pgsize), 0) AS bytes FROM dbstat WHERE name LIKE 'episode_archive%'
   `)
 
-  const maintain = (before: string): MaintenanceReport => {
-    const at = now().toISOString()
-    // Finish the archive move for episodes compressed before it existed,
-    // bounded so one huge old room cannot stall the night.
-    const detailsArchived = db.transaction(() => {
+  /**
+   * Finish the archive move for episodes compressed before it existed,
+   * bounded so one huge old room cannot stall the night.
+   */
+  const archiveLegacyDetails = (at: string): number =>
+    db.transaction(() => {
       const rows = legacyCompressedDetail.all(LEGACY_ARCHIVE_LIMIT) as { id: number; detail: string }[]
       for (const row of rows) {
         archiveLegacyDetail.run(row.id, row.detail, at)
@@ -280,54 +281,81 @@ export const makeMemory = (options: MemoryOptions = {}): Memory => {
       }
       return rows.length
     })()
-    const inboxPruned = pruneInboxStmt.run(before).changes
-    const chatPruned = pruneChatStmt.run(before).changes
-    const embeddingsDropped =
-      dropEpisodeEmbeddings.run().changes + dropNoteEmbeddings.run().changes
 
-    // Deleted rows leave their words in the search index until its segments
-    // are merged: do that first, then fold the write-ahead log back into the
-    // file. A reader holding an old snapshot can make the checkpoint busy; the
-    // next pass will get it - nothing here is worth blocking a night over.
+  /** Forget what aged out of the retention window and shed what recall can no longer reach. */
+  const prune = (before: string): { inbox: number; chat: number; embeddings: number } => ({
+    inbox: pruneInboxStmt.run(before).changes,
+    chat: pruneChatStmt.run(before).changes,
+    embeddings: dropEpisodeEmbeddings.run().changes + dropNoteEmbeddings.run().changes,
+  })
+
+  /**
+   * Fold the search index's leftover segments and the write-ahead log back
+   * into the file. Deleted rows leave their words in the index until its
+   * segments are merged, so that comes first. A reader holding an old
+   * snapshot can make the checkpoint busy; the next pass will get it -
+   * nothing here is worth blocking a night over.
+   */
+  const foldIndex = (): void => {
     mergeFtsStmt.run()
     checkpointStmt.get()
+  }
+
+  /**
+   * Give free pages back: convert a file from before incremental auto-vacuum
+   * once, but only when there is something to reclaim, and otherwise vacuum
+   * incrementally. Returns whether the conversion compacted the file already.
+   */
+  const reclaimPages = (): boolean => {
     const free = (freelistStmt.get() as { freelist_count: number }).freelist_count
     const autoVacuum = (autoVacuumStmt.get() as { auto_vacuum: number }).auto_vacuum
-    let compacted = false
-    if (autoVacuum !== 2) {
-      // A file from before incremental auto-vacuum: convert it once, but only
-      // when there is something to reclaim.
-      if (free > 0) {
-        db.run("PRAGMA auto_vacuum = INCREMENTAL")
-        db.run("VACUUM")
-        compacted = true
-      }
-    } else {
+    if (autoVacuum === 2) {
       db.run(`PRAGMA incremental_vacuum(${VACUUM_PAGES})`)
+      return false
     }
+    if (free === 0) return false
+    db.run("PRAGMA auto_vacuum = INCREMENTAL")
+    db.run("VACUUM")
+    return true
+  }
 
-    // Incremental vacuum only returns whole free pages at the end of the file.
-    // When a hot row shrinks in place (detail moved out, embedding dropped) its
-    // page stays allocated, half empty, and nothing short of a compaction can
-    // give that space back. Do it once the waste is a real share of the file,
-    // never for a few scattered pages.
+  /**
+   * Incremental vacuum only returns whole free pages at the end of the file.
+   * When a hot row shrinks in place (detail moved out, embedding dropped) its
+   * page stays allocated, half empty, and nothing short of a compaction can
+   * give that space back. Do it once the waste is a real share of the file,
+   * never for a few scattered pages.
+   */
+  const compactIfWasteful = (alreadyCompacted: boolean): void => {
     const stats = hotStatsStmt.get() as { allocated: number; payload: number }
     const waste = stats.allocated - stats.payload
     const fileBytes =
       (pageCountStmt.get() as { page_count: number }).page_count *
       (pageSizeStmt.get() as { page_size: number }).page_size
-    if (!compacted && waste > Math.max(VACUUM_WASTE_MIN, fileBytes / VACUUM_WASTE_SHARE)) {
-      db.run("VACUUM")
-      checkpointStmt.get()
-    }
+    if (alreadyCompacted || waste <= Math.max(VACUUM_WASTE_MIN, fileBytes / VACUUM_WASTE_SHARE)) return
+    db.run("VACUUM")
+    checkpointStmt.get()
+  }
 
+  /** What the live tables and the cold archive occupy. */
+  const footprint = (): { hotBytes: number; archiveBytes: number } => ({
+    hotBytes: (hotBytesStmt.get() as { bytes: number }).bytes,
+    archiveBytes: (archiveBytesStmt.get() as { bytes: number }).bytes,
+  })
+
+  /** One housekeeping pass: forget, archive, fold, reclaim, then report. */
+  const maintain = (before: string): MaintenanceReport => {
+    const at = now().toISOString()
+    const detailsArchived = archiveLegacyDetails(at)
+    const pruned = prune(before)
+    foldIndex()
+    compactIfWasteful(reclaimPages())
     return {
-      inboxPruned,
-      chatPruned,
-      embeddingsDropped,
+      inboxPruned: pruned.inbox,
+      chatPruned: pruned.chat,
+      embeddingsDropped: pruned.embeddings,
       detailsArchived,
-      hotBytes: (hotBytesStmt.get() as { bytes: number }).bytes,
-      archiveBytes: (archiveBytesStmt.get() as { bytes: number }).bytes,
+      ...footprint(),
     }
   }
 

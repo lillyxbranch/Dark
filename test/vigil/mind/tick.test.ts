@@ -170,6 +170,42 @@ describe("tick: one bounded natural turn of Vigil's life", () => {
     expect(after.turns[0]?.prompt).not.toContain("## Still on my mind")
   })
 
+  test("a loop filing adds this turn is held by title, never carried as a fake id", async () => {
+    const mem = memory()
+    const outcome = await Effect.runPromise(
+      runTick(
+        {},
+        {
+          ...ports(scriptedModel({ text: "I should keep an eye on the door." }), mem),
+          filer: {
+            file: () =>
+              Effect.succeed({
+                episode: null,
+                linger: null,
+                openLoops: {
+                  add: [{ title: "watch the door", summary: "it keeps moving" }],
+                  complete: [],
+                  abandon: [],
+                },
+                focus: "watch the door",
+                usedRecalls: [],
+              }),
+          },
+        },
+      ),
+    )
+
+    // The just-added loop is provisional: nothing carries it as a stored id.
+    expect(outcome.commit.focus).toMatchObject({ pending: true, title: "watch the door" })
+    expect(outcome.focus).toMatchObject({ pending: true, title: "watch the door" })
+    expect(outcome.focus?.id).toBeUndefined()
+
+    const written = applyTickCommit(mem, outcome.commit)
+    expect(written.thread?.title).toBe("watch the door")
+    expect(written.thread?.id).toBe(mem.openLoops()[0]?.id)
+    expect(mem.openLoops().map((thread) => thread.title)).toEqual(["watch the door"])
+  })
+
   test("the filing remembers the input of what the turn did", async () => {
     const mem = memory()
     const computer = await Effect.runPromise(poweredComputer([makeNotesApp({ store: inMemoryNotes() })]))
