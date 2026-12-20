@@ -40,6 +40,7 @@ import type { SectionPart } from "../../vigil/mind/tick/working-memory"
 import type { EventLog } from "../logging/event-log"
 import type { Memory, Thread } from "../../vigil/mind/memory/store/memory"
 import { SAVANT_TICK_MAX_TOKENS } from "../../providers/subq/config"
+import type { ProviderCall } from "../../providers/subq/http"
 import { makeSavant, type Savant } from "../../providers/subq/savant"
 import { makeSnap } from "../../providers/subq/snap"
 import { sleepModelFrom } from "../../vigil/mind/sleep/model"
@@ -161,6 +162,12 @@ export const startLife = (options: LifeOptions): Effect.Effect<void, never, Scop
       boot: bootNumber,
     })
 
+    // Every model call is an event: which model, for what, on which attempt,
+    // how it went, how long it waited and what it spent. Never a prompt, a key
+    // or anything Vigil said or saw.
+    const observeProvider = (call: ProviderCall): void =>
+      log.emit({ type: "provider.call", source: "vigil", data: { ...call } })
+
     // The two SubQ clients behind the harness's ports: Savant thinks the
     // ticks, Snap makes the cheap judgments. Both get the room's own key,
     // a base cache key per Vigil - each role suffixes its own, so the turn's
@@ -172,8 +179,9 @@ export const startLife = (options: LifeOptions): Effect.Effect<void, never, Scop
         promptCacheKey: `vigil:${options.roomId}`,
         maxTokens: SAVANT_TICK_MAX_TOKENS,
         metadata,
+        onProviderCall: observeProvider,
       })
-    const decide = options.decide ?? makeSnap({ metadata })
+    const decide = options.decide ?? makeSnap({ metadata, onProviderCall: observeProvider })
 
     // The subconscious: Snap judges what deserves attention, and the
     // deterministic heuristic takes over whenever Snap cannot answer.

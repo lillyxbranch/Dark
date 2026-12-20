@@ -1,4 +1,4 @@
-import { Deferred, Effect, Result } from "effect"
+import { Clock, Deferred, Effect, Result } from "effect"
 import type {
   Model,
   ModelTurn,
@@ -15,11 +15,13 @@ import {
   CONNECT_TIMEOUT_MS,
   metadataOf,
   parseRetryAfter,
+  providerCall,
   SubqError,
   timeoutError,
   usageFrom,
   withDeadline,
   withRetry,
+  type ProviderCallObserver,
   type RequestMetadata,
   type RetryOptions,
 } from "./http"
@@ -114,6 +116,8 @@ export interface SavantOptions extends RetryOptions {
   readonly metadata?: RequestMetadata
   /** How long an SSE stream may sit silent between chunks. Defaults to 30 s. */
   readonly streamIdleTimeoutMs?: number
+  /** Where each attempt is reported: the room or world event log. */
+  readonly onProviderCall?: ProviderCallObserver
 }
 
 /** How long an SSE stream may sit silent between chunks before it is aborted. */
@@ -491,10 +495,12 @@ export const makeSavant = (options: SavantOptions = {}): Savant => {
       readonly cacheKey?: string
     },
     totalTimeoutMs: number,
+    role: "turn" | "generate",
   ): Effect.Effect<Reply, SubqError> =>
     withRetry(
       Effect.gen(function* () {
         const metadata = options.metadata === undefined ? {} : metadataOf(options.metadata())
+        const started = yield* Clock.currentTimeMillis
         const response = yield* post({
           model,
           messages,
@@ -519,13 +525,52 @@ export const makeSavant = (options: SavantOptions = {}): Savant => {
           ...(shape.cacheKey === undefined ? {} : { prompt_cache_key: shape.cacheKey }),
           ...(Object.keys(metadata).length === 0 ? {} : { metadata }),
         })
+        // Headers are the response's first bytes: the wait for them is TTFB.
+        const ttfbMs = (yield* Clock.currentTimeMillis) - started
         const streaming = (response.headers.get("content-type") ?? "").includes("text/event-stream")
-        if (streaming) return yield* readStream(response, emptyReply(), idleTimeoutMs)
+        if (streaming) {
+          const reply = yield* readStream(response, emptyReply(), idleTimeoutMs)
+          return { reply, status: response.status, ttfbMs }
+        }
         const raw = yield* readJson(response)
-        return replyFromMessage(raw)
+        return { reply: replyFromMessage(raw), status: response.status, ttfbMs }
       }),
       options,
+      (attempt) => {
+        const observe = options.onProviderCall
+        if (observe === undefined) return
+        if (Result.isSuccess(attempt.outcome)) {
+          const { reply, status, ttfbMs } = attempt.outcome.success
+          observe(
+            providerCall({
+              model,
+              role,
+              attempt: attempt.attempt,
+              status,
+              code: "ok",
+              ttfbMs,
+              totalMs: attempt.totalMs,
+              ...(reply.usage === undefined ? {} : { usage: reply.usage }),
+            }),
+          )
+          return
+        }
+        const error = attempt.outcome.failure
+        // A failed attempt has no finished first byte: report how long it waited.
+        observe(
+          providerCall({
+            model,
+            role,
+            attempt: attempt.attempt,
+            status: error.status,
+            code: error.code,
+            ttfbMs: attempt.totalMs,
+            totalMs: attempt.totalMs,
+          }),
+        )
+      },
     ).pipe(
+      Effect.map((finished) => finished.reply),
       Effect.timeout(totalTimeoutMs),
       Effect.catchTag("TimeoutError", () =>
         Effect.fail(timeoutError("The SubQ call ran past its total deadline.", false)),
@@ -562,6 +607,7 @@ export const makeSavant = (options: SavantOptions = {}): Savant => {
               ...(input.reasoningEffort === undefined ? {} : { effort: input.reasoningEffort }),
             },
             TURN_TIMEOUT_MS,
+            "turn",
           ),
         )
 
@@ -682,6 +728,7 @@ export const makeSavant = (options: SavantOptions = {}): Savant => {
           ...(options.maxTokens === undefined ? {} : { maxTokens: options.maxTokens }),
         },
         GENERATE_TIMEOUT_MS,
+        "generate",
       )
       return reply.content ?? ""
     })

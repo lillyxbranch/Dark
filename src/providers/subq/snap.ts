@@ -1,14 +1,17 @@
-import { Effect } from "effect"
+import { Clock, Effect, Result } from "effect"
 import type { Decide, DecisionAnswer, DecisionQuestion } from "../../vigil/mind/subconscious"
 import { asNumber, asRecord, asText, parseJson } from "../../shared/read"
 import {
   CONNECT_TIMEOUT_MS,
   metadataOf,
   parseRetryAfter,
+  providerCall,
   SubqError,
   timeoutError,
+  usageFrom,
   withDeadline,
   withRetry,
+  type ProviderCallObserver,
   type RequestMetadata,
   type RetryOptions,
 } from "./http"
@@ -127,6 +130,8 @@ export interface SnapOptions extends RetryOptions {
   readonly fetch?: typeof fetch
   /** A few tracing facts (room, tick, boot) attached to every request. */
   readonly metadata?: RequestMetadata
+  /** Where each attempt is reported: the room or world event log. */
+  readonly onProviderCall?: ProviderCallObserver
 }
 
 const describe = (cause: unknown): string => (cause instanceof Error ? cause.message : String(cause))
@@ -172,6 +177,7 @@ export const makeSnap = (options: SnapOptions = {}): Decide => {
         for (const question of request.questions) questions[question.name] = snapQuestion(question)
         const metadata = options.metadata === undefined ? {} : metadataOf(options.metadata())
 
+        const started = yield* Clock.currentTimeMillis
         const response = yield* withDeadline(
           Effect.tryPromise({
             try: (signal) =>
@@ -191,6 +197,8 @@ export const makeSnap = (options: SnapOptions = {}): Decide => {
           connectTimeoutMs,
           () => timeoutError("SubQ did not start answering in time.", true),
         )
+        // Headers are the response's first bytes: the wait for them is TTFB.
+        const ttfbMs = (yield* Clock.currentTimeMillis) - started
 
         if (!response.ok) {
           const text = yield* Effect.tryPromise({
@@ -207,10 +215,50 @@ export const makeSnap = (options: SnapOptions = {}): Decide => {
             new SubqError({ status: response.status, code: "unreadable_body", message: describe(cause) }),
         })
         const answers = asRecord(asRecord(raw)?.answers) ?? {}
-        return request.questions.map((question) => snapAnswer(question.name, answers[question.name]))
+        const usage = usageFrom(asRecord(raw)?.usage)
+        return {
+          answers: request.questions.map((question) => snapAnswer(question.name, answers[question.name])),
+          status: response.status,
+          ttfbMs,
+          ...(usage === undefined ? {} : { usage }),
+        }
       }),
       options,
+      (attempt) => {
+        const observe = options.onProviderCall
+        if (observe === undefined) return
+        if (Result.isSuccess(attempt.outcome)) {
+          const { status, ttfbMs, usage } = attempt.outcome.success
+          observe(
+            providerCall({
+              model,
+              role: "snap",
+              attempt: attempt.attempt,
+              status,
+              code: "ok",
+              ttfbMs,
+              totalMs: attempt.totalMs,
+              ...(usage === undefined ? {} : { usage }),
+            }),
+          )
+          return
+        }
+        const error = attempt.outcome.failure
+        // A failed attempt has no finished first byte: report how long it waited.
+        observe(
+          providerCall({
+            model,
+            role: "snap",
+            attempt: attempt.attempt,
+            status: error.status,
+            code: error.code,
+            ttfbMs: attempt.totalMs,
+            totalMs: attempt.totalMs,
+          }),
+        )
+      },
     ).pipe(
+      Effect.map((finished) => finished.answers),
       Effect.timeout(SNAP_TIMEOUT_MS),
       Effect.catchTag("TimeoutError", () =>
         Effect.fail(timeoutError("The SubQ call ran past its total deadline.", false)),

@@ -2,6 +2,7 @@ import { BunRuntime } from "@effect/platform-bun"
 import { Cause, Effect, Exit, Runtime, Scope } from "effect"
 import { mkdirSync } from "node:fs"
 import { join, resolve } from "node:path"
+import type { ProviderCall } from "../../providers/subq/http"
 import { makeSavant } from "../../providers/subq/savant"
 import { makeSnap } from "../../providers/subq/snap"
 import { DEFAULT_ROOM_ID, defaultDataDir, type DarkOptions } from "../cli/options"
@@ -83,8 +84,10 @@ export const darkMain = (options: DarkOptions, runtime: DarkRuntime = {}) =>
           jsonl: fileSink(worldLogPath),
           tail: prefixedSink("amazon", stderrSink),
         })
-        const savant = makeSavant({ metadata: () => ({ role: "amazon" }) })
-        const snap = makeSnap({ metadata: () => ({ role: "amazon" }) })
+        const observeProvider = (call: ProviderCall): void =>
+          amazonLog.emit({ type: "provider.call", source: "world", data: { ...call } })
+        const savant = makeSavant({ metadata: () => ({ role: "amazon" }), onProviderCall: observeProvider })
+        const snap = makeSnap({ metadata: () => ({ role: "amazon" }), onProviderCall: observeProvider })
 
         yield* Effect.sync(() =>
           amazonLog.emit({ type: "amazon.ready", source: "world", data: { world: worldDir, once: options.once } }),
