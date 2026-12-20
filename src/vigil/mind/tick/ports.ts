@@ -89,6 +89,8 @@ export interface TickTool {
 /** One external action Vigil took during a turn, recorded for autonomic filing. */
 export interface TurnAction {
   readonly name: string
+  /** The arguments the call was made with, as the model sent them. */
+  readonly input: unknown
   readonly result: string
 }
 

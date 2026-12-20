@@ -9,7 +9,7 @@ import { makeEventLog } from "../logging/event-log"
 import { fileSink, prefixedSink, stderrSink } from "../logging/sinks"
 import { prepareRoom } from "../rooms/layout"
 import { listRoomDirs, watchAmazon } from "../services/amazon/watch"
-import { makeLoopbackBus } from "../services/chat/bus"
+import { makeChatHub } from "../services/chat/bus"
 import { roomMain } from "./room"
 
 const cleanInterruptTeardown: Runtime.Teardown = (exit, onExit) => {
@@ -28,7 +28,7 @@ export const resolveBootRooms = (options: DarkOptions, worldDir: string): readon
 /**
  * Boot the Dark world:
  * - Opens `<world>/logs/dark.jsonl` and emits `dark.boot` / `dark.shutdown`.
- * - Creates the shared live ChatBus for all rooms in this world.
+ * - Creates the shared live ChatHub for all rooms in this world.
  * - Starts the Amazon fulfillment service fiber (unless `--no-amazon`).
  * - Boots each Vigil room fiber concurrently under `<world>/rooms/<id>/`.
  */
@@ -89,7 +89,14 @@ export const darkMain = (options: DarkOptions) =>
       }
 
       if (roomIds.length > 0) {
-        const bus = yield* makeLoopbackBus()
+        const hub = yield* makeChatHub({
+          onDrop: ({ to, message }) =>
+            worldLog.emit({
+              type: "chat.drop",
+              source: "world",
+              data: { to, from: message.from, text: message.text },
+            }),
+        })
         const multiRoom = roomIds.length > 1
         for (const roomId of roomIds) {
           const dataDir =
@@ -107,7 +114,7 @@ export const darkMain = (options: DarkOptions) =>
           )
           yield* Effect.forkScoped(
             roomMain(layout, options.notes, {
-              bus,
+              hub,
               tail: prefixedSink(roomId, stderrSink),
               ...(multiRoom ? { chatName: roomId } : {}),
             }),

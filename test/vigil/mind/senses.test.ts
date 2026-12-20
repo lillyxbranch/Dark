@@ -9,7 +9,7 @@ import {
   type Sense,
 } from "../../../src/vigil/mind/perception/senses"
 import { availabilityOf, makeComputer } from "../../../src/vigil/body/computer/computer"
-import { makeLoopbackBus } from "../../../src/dark/services/chat/bus"
+import { makeChatHub } from "../../../src/dark/services/chat/bus"
 import { makeOrderStatusFeed } from "../../../src/dark/services/orders/watcher"
 import { makeChatApp } from "../../../src/vigil/body/computer/apps/chat"
 import { makeLimits } from "../../../src/vigil/body/computer/limits"
@@ -29,11 +29,13 @@ describe("senses: what reaches my inbox", () => {
       Effect.scoped(
         Effect.gen(function* () {
           const computer = yield* poweredComputer([stubApp("chat")])
-          const bus = yield* makeLoopbackBus()
+          const hub = yield* makeChatHub()
+          const vigil = yield* hub.join("Vigil")
+          const nova = yield* hub.join("Nova")
           const inbox = yield* makeInbox<PerceivedInput>()
-          yield* startSenses([chatSense(bus.incoming, availabilityOf(computer))], inbox)
+          yield* startSenses([chatSense(vigil.incoming, availabilityOf(computer))], inbox)
 
-          yield* bus.send(MESSAGE)
+          yield* nova.send(MESSAGE.text)
           return yield* nextInput(inbox)
         }),
       ),
@@ -47,10 +49,12 @@ describe("senses: what reaches my inbox", () => {
       Effect.scoped(
         Effect.gen(function* () {
           const computer = yield* poweredComputer([stubApp("chat")])
-          const bus = yield* makeLoopbackBus()
-          const chat = makeChatApp({ bus, from: "Vigil", limits: makeLimits({}) })
+          const hub = yield* makeChatHub()
+          const vigil = yield* hub.join("Vigil")
+          const nova = yield* hub.join("Nova")
+          const chat = makeChatApp({ bus: vigil, from: "Vigil", limits: makeLimits({}) })
           const inbox = yield* makeInbox<PerceivedInput>()
-          yield* startSenses([chatSense(bus.incoming, availabilityOf(computer))], inbox)
+          yield* startSenses([chatSense(nova.incoming, availabilityOf(computer))], inbox)
 
           const send = chat.tools.find((tool) => tool.name === "chat.send")
           if (send === undefined) throw new Error("chat.send is missing")
@@ -77,6 +81,32 @@ describe("senses: what reaches my inbox", () => {
     expect(whileOff).toEqual([])
     expect(whileUnopened).toEqual([])
     expect(whenOpened).toHaveLength(1)
+  })
+
+  test("a room whose chat app is off hears nothing and steals nothing from another room", async () => {
+    const result = await run(
+      Effect.scoped(
+        Effect.gen(function* () {
+          const hub = yield* makeChatHub()
+          const quiet = yield* hub.join("Quiet")
+          const awake = yield* hub.join("Awake")
+          const nova = yield* hub.join("Nova")
+          const offComputer = makeComputer({ apps: [stubApp("chat")] })
+          const onComputer = yield* poweredComputer([stubApp("chat")])
+          const quietInbox = yield* makeInbox<PerceivedInput>()
+          const awakeInbox = yield* makeInbox<PerceivedInput>()
+          yield* startSenses([chatSense(quiet.incoming, availabilityOf(offComputer))], quietInbox)
+          yield* startSenses([chatSense(awake.incoming, availabilityOf(onComputer))], awakeInbox)
+
+          yield* nova.send("hello")
+          const heard = yield* nextInput(awakeInbox)
+          return { heard, quietSize: yield* quietInbox.size() }
+        }),
+      ),
+    )
+
+    expect(result.heard).toEqual({ sense: "chat", text: "Nova: hello" })
+    expect(result.quietSize).toBe(0)
   })
 
   test("order-status changes are delivered only when notifications are enabled", async () => {
@@ -106,13 +136,15 @@ describe("senses: what reaches my inbox", () => {
       Effect.scoped(
         Effect.gen(function* () {
           const computer = yield* poweredComputer([stubApp("chat")])
-          const bus = yield* makeLoopbackBus()
+          const hub = yield* makeChatHub()
+          const vigil = yield* hub.join("Vigil")
+          const nova = yield* hub.join("Nova")
           const inbox = yield* makeInbox<PerceivedInput>()
-          yield* startSenses([chatSense(bus.incoming, availabilityOf(computer))], inbox)
+          yield* startSenses([chatSense(vigil.incoming, availabilityOf(computer))], inbox)
 
-          yield* bus.send({ from: "Nova", text: "one" })
-          yield* bus.send({ from: "Nova", text: "two" })
-          yield* bus.send({ from: "Nova", text: "three" })
+          yield* nova.send("one")
+          yield* nova.send("two")
+          yield* nova.send("three")
           // Draining waits for the sense, so the order is the order of arrival.
           return yield* waitFor(Effect.map(inbox.size(), (size) => size === 3)).pipe(Effect.andThen(inbox.drain()))
         }),
@@ -168,21 +200,23 @@ describe("senses: salience before interruption", () => {
       Effect.scoped(
         Effect.gen(function* () {
           const computer = yield* poweredComputer([stubApp("chat")])
-          const bus = yield* makeLoopbackBus()
+          const hub = yield* makeChatHub()
+          const vigil = yield* hub.join("Vigil")
+          const nova = yield* hub.join("Nova")
           const inbox = yield* makeInbox<PerceivedInput>()
           const judged: string[] = []
-          yield* startSenses([chatSense(bus.incoming, availabilityOf(computer))], inbox, scriptedJudge(judged))
+          yield* startSenses([chatSense(vigil.incoming, availabilityOf(computer))], inbox, scriptedJudge(judged))
 
           const woke = yield* Ref.make(false)
           const waiting = yield* inbox
             .awaitInput()
             .pipe(Effect.andThen(Ref.set(woke, true)), Effect.forkChild)
 
-          yield* bus.send({ from: "Nova", text: "the lamp is here" })
+          yield* nova.send("the lamp is here")
           yield* waitFor(Effect.map(inbox.size(), (size) => size === 1))
           const afterQuiet = yield* Ref.get(woke)
 
-          yield* bus.send({ from: "Nova", text: "help!" })
+          yield* nova.send("help!")
           yield* Fiber.join(waiting)
           return { judged, afterQuiet, afterSalient: yield* Ref.get(woke), kept: yield* inbox.drain() }
         }),
@@ -200,13 +234,15 @@ describe("senses: salience before interruption", () => {
       Effect.scoped(
         Effect.gen(function* () {
           const computer = yield* poweredComputer([stubApp("chat")])
-          const bus = yield* makeLoopbackBus()
+          const hub = yield* makeChatHub()
+          const vigil = yield* hub.join("Vigil")
+          const nova = yield* hub.join("Nova")
           const inbox = yield* makeInbox<PerceivedInput>()
-          yield* startSenses([chatSense(bus.incoming, availabilityOf(computer))], inbox, {
+          yield* startSenses([chatSense(vigil.incoming, availabilityOf(computer))], inbox, {
             judgeInput: () => Effect.die(new Error("snap exploded")),
           })
 
-          yield* bus.send({ from: "Nova", text: "are you there?" })
+          yield* nova.send("are you there?")
           return yield* waitFor(Effect.map(inbox.size(), (size) => size === 1)).pipe(
             Effect.andThen(inbox.drain()),
             Effect.map((inputs) => inputs[0]),
