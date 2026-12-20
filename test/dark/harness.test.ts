@@ -165,3 +165,69 @@ test(
   },
   { timeout: 120_000 },
 )
+
+test(
+  "a restart's lost time is announced on the first tick and not repeated on the next",
+  async () => {
+    const jsonl = memorySink()
+    const log = makeEventLog({ jsonl, tail: memorySink() })
+    const memory = makeMemory({ now: () => NOW })
+    const world = mkdtempSync(join(tmpdir(), "dark-harness-"))
+    const cron: Cron = { schedule: () => ({ stop: () => {} }) }
+    const model = scriptedModel({ text: "I am back." })
+    const savant: Savant = {
+      ...model,
+      generate: () =>
+        Effect.succeed(
+          JSON.stringify({
+            episode: "I am back.",
+            linger: null,
+            openLoops: { add: [], complete: [], abandon: [] },
+            focus: null,
+          }),
+        ),
+    }
+    // Ten minutes down: ten world beats passed unlived, none announced yet.
+    memory.saveLife({
+      bornAt: new Date(Date.now() - 60 * 60_000).toISOString(),
+      worldBeats: 100,
+      livedTicks: 90,
+      boots: 1,
+      lastSeenAt: new Date(Date.now() - 10 * 60_000).toISOString(),
+    })
+
+    try {
+      await Effect.runPromise(
+        Effect.gen(function* () {
+          const scope = yield* Scope.make()
+          yield* startLife({
+            log,
+            memory,
+            roomId: "room-test",
+            worldDir: world,
+            model: savant,
+            decide: () => Effect.succeed([]),
+            cron,
+            // The floor, so the second beat comes right after the first.
+            breath: { baseMs: 1, floorMs: 1, ceilingMs: 1 },
+          }).pipe(Scope.provide(scope))
+
+          const deadline = Date.now() + 60_000
+          const lived = () => (jsonl.text().match(/"type":"vigil.tick"/g) ?? []).length
+          while (lived() < 2) {
+            if (Date.now() > deadline) throw new Error(`the room never lived twice:\n${jsonl.text()}`)
+            yield* Effect.sleep("10 millis")
+          }
+          yield* Scope.close(scope, Exit.void)
+        }),
+      )
+    } finally {
+      rmSync(world, { recursive: true, force: true })
+    }
+
+    // The gap is news once: spoken on the first beat back, quiet on the next.
+    expect(model.turns[0]?.prompt).toContain("Some time passed while I was out.")
+    expect(model.turns[1]?.prompt).not.toContain("Some time passed while I was out.")
+  },
+  { timeout: 120_000 },
+)

@@ -5,7 +5,7 @@ import { DRIVE_NAMES, type DriveLevels, type DriveName, type IdentityCard } from
 import type { SelfVersion } from "../identity/self-model"
 import { STAGNATION_BEATS, type Attention } from "../limbic/attention"
 import { feelDrive } from "../limbic/drives"
-import { lostTime, type Moment } from "../rhythm/moment"
+import type { Moment } from "../rhythm/moment"
 import type { MemoryPort } from "./ports"
 import { perceptionText, renderPerceptions, type Perception } from "../perception/senses"
 import { LINGER_NOTE_SUBJECT } from "./tools"
@@ -212,7 +212,6 @@ export const renderStableContext = (working: WorkingMemory): string => {
  */
 export const renderVolatileMoment = (working: WorkingMemory): string => {
   const { moment } = working
-  const lost = lostTime(moment)
   const openLoops =
     working.threads.length === 0
       ? ["Nothing in particular."]
@@ -226,7 +225,8 @@ export const renderVolatileMoment = (working: WorkingMemory): string => {
       : moment.livedTicks === 1
         ? "I have woken once before."
         : `I have woken ${moment.livedTicks} times before.`
-  const gapPhrase = lost > 0 ? " Some time passed while I was out." : ""
+  // Only lost time that is news is spoken: the total gap stays quiet once announced.
+  const gapPhrase = moment.lostDelta > 0 ? " Some time passed while I was out." : ""
 
   const lines: string[] = [
     ...(working.computer === undefined ? [] : [working.computer, ""]),
