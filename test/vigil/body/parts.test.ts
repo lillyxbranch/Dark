@@ -21,6 +21,7 @@ import {
   type LoadedPart,
 } from "../../../src/vigil/body/parts/loader"
 import { makeMemory } from "../../../src/vigil/mind/memory/store/memory"
+import { ADVERSARIAL_PART_SOURCES, VALID_PART_CORPUS } from "./parts-corpus"
 
 const AT = "2026-12-19T12:00:00.000Z"
 const dirs: string[] = []
@@ -112,6 +113,43 @@ describe("parts: single-file sandbox & resource limits", () => {
     const f3 = await Effect.runPromise(guarded.tools[0]!.handler({}, ctx))
     expect(f3.content).toBe("flaky stopped working and was disconnected.")
     expect(quarantined).toBe(1)
+  })
+})
+
+describe("parts: the AST sandbox", () => {
+  test("every adversarial vector is refused for the right reason", () => {
+    for (const vector of ADVERSARIAL_PART_SOURCES) {
+      const check = checkPartSource(vector.source)
+      expect(`${vector.name}: ${check.ok ? "accepted" : "refused"}`).toBe(`${vector.name}: refused`)
+      expect(`${vector.name}: ${check.reason}`).toContain(vector.reason)
+    }
+  })
+
+  test("member access to the prototype machinery is refused, computed or not", () => {
+    for (const source of [
+      `export const x = ({}).constructor`,
+      `export const x = ({} as Record<string, unknown>)["constructor"]`,
+      'export const x = ({} as Record<string, unknown>)[`constructor`]',
+      `export const x = ({}).__proto__`,
+      `export const x = ({} as Record<string, unknown>)["__proto__"]`,
+      `export const x = ({}).prototype`,
+    ]) {
+      expect(checkPartSource(source).ok).toBe(false)
+    }
+  })
+
+  test("new is refused in any form", () => {
+    expect(checkPartSource(`export const d = new Date()`).ok).toBe(false)
+    expect(checkPartSource(`export const m = new Map()`).ok).toBe(false)
+  })
+
+  test("valid parts of every kind pass, and the corpus keeps covering every kind", () => {
+    for (const fixture of VALID_PART_CORPUS) {
+      const check = checkPartSource(fixture.source)
+      expect(`${fixture.name}: ${check.ok ? "accepted" : check.reason}`).toBe(`${fixture.name}: accepted`)
+    }
+    const kinds = [...new Set(VALID_PART_CORPUS.map((fixture) => fixture.kind))].sort()
+    expect(kinds).toEqual(["actuator", "prompt-section", "sense"])
   })
 })
 
