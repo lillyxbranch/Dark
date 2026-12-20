@@ -1,5 +1,6 @@
 import type { Database, Statement } from "bun:sqlite"
 import { cosineSimilarity, decodeEmbedding } from "./embedding"
+import { recallPool } from "./pool"
 import {
   ageInDays,
   importanceFactor,
@@ -136,35 +137,45 @@ export const makeRecallStore = (deps: RecallStoreDeps) => {
     return [...candidates.values()]
   }
 
+  /** Rerank what the retrieval methods found and keep the k most felt. */
+  const rank = (candidates: readonly Candidate[], k: number): readonly RecallHit[] => {
+    if (k <= 0) return []
+    const maxFused = Math.max(...candidates.map((candidate) => candidate.fused), 0)
+    const at = now()
+    const beat = beatNow()
+    return candidates
+      .map((candidate) => {
+        const age = ageOf(candidate.lastAccess, candidate.lastAccessBeat, at, beat)
+        return {
+          candidate,
+          score: rerankScore({
+            recency: recency(age),
+            importance: candidate.importance01,
+            relevance: maxFused === 0 ? 0 : candidate.fused / maxFused,
+            retention: retention(age, stabilityDays(candidate.importance01, candidate.accessCount)),
+          }),
+        }
+      })
+      .sort((a, b) => b.score - a.score || b.candidate.id.localeCompare(a.candidate.id))
+      .slice(0, k)
+      .map(({ candidate, score }) => ({
+        id: candidate.id,
+        type: candidate.type,
+        text: candidate.text,
+        score,
+      }))
+  }
+
   return {
-    recall: (query: string, k: number): readonly RecallHit[] => {
-      if (k <= 0) return []
-      const candidates = gatherCandidates(query)
-      const maxFused = Math.max(...candidates.map((candidate) => candidate.fused), 0)
-      const at = now()
-      const beat = beatNow()
-      return candidates
-        .map((candidate) => {
-          const age = ageOf(candidate.lastAccess, candidate.lastAccessBeat, at, beat)
-          return {
-            candidate,
-            score: rerankScore({
-              recency: recency(age),
-              importance: candidate.importance01,
-              relevance: maxFused === 0 ? 0 : candidate.fused / maxFused,
-              retention: retention(age, stabilityDays(candidate.importance01, candidate.accessCount)),
-            }),
-          }
-        })
-        .sort((a, b) => b.score - a.score || b.candidate.id.localeCompare(a.candidate.id))
-        .slice(0, k)
-        .map(({ candidate, score }) => ({
-          id: candidate.id,
-          type: candidate.type,
-          text: candidate.text,
-          score,
-        }))
-    },
+    /**
+     * Recall against one query, or against many cues at once: each cue is
+     * searched on its own and the hits are shared fairly, round-robin, so one
+     * cue cannot crowd the others out.
+     */
+    recall: (query: string | readonly string[], k: number): readonly RecallHit[] =>
+      typeof query === "string"
+        ? rank(gatherCandidates(query), k)
+        : recallPool(query, k, k, (cue, perCue) => rank(gatherCandidates(cue), perCue)),
 
     fadingMemories: (limit: number): readonly FadingMemory[] => {
       if (limit <= 0) return []

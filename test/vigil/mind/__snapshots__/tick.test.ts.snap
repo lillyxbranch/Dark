@@ -1,0 +1,27 @@
+// Bun Snapshot v1, https://bun.sh/docs/test/snapshots
+
+exports[`tick: one recall, shared fairly prompt snapshot: what Vigil wakes to with two cues sharing one recall 1`] = `
+"## This moment
+It is 2026-12-19. I have woken 5 times before. Some time passed while I was out.
+
+## How I feel right now
+survival feels stirring; energy feels settled; curiosity feels aching; coherence feels stirring; social feels quiet.
+What pulls at me most: curiosity.
+Lately things have felt steady.
+
+## What I am attending to
+Nothing yet.
+
+## On my mind
+Nothing in particular.
+
+## What comes to mind
+- the lamp flickered
+- the ocean roared
+
+## In front of me
+- lamp
+- ocean
+
+You wake."
+`;

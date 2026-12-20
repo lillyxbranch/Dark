@@ -209,6 +209,178 @@ describe("tick: one bounded natural turn of Vigil's life", () => {
   })
 })
 
+describe("tick: one recall, shared fairly", () => {
+  test("two inputs with disjoint memories both appear in working memory", async () => {
+    const mem = memory()
+    mem.writeEpisode({ summary: "the lamp flickered", ts: "2026-12-19T10:00:00.000Z" })
+    mem.writeEpisode({ summary: "the ocean roared", ts: "2026-12-19T10:00:00.000Z" })
+    const model = scriptedModel({ text: "Heard both." })
+
+    await Effect.runPromise(
+      runTick(
+        {
+          inbox: [
+            { source: "operator", text: "lamp" },
+            { source: "operator", text: "ocean" },
+          ],
+        },
+        ports(model, mem),
+      ),
+    )
+
+    const prompt = model.turns[0]?.prompt ?? ""
+    expect(prompt).toContain("the lamp flickered")
+    expect(prompt).toContain("the ocean roared")
+  })
+
+  test("prompt snapshot: what Vigil wakes to with two cues sharing one recall", async () => {
+    const mem = memory()
+    mem.writeEpisode({ summary: "the lamp flickered", ts: "2026-12-19T10:00:00.000Z" })
+    mem.writeEpisode({ summary: "the ocean roared", ts: "2026-12-19T10:00:00.000Z" })
+    const model = scriptedModel({ text: "Heard both." })
+
+    await Effect.runPromise(
+      runTick(
+        {
+          inbox: [
+            { source: "operator", text: "lamp" },
+            { source: "operator", text: "ocean" },
+          ],
+        },
+        ports(model, mem),
+      ),
+    )
+
+    expect(model.turns[0]?.prompt).toMatchSnapshot()
+  })
+
+  test("memory is recalled once per tick, however many cues it hears", async () => {
+    const mem = memory()
+    const calls: (string | readonly string[])[] = []
+    const spied = {
+      ...mem,
+      recall: (query: string | readonly string[], k: number) => {
+        calls.push(query)
+        return mem.recall(query, k)
+      },
+    }
+
+    await Effect.runPromise(
+      runTick(
+        {
+          inbox: [
+            { source: "operator", text: "lamp" },
+            { source: "operator", text: "ocean" },
+          ],
+        },
+        tickPorts(scriptedModel({ text: "Heard them." }), { memory: spied }),
+      ),
+    )
+
+    expect(calls).toHaveLength(1)
+    expect(calls[0]).toEqual(["lamp", "ocean"])
+  })
+
+  test("quiet beats free-associate from the loudest drive", async () => {
+    const mem = memory()
+    mem.writeEpisode({ summary: "A quiet spark of curiosity in the room." })
+    const model = scriptedModel({ text: "Wondering." })
+
+    await Effect.runPromise(
+      runTick(
+        { drives: { ...initialDrives, curiosity: 0.9, energy: 0.2 } },
+        ports(model, mem),
+      ),
+    )
+
+    expect(model.turns[0]?.prompt).toContain("## What comes to mind")
+    expect(model.turns[0]?.prompt).toContain("A quiet spark of curiosity in the room.")
+  })
+
+  test("Snap judges the same pool working memory draws from", async () => {
+    const mem = memory()
+    mem.writeEpisode({ summary: "the lamp flickered", ts: "2026-12-19T10:00:00.000Z" })
+    mem.writeEpisode({ summary: "the ocean roared", ts: "2026-12-19T10:00:00.000Z" })
+    const judged: string[][] = []
+
+    await Effect.runPromise(
+      runTick(
+        {
+          inbox: [
+            { source: "operator", text: "lamp" },
+            { source: "operator", text: "ocean" },
+          ],
+        },
+        {
+          ...ports(scriptedModel({ text: "Thinking." }), mem),
+          subconscious: {
+            judgeEpisode: () =>
+              Effect.succeed({ importance: 5, source: "heuristic" as const, valenceSource: "heuristic" as const }),
+            judgeTick: (tick) => {
+              judged.push((tick.recalls ?? []).map((hit) => hit.text))
+              return Effect.succeed({
+                effortSource: "heuristic" as const,
+                attentionSource: "heuristic" as const,
+                relevance: {},
+              })
+            },
+          },
+        },
+      ),
+    )
+
+    expect(judged[0]).toContain("the lamp flickered")
+    expect(judged[0]).toContain("the ocean roared")
+  })
+})
+
+describe("tick: Snap reweights recall", () => {
+  test("an abstention halves instead of zeroing: a strong memory Snap passed on still outranks a weak one it liked", async () => {
+    const mem = memory()
+    mem.writeEpisode({ summary: "the bright lamp", importance: 10, ts: "2026-12-19T10:00:00.000Z" })
+    mem.writeEpisode({ summary: "the faint ocean", importance: 1, ts: "2026-12-19T10:00:00.000Z" })
+    const model = scriptedModel({ text: "Weighing." })
+    let lampId = ""
+    let oceanId = ""
+    for (const hit of mem.recall(["lamp", "ocean"], 20)) {
+      if (hit.text === "the bright lamp") lampId = hit.id
+      if (hit.text === "the faint ocean") oceanId = hit.id
+    }
+    expect(lampId).not.toBe("")
+    expect(oceanId).not.toBe("")
+
+    await Effect.runPromise(
+      runTick(
+        {
+          inbox: [
+            { source: "operator", text: "lamp" },
+            { source: "operator", text: "ocean" },
+          ],
+        },
+        {
+          ...ports(model, mem),
+          subconscious: {
+            judgeEpisode: () =>
+              Effect.succeed({ importance: 5, source: "heuristic" as const, valenceSource: "heuristic" as const }),
+            judgeTick: () =>
+              Effect.succeed({
+                effortSource: "heuristic" as const,
+                attentionSource: "heuristic" as const,
+                relevance: {},
+                recallScores: { [lampId]: 0, [oceanId]: 1 },
+              }),
+          },
+        },
+      ),
+    )
+
+    const prompt = model.turns[0]?.prompt ?? ""
+    expect(prompt).toContain("the bright lamp")
+    expect(prompt).toContain("the faint ocean")
+    expect(prompt.indexOf("the bright lamp")).toBeLessThan(prompt.indexOf("the faint ocean"))
+  })
+})
+
 describe("tick: Snap subconscious judgments", () => {
   test("judgeEpisode scores importance and valence from the filed episode and inbox context", async () => {
     const asked: EpisodeToJudge[] = []
