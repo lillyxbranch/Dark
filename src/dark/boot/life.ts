@@ -609,7 +609,7 @@ export const startLife = (options: LifeOptions): Effect.Effect<void, never, Scop
               toolCalls: lived.outcome.toolCalls,
               drives: lived.outcome.commit.drives,
               episode: lived.written.episode?.id ?? null,
-              note: lived.written.note?.id ?? null,
+              linger: lived.written.linger,
               thread: lived.written.thread?.id ?? null,
               focus: lived.outcome.focus?.id ?? null,
               effort: lived.outcome.effort,

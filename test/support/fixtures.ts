@@ -88,7 +88,7 @@ export const emptyFiling: TurnFiling = {
 /** A commit that leaves nothing new: for fake ticks that only exercise bookkeeping. */
 export const emptyCommit: TickCommit = {
   episode: null,
-  note: null,
+  linger: null,
   openLoops: { add: [], complete: [], abandon: [] },
   focus: null,
   drives: initialDrives,

@@ -200,6 +200,14 @@ const migrations: readonly (readonly string[])[] = [
     `ALTER TABLE notes ADD COLUMN local_beat INTEGER`,
     `ALTER TABLE notes ADD COLUMN last_access_beat INTEGER`,
   ],
+  // v15: the lingering thought moved from a reflection note to harness state.
+  // Notes filed under its old subject are beliefs the mind no longer holds:
+  // set aside (archived), never deleted.
+  [
+    `UPDATE notes
+       SET archived_at = strftime('%Y-%m-%dT%H:%M:%fZ', 'now')
+     WHERE subject = 'still on my mind' AND archived_at IS NULL`,
+  ],
 ]
 
 /**

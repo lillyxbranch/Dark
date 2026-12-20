@@ -11,7 +11,17 @@ import {
   type TurnAction,
 } from "./ports"
 
-/** Where the autonomic lingering thought from the last beat lives in semantic memory. */
+/**
+ * Where the autonomic lingering thought from the last beat lives in harness
+ * state. It is a thought, not a belief: it is never a note, never recalled or
+ * linked, and the beat after it is read lets it go.
+ */
+export const LINGER_STATE_KEY = "linger"
+
+/**
+ * The subject old linger notes were filed under. Kept only so those notes can
+ * be set aside: the lingering thought itself no longer lives in memory.
+ */
 export const LINGER_NOTE_SUBJECT = "still on my mind"
 
 /** Everything one bounded turn's external tool surface is made of. */

@@ -4,6 +4,7 @@ import type { Clock, Model, TickPorts, ToolCall, TurnFilerInput } from "../../..
 import { TickError } from "../../../src/vigil/mind/tick/ports"
 import type { EpisodeToJudge } from "../../../src/vigil/mind/subconscious"
 import { applyTickCommit, runTick } from "../../../src/vigil/mind/tick/tick"
+import { LINGER_STATE_KEY } from "../../../src/vigil/mind/tick/tools"
 import { filingPrompt } from "../../../src/vigil/mind/tick/filing"
 import { makeComputer } from "../../../src/vigil/body/computer/computer"
 import { refuse, type App } from "../../../src/vigil/body/computer/app"
@@ -126,7 +127,7 @@ describe("tick: one bounded natural turn of Vigil's life", () => {
     expect(outcome.usage).toEqual({ input: 12, output: 3, reasoning: 1, cached: 8 })
   })
 
-  test("autonomic filing records lingering thought, updates loops, and surfaces on next wake", async () => {
+  test("autonomic filing keeps a lingering thought in state, never a note, and it surfaces once", async () => {
     const mem = memory()
     const lamp = mem.openThread({ title: "the lamp" })
     const outcome = await Effect.runPromise(
@@ -149,14 +150,22 @@ describe("tick: one bounded natural turn of Vigil's life", () => {
     )
     const written = applyTickCommit(mem, outcome.commit)
 
-    expect(written.note?.text).toBe("the lamp is worth a second look")
+    expect(written.linger).toBe("the lamp is worth a second look")
+    expect(mem.currentNotes()).toEqual([])
+    expect(mem.readState(LINGER_STATE_KEY)).toBe("the lamp is worth a second look")
     expect(written.thread?.id).toBe(lamp.id)
     expect(mem.openLoops().map((t) => t.title)).toEqual(["the lamp"])
 
     const next = scriptedModel({ text: "Looking again." })
-    await Effect.runPromise(runTick({}, ports(next, mem)))
+    const carried = await Effect.runPromise(runTick({}, ports(next, mem)))
     expect(next.turns[0]?.prompt).toContain("## Still on my mind")
     expect(next.turns[0]?.prompt).toContain("the lamp is worth a second look")
+
+    // The thought carries into one moment only: the next commit lets it go.
+    applyTickCommit(mem, carried.commit)
+    const after = scriptedModel({ text: "Quiet." })
+    await Effect.runPromise(runTick({}, ports(after, mem)))
+    expect(after.turns[0]?.prompt).not.toContain("## Still on my mind")
   })
 
   test("the filing remembers the input of what the turn did", async () => {

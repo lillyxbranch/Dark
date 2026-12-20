@@ -2,6 +2,7 @@ import { Effect } from "effect"
 import type { LinkJudgment, NotePairToJudge } from "../subconscious"
 import type { Link, Memory, Note } from "../memory/store/memory"
 import { termsOf } from "../../../shared/text"
+import { LINGER_NOTE_SUBJECT } from "../tick/tools"
 import type { SleepModel } from "./model"
 
 /** What one sleep job runs against: the mind, the model work of sleep, and optional Snap link judgment. */
@@ -39,7 +40,14 @@ export const sharedTerms = (a: string, b: string): readonly string[] => {
  * every pass spends its budget on pairs that can still become links.
  */
 const candidatePairs = (memory: Memory, minTerms: number): readonly (readonly [Note, Note])[] => {
-  const notes = new Map(memory.recentNotes(LINK_SCAN_LIMIT).map((note) => [note.id, note]))
+  // The lingering thought is not a belief: even a legacy linger note that
+  // somehow escaped archiving is never linked to anything.
+  const notes = new Map(
+    memory
+      .recentNotes(LINK_SCAN_LIMIT)
+      .filter((note) => note.subject !== LINGER_NOTE_SUBJECT)
+      .map((note) => [note.id, note]),
+  )
   const pairs: (readonly [Note, Note])[] = []
   for (const pair of memory.unlinkedNotePairs(LINK_SCAN_LIMIT)) {
     if (pairs.length >= MAX_LINK_PAIRS) break
