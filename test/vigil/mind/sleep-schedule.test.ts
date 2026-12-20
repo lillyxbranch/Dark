@@ -1,12 +1,11 @@
 import { describe, expect, test } from "bun:test"
-import { Effect } from "effect"
 import { makeMemory } from "../../../src/vigil/mind/memory/store/memory"
-import { SLEEP_SCHEDULES, scheduleSleep, sleepJobs, type Cron } from "../../../src/vigil/mind/sleep/schedule"
+import { SLEEP_SCHEDULES, scheduleSleep, sleepJobs, type Cron, type SleepJob } from "../../../src/vigil/mind/sleep/schedule"
 import { fakeSleepModel } from "../../support/sleep"
 
 interface Recorded {
   readonly spec: string
-  readonly run: () => Promise<void>
+  readonly run: () => void
   stopped: boolean
 }
 
@@ -28,8 +27,7 @@ describe("sleep: schedule", () => {
   test("registers nightly, weekly, decay and rehearsal on the in-process cron", () => {
     const { cron, jobs } = recorder()
 
-    const handles = scheduleSleep(sleepJobs({ memory: makeMemory(), model: fakeSleepModel() }), cron)
-
+    const handles = scheduleSleep(sleepJobs({ memory: makeMemory(), model: fakeSleepModel() }), cron, () => {})
     expect(jobs.map((job) => job.spec)).toEqual([
       SLEEP_SCHEDULES.nightly,
       SLEEP_SCHEDULES.weekly,
@@ -40,23 +38,17 @@ describe("sleep: schedule", () => {
     expect(jobs.every((job) => job.stopped)).toBe(true)
   })
 
-  test("firing a job runs the real work; a failing job is reported, not thrown", async () => {
+  test("firing a job only enqueues it - the cron never runs the work itself", () => {
     const { cron, jobs } = recorder()
-    const mind = makeMemory({ now: () => new Date("2026-12-19T23:00:00.000Z") })
-    mind.writeEpisode({ summary: "the lamp", ts: "2026-12-19T08:00:00.000Z" })
-    const failures: string[] = []
+    const sleep = sleepJobs({ memory: makeMemory(), model: fakeSleepModel() })
+    const queued: SleepJob[] = []
 
-    scheduleSleep(sleepJobs({ memory: mind, model: fakeSleepModel() }), cron, (name) => failures.push(name))
-    await jobs[0]?.run()
-    expect(mind.dayPage("2026-12-19")?.page).toBe("A day: the lamp")
-    expect(failures).toEqual([])
+    scheduleSleep(sleep, cron, (job) => queued.push(job))
 
-    const broken = recorder()
-    scheduleSleep([{ name: "decay", run: Effect.fail("the mind broke") }], broken.cron, (name) =>
-      failures.push(name),
-    )
-    // The handler resolves: a rejected promise would be an unhandled rejection.
-    await expect(broken.jobs[0]?.run()).resolves.toBeUndefined()
-    expect(failures).toEqual(["decay"])
+    for (const scheduled of jobs) {
+      // A synchronous callback: no promise, so no Effect.runPromise inside cron.
+      expect(scheduled.run()).toBeUndefined()
+    }
+    expect(queued).toEqual([...sleep])
   })
 })
