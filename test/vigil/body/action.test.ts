@@ -5,7 +5,7 @@ import { tmpdir } from "node:os"
 import { join } from "node:path"
 import { momentAt } from "../../../src/vigil/mind/rhythm/moment"
 import { TickError, type Model, type TickPorts, type ToolCall } from "../../../src/vigil/mind/tick/ports"
-import { runTick } from "../../../src/vigil/mind/tick/tick"
+import { applyTickCommit, runTick } from "../../../src/vigil/mind/tick/tick"
 import type { App, CallRecord } from "../../../src/vigil/body/computer/app"
 import { fileAmazonWorld, makeAmazonApp } from "../../../src/vigil/body/computer/apps/amazon"
 import { makeCalculatorApp } from "../../../src/vigil/body/computer/apps/calculator"
@@ -14,7 +14,7 @@ import { inMemoryNotes, makeNotesApp } from "../../../src/vigil/body/computer/ap
 import { makeComputer } from "../../../src/vigil/body/computer/computer"
 import { makeLimits } from "../../../src/vigil/body/computer/limits"
 import { inMemoryParts, registryBody } from "../../../src/vigil/body/parts/loader"
-import { makeMemory } from "../../../src/vigil/mind/memory/store/memory"
+import type { Memory } from "../../../src/vigil/mind/memory/store/memory"
 import { makeChatHub, type Bus } from "../../../src/dark/services/chat/bus"
 import { fixedClock, scriptedModel } from "../../support/ports"
 import { NOW, atMoment, testMemory } from "../../support/fixtures"
@@ -29,6 +29,7 @@ afterEach(() => {
 
 interface Room {
   readonly ports: TickPorts
+  readonly memory: Memory
   readonly calls: CallRecord[]
   readonly notes: ReturnType<typeof inMemoryNotes>
   readonly chat: Bus
@@ -74,13 +75,15 @@ const room = (extraApps: readonly App[] = []): Room => {
     onCall: (record) => calls.push(record),
   })
 
+  const memory = testMemory()
   return {
     ports: {
       model: scriptedModel(),
-      memory: testMemory(),
+      memory,
       world: { moment: () => Effect.succeed(moment), computer },
       clock: fixedClock(NOW),
     },
+    memory,
     calls,
     notes,
     chat,
@@ -110,7 +113,7 @@ describe("action: the computer as Vigil's hands inside a tick", () => {
     const outcome = await Effect.runPromise(runTick({}, { ...lived.ports, model }))
 
     expect(outcome.toolCalls).toBe(9)
-    expect(outcome.episode?.summary).toBe("I used my hands today.")
+    expect(applyTickCommit(lived.memory, outcome.commit).episode?.summary).toBe("I used my hands today.")
     expect(lived.notes.get("lamp")).toBe("the lamp hums")
     expect(lived.chatLog.recent().map((entry) => entry.text)).toEqual(["hello from room-07"])
     expect(lived.calls.map((record) => record.name)).toEqual([
@@ -145,8 +148,8 @@ describe("action: the computer as Vigil's hands inside a tick", () => {
 
     const turn = model.turns[0]
     expect(turn?.tools.specs.map((spec) => spec.name)).toEqual(["computer.power"])
-    expect(turn?.context).toContain("## Your computer")
-    expect(turn?.context).toContain("It is off")
+    expect(turn?.prompt).toContain("## Your computer")
+    expect(turn?.prompt).toContain("It is off")
   })
 
   test("the next moment carries the discovered apps and what is left of them", async () => {
@@ -164,7 +167,7 @@ describe("action: the computer as Vigil's hands inside a tick", () => {
     const second = scriptedModel({ text: "Still looking." })
     await Effect.runPromise(runTick({}, { ...lived.ports, model: second }))
 
-    const context = second.turns[0]?.context ?? ""
+    const context = second.turns[0]?.prompt ?? ""
     expect(context).toContain("It is on")
     expect(context).toContain("calculator")
     expect(context).toContain("amazon")

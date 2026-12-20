@@ -116,7 +116,6 @@ describe("experiment invariants: fourth wall & pure emergence", () => {
       memory: {
         openLoops: () => [],
         dayPage: () => null,
-        recall: () => [],
         contradictions: () => [],
         recentEpisodes: () => [],
         rememberAbout: (entity: string) => ({ entity, current: [], history: [], episodes: [], links: [] }),

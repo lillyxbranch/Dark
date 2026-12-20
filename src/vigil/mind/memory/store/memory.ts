@@ -131,6 +131,24 @@ export const makeMemory = (options: MemoryOptions = {}): Memory => {
   const currentNotesStmt = db.prepare(
     `SELECT * FROM notes WHERE valid_to IS NULL AND archived_at IS NULL ORDER BY id`,
   )
+  const recentNotesStmt = db.prepare(
+    `SELECT * FROM notes WHERE valid_to IS NULL AND archived_at IS NULL ORDER BY id DESC LIMIT ?`,
+  )
+  // Candidate pairs for linking: the newest notes first, and never a pair that
+  // already holds a link in either direction or of any relation.
+  const unlinkedNotePairsStmt = db.prepare(`
+    WITH recent AS (
+      SELECT id FROM notes WHERE valid_to IS NULL AND archived_at IS NULL ORDER BY id DESC LIMIT ?
+    )
+    SELECT 'note:' || a.id AS from_id, 'note:' || b.id AS to_id
+    FROM recent a JOIN recent b ON a.id < b.id
+    WHERE NOT EXISTS (
+      SELECT 1 FROM links l
+      WHERE (l.from_id = 'note:' || a.id AND l.to_id = 'note:' || b.id)
+         OR (l.from_id = 'note:' || b.id AND l.to_id = 'note:' || a.id)
+    )
+    ORDER BY b.id DESC, a.id DESC
+  `)
   const recentEpisodesStmt = db.prepare(`SELECT * FROM episodes ORDER BY id DESC LIMIT ?`)
   const activeContradictionsStmt = db.prepare(`
     SELECT from_id, to_id FROM links
@@ -321,6 +339,17 @@ export const makeMemory = (options: MemoryOptions = {}): Memory => {
 
     currentNotes: () => (currentNotesStmt.all() as NoteRow[]).map(toNote),
 
+    recentNotes: (limit) =>
+      limit <= 0 ? [] : (recentNotesStmt.all(limit) as NoteRow[]).map(toNote),
+
+    unlinkedNotePairs: (noteLimit) =>
+      noteLimit <= 0
+        ? []
+        : (unlinkedNotePairsStmt.all(noteLimit) as { from_id: string; to_id: string }[]).map((row) => ({
+            from: row.from_id,
+            to: row.to_id,
+          })),
+
     contradictions: (limit = 3) => {
       if (limit <= 0) return []
       const rows = activeContradictionsStmt.all() as { from_id: string; to_id: string }[]
@@ -351,6 +380,10 @@ export const makeMemory = (options: MemoryOptions = {}): Memory => {
       limit <= 0 ? [] : (recentEpisodesStmt.all(limit) as EpisodeRow[]).map(toEpisode),
 
     ...stateStore,
+
+    // One durable step around any group of writes; bun:sqlite nests inner
+    // groups as savepoints, so a commit may call advanceLife inside it.
+    transaction: <A>(body: () => A): A => db.transaction(body)(),
 
     close: () => db.close(),
   }

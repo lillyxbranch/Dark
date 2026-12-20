@@ -118,7 +118,7 @@ describe("savant: the tick's Chat Completions client", () => {
     expect(sent?.body.model).toBe("subq-savant-1.4")
     expect(sent?.body.stream).toBe(true)
     expect(sent?.body.tool_choice).toBe("auto")
-    expect(sent?.body.prompt_cache_key).toBe("vigil:room-01")
+    expect(sent?.body.prompt_cache_key).toBe("vigil:room-01:turn")
     // Temperature is fixed at 1 by the API: omitted, never sent.
     expect("temperature" in (sent?.body ?? {})).toBe(false)
     expect(sent?.body.messages).toEqual([
@@ -130,6 +130,38 @@ describe("savant: the tick's Chat Completions client", () => {
     expect(sentTools[0]?.function).toMatchObject(echo.spec)
     // Strict mode: the API holds the model to the schema it was given.
     expect(sentTools[0]?.function.strict).toBe(true)
+  })
+
+  test("turn and generate requests carry different cache keys", async () => {
+    const { fetch, calls } = fakeFetch(
+      answerAndRest("hello"),
+      json({ choices: [{ message: { role: "assistant", content: "the page" } }] }),
+    )
+    const model = makeSavant({ apiKey: "test-key", fetch, promptCacheKey: "vigil:room-01" })
+
+    await Effect.runPromise(model.turn(await turn()))
+    await Effect.runPromise(model.generate("write the page"))
+
+    expect(calls).toHaveLength(2)
+    expect(calls[0]?.body.prompt_cache_key).toBe("vigil:room-01:turn")
+    expect(calls[1]?.body.prompt_cache_key).toBe("vigil:room-01:generate")
+  })
+
+  test("every step of one turn replays the same system prefix", async () => {
+    const made = await Effect.runPromise(makeTickTools({ maxToolCalls: 10, extras: [echo] }))
+    const { fetch, calls } = fakeFetch(
+      sse([delta({ tool_calls: [{ index: 0, ...(callOf("echo", { text: "hi" }) as object) }] })]),
+      answerAndRest("done"),
+    )
+    const model = makeSavant({ apiKey: "test-key", fetch })
+
+    await Effect.runPromise(model.turn({ context: "## the stable prefix", prompt: "wake", tools: made }))
+
+    expect(calls).toHaveLength(2)
+    const systemOf = (call: Recorded | undefined): unknown =>
+      (call?.body.messages as readonly Record<string, unknown>[])[0]
+    expect(systemOf(calls[1])).toEqual(systemOf(calls[0]))
+    expect(systemOf(calls[1])).toEqual({ role: "system", content: "## the stable prefix" })
   })
 
   test("tool calls run through the turn's tools and their results are sent back", async () => {

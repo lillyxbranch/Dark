@@ -34,26 +34,33 @@ export const sharedTerms = (a: string, b: string): readonly string[] => {
 }
 
 /**
+ * The newest unlinked note pairs that share at least `minTerms` meaningful
+ * terms, capped at `MAX_LINK_PAIRS`. Already-linked pairs never appear, so
+ * every pass spends its budget on pairs that can still become links.
+ */
+const candidatePairs = (memory: Memory, minTerms: number): readonly (readonly [Note, Note])[] => {
+  const notes = new Map(memory.recentNotes(LINK_SCAN_LIMIT).map((note) => [note.id, note]))
+  const pairs: (readonly [Note, Note])[] = []
+  for (const pair of memory.unlinkedNotePairs(LINK_SCAN_LIMIT)) {
+    if (pairs.length >= MAX_LINK_PAIRS) break
+    const from = notes.get(pair.from)
+    const to = notes.get(pair.to)
+    if (from === undefined || to === undefined) continue
+    if (sharedTerms(`${from.subject} ${from.text}`, `${to.subject} ${to.text}`).length < minTerms) continue
+    pairs.push([from, to])
+  }
+  return pairs
+}
+
+/**
  * Link notes that read as being about the same thing.
  *
- * Pairs are walked newest-last in id order and links are stored once, so a
- * second pass over unchanged notes adds nothing.
+ * Pairs are the newest unlinked ones first and the pass stops at
+ * `MAX_LINK_PAIRS`, so a long-lived mind still makes progress each night
+ * without re-walking pairs it already linked.
  */
-export const autoLink = (memory: Memory): readonly Link[] => {
-  const notes = memory.currentNotes().slice(0, LINK_SCAN_LIMIT)
-  const made: Link[] = []
-  for (let left = 0; left < notes.length; left++) {
-    for (let right = left + 1; right < notes.length; right++) {
-      const from = notes[left]
-      const to = notes[right]
-      if (from === undefined || to === undefined) continue
-      if (sharedTerms(`${from.subject} ${from.text}`, `${to.subject} ${to.text}`).length < MIN_SHARED_TERMS)
-        continue
-      made.push(memory.link(from.id, to.id, RELATED_LINK))
-    }
-  }
-  return made
-}
+export const autoLink = (memory: Memory): readonly Link[] =>
+  candidatePairs(memory, MIN_SHARED_TERMS).map(([from, to]) => memory.link(from.id, to.id, RELATED_LINK))
 
 /** Summary of how auto-linking connected notes during a night. */
 export interface AutoLinkReport {
@@ -79,21 +86,11 @@ export const autoLinkWithSnap = (
       return { links, related: links.length, contradicts: 0, source: "heuristic" }
     }
 
-    const notes = memory.currentNotes().slice(0, LINK_SCAN_LIMIT)
-    const candidates: NotePairToJudge[] = []
-    for (let left = 0; left < notes.length && candidates.length < MAX_LINK_PAIRS; left++) {
-      for (let right = left + 1; right < notes.length && candidates.length < MAX_LINK_PAIRS; right++) {
-        const from = notes[left]
-        const to = notes[right]
-        if (from === undefined || to === undefined) continue
-        if (sharedTerms(`${from.subject} ${from.text}`, `${to.subject} ${to.text}`).length < 1) continue
-        candidates.push({
-          key: `pair:${from.id}:${to.id}`,
-          from: { id: from.id, subject: from.subject, text: from.text },
-          to: { id: to.id, subject: to.subject, text: to.text },
-        })
-      }
-    }
+    const candidates: NotePairToJudge[] = candidatePairs(memory, 1).map(([from, to]) => ({
+      key: `pair:${from.id}:${to.id}`,
+      from: { id: from.id, subject: from.subject, text: from.text },
+      to: { id: to.id, subject: to.subject, text: to.text },
+    }))
 
     if (candidates.length === 0) {
       return { links: [], related: 0, contradicts: 0, source: "snap" }
@@ -158,18 +155,22 @@ export const nightly = (ports: SleepPorts): Effect.Effect<NightlyReport, unknown
       const sourceIds = undistilled.map((episode) => episode.id)
       const activeTensions = ports.memory.contradictions(5)
       const extracted = yield* ports.model.extract(undistilled, activeTensions)
-      for (const entry of extracted) {
-        notes.push(
-          ports.memory.writeNote({
-            kind: entry.kind,
-            subject: entry.subject,
-            text: entry.text,
-            sourceIds,
-          }).id,
+      // One durable step: the notes and the marks that say they are safe land
+      // together, so a crash can never sleep over an episode without its note.
+      const written = ports.memory.transaction(() => {
+        const ids = extracted.map(
+          (entry) =>
+            ports.memory.writeNote({
+              kind: entry.kind,
+              subject: entry.subject,
+              text: entry.text,
+              sourceIds,
+            }).id,
         )
-      }
-      // Only after the notes are safe are the episodes slept over.
-      ports.memory.markDistilled(sourceIds)
+        ports.memory.markDistilled(sourceIds)
+        return ids
+      })
+      notes.push(...written)
     }
 
     const linkReport = yield* autoLinkWithSnap(ports.memory, ports.judgeLinks)
