@@ -319,6 +319,12 @@ export interface Memory {
   readonly computerNoteTitles: () => readonly string[]
   /** Total character length across all computer notes. */
   readonly computerNotesLength: () => number
+  /**
+   * Run a synchronous group of memory work as one durable step: either every
+   * write inside it happens or none does. Nested calls join the outer step, so
+   * a commit can call `advanceLife` and still land atomically.
+   */
+  readonly transaction: <A>(body: () => A) => A
   /** Append one chat transcript message. */
   readonly appendChatMessage: (entry: { readonly from: string; readonly text: string; readonly ts: string }) => void
   /** Read the latest chat messages, oldest first. */

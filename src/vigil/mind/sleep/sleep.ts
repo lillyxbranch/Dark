@@ -158,18 +158,22 @@ export const nightly = (ports: SleepPorts): Effect.Effect<NightlyReport, unknown
       const sourceIds = undistilled.map((episode) => episode.id)
       const activeTensions = ports.memory.contradictions(5)
       const extracted = yield* ports.model.extract(undistilled, activeTensions)
-      for (const entry of extracted) {
-        notes.push(
-          ports.memory.writeNote({
-            kind: entry.kind,
-            subject: entry.subject,
-            text: entry.text,
-            sourceIds,
-          }).id,
+      // One durable step: the notes and the marks that say they are safe land
+      // together, so a crash can never sleep over an episode without its note.
+      const written = ports.memory.transaction(() => {
+        const ids = extracted.map(
+          (entry) =>
+            ports.memory.writeNote({
+              kind: entry.kind,
+              subject: entry.subject,
+              text: entry.text,
+              sourceIds,
+            }).id,
         )
-      }
-      // Only after the notes are safe are the episodes slept over.
-      ports.memory.markDistilled(sourceIds)
+        ports.memory.markDistilled(sourceIds)
+        return ids
+      })
+      notes.push(...written)
     }
 
     const linkReport = yield* autoLinkWithSnap(ports.memory, ports.judgeLinks)

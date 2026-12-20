@@ -6,8 +6,9 @@ import { join } from "node:path"
 import { makeMemory, type Memory } from "../../../src/vigil/mind/memory/store/memory"
 import { sleepJobs } from "../../../src/vigil/mind/sleep/schedule"
 import { decay, nightly, rehearse, weekly } from "../../../src/vigil/mind/sleep/sleep"
-import { fakeSleepModel, type FakeSleepModel } from "../../support/sleep"
+import { fakeSleepModel } from "../../support/sleep"
 import { testMemory } from "../../support/fixtures"
+import { faultyMemory } from "../../support/faults"
 
 const NOW = new Date("2026-12-19T23:00:00.000Z")
 
@@ -116,6 +117,46 @@ describe("sleep: nightly", () => {
 
     await Effect.runPromise(nightly({ memory: mind, model }))
     expect(mind.rememberAbout("the volcano").links).toHaveLength(1)
+  })
+
+  test("a crash mid-nightly leaves no notes and no distilled marks, never a partial pair", async () => {
+    const mind = memory()
+    mind.writeEpisode({ summary: "The lamp is dim.", ts: "2026-12-19T08:00:00.000Z" })
+    mind.writeEpisode({ summary: "The door is open.", ts: "2026-12-19T09:00:00.000Z" })
+    const extracted = [
+      { kind: "fact" as const, subject: "the lamp", text: "The lamp is dim." },
+      { kind: "fact" as const, subject: "the door", text: "The door is open." },
+    ]
+
+    // The second note is the write that dies: the first one already happened inside the same step.
+    const faulty = faultyMemory(mind, ({ method, ofMethod }) => method === "writeNote" && ofMethod === 2)
+    let modelRanInsideTransaction = false
+    const watched = fakeSleepModel({
+      extract: () => {
+        if (faulty.injector.inTransaction) modelRanInsideTransaction = true
+        return Effect.succeed(extracted)
+      },
+    })
+
+    await expect(Effect.runPromise(nightly({ memory: faulty.memory, model: watched }))).rejects.toThrow(
+      "injected fault",
+    )
+
+    // Neither half of the pair survived: no note, and every episode still waits its distillation.
+    expect(mind.currentNotes()).toEqual([])
+    expect(mind.undistilledEpisodes(10)).toHaveLength(2)
+    expect(modelRanInsideTransaction).toBe(false)
+    // The note writes really were one transaction, not a loose sequence.
+    const noteWrites = faulty.injector.log.filter((write) => write.method === "writeNote")
+    expect(noteWrites).toHaveLength(2)
+    expect(noteWrites.every((write) => write.inTransaction)).toBe(true)
+
+    // The next night finishes the pair: all the notes, and all the marks.
+    await Effect.runPromise(
+      nightly({ memory: mind, model: fakeSleepModel({ extract: () => Effect.succeed(extracted) }) }),
+    )
+    expect(mind.currentNotes()).toHaveLength(2)
+    expect(mind.undistilledEpisodes(10)).toEqual([])
   })
 })
 
