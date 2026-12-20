@@ -326,6 +326,14 @@ export const closeMemoryDatabase = (db: Database): void => {
 const migrate = (db: Database): void => {
   const row = db.query("PRAGMA user_version").get() as { user_version: number } | null
   const current = row?.user_version ?? 0
+  // A database written by a newer Dark cannot be read by this older one: its
+  // tables may already mean something else. Refuse it instead of running zero
+  // migrations and proceeding as if the schema were current.
+  if (current > migrations.length) {
+    throw new Error(
+      `Memory database schema version ${current} is newer than this Dark knows (${migrations.length}). Refusing to open it.`,
+    )
+  }
   for (let version = current; version < migrations.length; version++) {
     const statements = migrations[version] ?? []
     db.transaction(() => {
