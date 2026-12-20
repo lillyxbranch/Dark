@@ -347,5 +347,11 @@ export interface Memory {
   readonly appendChatMessage: (entry: { readonly from: string; readonly text: string; readonly ts: string }) => void
   /** Read the latest chat messages, oldest first. */
   readonly recentChatMessages: (limit: number) => readonly { readonly from: string; readonly text: string; readonly ts: string }[]
+  /**
+   * Fold the write-ahead log back into the database file when nothing blocks
+   * it. Called after consolidation's write burst; safe at any time.
+   */
+  readonly checkpoint: () => void
+  /** Close the database and release the room it was mounted as. */
   readonly close: () => void
 }
