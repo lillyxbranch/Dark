@@ -1,16 +1,25 @@
 import { expect, test } from "bun:test"
 import { existsSync, mkdtempSync, rmSync } from "node:fs"
 import { tmpdir } from "node:os"
-import { join } from "node:path"
+import { isAbsolute, join } from "node:path"
 import { startProcess, type RoomProcess } from "./support/room-process"
 
 const MAIN = join(import.meta.dir, "..", "src", "main.ts")
+
+/** The room's data directory as the args select it (the runner's default otherwise). */
+const dataDirOf = (root: string, args: readonly string[]): string => {
+  const index = args.indexOf("--data")
+  const given = index >= 0 ? args[index + 1] : undefined
+  if (given === undefined) return join(root, "data", "room-01")
+  return isAbsolute(given) ? given : join(root, given)
+}
 
 /** Runs the real room process, with its own XDG roots inside `root`. */
 const startRoom = (root: string, args: readonly string[], env: Record<string, string> = {}): RoomProcess =>
   startProcess({
     cmd: [process.execPath, "run", MAIN, ...args],
     cwd: root,
+    logFile: join(dataDirOf(root, args), "log", "events.jsonl"),
     env: {
       ...process.env,
       // The room's first beat runs at once: with no key it fails fast and
@@ -29,16 +38,17 @@ test(
     const room = startRoom(root, [])
     try {
       await room.waitFor('"type":"vigil.ready"')
-      const { code, stdout, stderr } = await room.stop("SIGINT")
+      const { code, stderr } = await room.stop("SIGINT")
 
       // A graceful stop exits 0: SIGINT is how the daemon is meant to end.
       expect(code).toBe(0)
-      expect(stdout).toContain('"type":"vigil.shutdown"')
-      expect(stderr).toContain("vigil.shutdown")
-      expect(stdout).not.toContain('"type":"error"')
+      expect(room.log()).toContain('"type":"vigil.shutdown"')
+      expect(stderr).toContain("shutdown")
+      expect(room.log()).not.toContain('"type":"error"')
       // With no arguments the default room made its default volumes.
       expect(existsSync(join(root, "world", "orders", "room-01"))).toBe(true)
       expect(existsSync(join(root, "data", "room-01", "vigil.db"))).toBe(true)
+      expect(existsSync(join(root, "data", "room-01", "log", "events.jsonl"))).toBe(true)
     } finally {
       room.proc.kill("SIGKILL")
       rmSync(root, { recursive: true, force: true })
@@ -56,20 +66,20 @@ test(
     try {
       await room.waitFor('"type":"vigil.ready"')
 
-      // The room announced itself and its volumes.
-      expect(room.stdout()).toContain('"type":"vigil.room"')
-      expect(room.stdout()).toContain('"room":"room-a"')
+      // The room announced itself and its volumes in the mind's log.
+      expect(room.log()).toContain('"type":"vigil.room"')
+      expect(room.log()).toContain('"room":"room-a"')
       // Its shelves in the world, its own volume, its mind.
       expect(existsSync(join(root, "world", "orders", "room-a"))).toBe(true)
       expect(existsSync(join(root, "world", "inventory", "room-a"))).toBe(true)
       expect(existsSync(join(root, "rooms", "a", "vigil.db"))).toBe(true)
 
-      const { code, stdout, stderr } = await room.stop("SIGTERM")
+      const { code, stderr } = await room.stop("SIGTERM")
 
       // A graceful stop is not an error: finalizers ran, the room said goodbye.
       expect(code).toBe(0)
-      expect(stdout).toContain('"type":"vigil.shutdown"')
-      expect(stderr).toContain("vigil.shutdown")
+      expect(room.log()).toContain('"type":"vigil.shutdown"')
+      expect(stderr).toContain("shutdown")
     } finally {
       room.proc.kill("SIGKILL")
       rmSync(root, { recursive: true, force: true })
@@ -89,8 +99,8 @@ test(
     try {
       await Promise.all([first.waitFor('"type":"vigil.ready"'), second.waitFor('"type":"vigil.ready"')])
 
-      expect(first.stdout()).toContain('"room":"room-01"')
-      expect(second.stdout()).toContain('"room":"room-02"')
+      expect(first.log()).toContain('"room":"room-01"')
+      expect(second.log()).toContain('"room":"room-02"')
 
       for (const [room, id] of [
         ["01", "room-01"],
@@ -103,8 +113,8 @@ test(
       const [a, b] = await Promise.all([first.stop("SIGINT"), second.stop("SIGINT")])
       expect(a.code).toBe(0)
       expect(b.code).toBe(0)
-      expect(a.stdout).toContain('"type":"vigil.shutdown"')
-      expect(b.stdout).toContain('"type":"vigil.shutdown"')
+      expect(first.log()).toContain('"type":"vigil.shutdown"')
+      expect(second.log()).toContain('"type":"vigil.shutdown"')
     } finally {
       first.proc.kill("SIGKILL")
       second.proc.kill("SIGKILL")

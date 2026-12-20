@@ -1,3 +1,5 @@
+import { readFileSync } from "node:fs"
+
 /**
  * A real room process in a test: spawned, read incrementally, stoppable.
  *
@@ -8,7 +10,11 @@ export interface RoomProcess {
   readonly proc: Bun.Subprocess<"ignore", "pipe", "pipe">
   /** Everything the process has written to stdout so far. */
   readonly stdout: () => string
-  /** Wait until stdout contains `needle`. */
+  /** Everything the process has written to stderr so far. */
+  readonly stderr: () => string
+  /** Everything in the room's JSONL log file so far (empty without a log file). */
+  readonly log: () => string
+  /** Wait until one of stdout, stderr or the log file contains `needle`. */
   readonly waitFor: (needle: string) => Promise<void>
   /** Wait for it to end on its own and resolve with its exit code and full output. */
   readonly finish: () => Promise<{ code: number | null; stdout: string; stderr: string }>
@@ -20,6 +26,8 @@ export interface RoomProcessOptions {
   readonly cmd: readonly string[]
   readonly cwd: string
   readonly env: Record<string, string | undefined>
+  /** The room's JSONL log file, read alongside stdout/stderr when waiting. */
+  readonly logFile?: string
   /** How long to wait for output before giving up, in milliseconds. */
   readonly deadlineMs?: number
 }
@@ -50,6 +58,15 @@ export const startProcess = (options: RoomProcessOptions): RoomProcess => {
   pumps.push(pump(proc.stdout, (text) => (stdout += text)))
   pumps.push(pump(proc.stderr, (text) => (stderr += text)))
 
+  const readLog = (): string => {
+    if (!options.logFile) return ""
+    try {
+      return readFileSync(options.logFile, "utf8")
+    } catch {
+      return ""
+    }
+  }
+
   const settle = async () => {
     const code = await proc.exited
     await Promise.all(pumps)
@@ -59,11 +76,18 @@ export const startProcess = (options: RoomProcessOptions): RoomProcess => {
   return {
     proc,
     stdout: () => stdout,
+    stderr: () => stderr,
+    log: readLog,
     waitFor: async (needle) => {
       const deadline = Date.now() + (options.deadlineMs ?? 120_000)
-      while (!stdout.includes(needle)) {
-        if (Date.now() > deadline) throw new Error(`never saw ${needle}. stdout so far:\n${stdout}`)
-        if (proc.exitCode !== null) throw new Error(`exited before ${needle}. stdout:\n${stdout}\nstderr:\n${stderr}`)
+      for (;;) {
+        if (`${stdout}${stderr}${readLog()}`.includes(needle)) return
+        if (Date.now() > deadline) {
+          throw new Error(`never saw ${needle}. stdout:\n${stdout}\nstderr:\n${stderr}\nlog:\n${readLog()}`)
+        }
+        if (proc.exitCode !== null) {
+          throw new Error(`exited before ${needle}. stdout:\n${stdout}\nstderr:\n${stderr}\nlog:\n${readLog()}`)
+        }
         await Bun.sleep(100)
       }
     },

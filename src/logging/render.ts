@@ -1,4 +1,5 @@
-import { oneLine, truncate } from "../shared/text"
+import { homedir } from "node:os"
+import { oneLine } from "../shared/text"
 import type { VigilEvent } from "./event"
 
 const pad = (value: number, width = 2): string => String(value).padStart(width, "0")
@@ -18,8 +19,11 @@ const RESET = "\x1b[0m"
 export const padColumns = (text: string, width: number): string =>
   `${text}${" ".repeat(Math.max(0, width - Bun.stringWidth(text)))}`
 
-/** Narrower than this and wrapping hurts more than it helps: the summary stays whole. */
+/** Narrower than this and wrapping hurts more than it helps. */
 const MIN_WRAP_WIDTH = 20
+
+/** The width of the kind column, wide enough for the longest kind we emit. */
+const KIND_WIDTH = 12
 
 /** The terminal width the readable tail wraps to, when the stderr stream reports one. */
 const terminalColumns = (): number | undefined => (process.stderr as { columns?: number }).columns
@@ -54,7 +58,7 @@ const isPrimitive = (value: unknown): value is string | number | boolean | null 
 
 /** One primitive field; a verdict (`ok`) is highlighted by its answer. */
 const field = (key: string, value: unknown, color: boolean): string => {
-  const text = `${key}=${String(value)}`
+  const text = `${key}=${oneLine(String(value), 80)}`
   if (key === "ok") return paint(text, value === true ? "green" : "red", color)
   return text
 }
@@ -62,80 +66,181 @@ const field = (key: string, value: unknown, color: boolean): string => {
 const number = (data: Readonly<Record<string, unknown>>, key: string, digits = 0): string =>
   typeof data[key] === "number" ? (data[key] as number).toFixed(digits) : String(data[key] ?? "-")
 
-/**
- * The compact, human part of a tail line: what the event is about.
- * Special cases make the harness's own events read like sentences; everything
- * else falls back to the event's primitive fields.
- */
-export const summarize = (event: VigilEvent, color = false): string => {
-  if (event.type === "vigil.identity") {
-    const card = event.data as { name?: unknown; nature?: unknown; drives?: unknown }
-    const drives =
-      card.drives && typeof card.drives === "object"
-        ? Object.entries(card.drives)
-            .map(([name, level]) => `${name} ${typeof level === "number" ? level.toFixed(2) : String(level)}`)
-            .join(", ")
-        : ""
-    return oneLine(
-      `${paint(String(card.name ?? "Vigil"), "magenta", color)} - ${String(card.nature ?? "an autonomous entity")}${drives ? ` [${drives}]` : ""}`,
-    )
-  }
+/** The short word an event is known by: `vigil.tick.failed` -> `tick failed`. */
+export const kindOf = (type: string): string => type.replace(/^(vigil|computer)\./, "").replaceAll(".", " ")
 
-  if (event.type === "computer.call") {
-    const call = event.data as { name?: unknown; ok?: unknown; content?: unknown }
-    const head = `${String(call.name ?? "call")}  ${paint(`ok=${String(call.ok === true)}`, call.ok === true ? "green" : "red", color)}`
-    return oneLine(call.content === undefined ? head : `${head}  ${truncate(String(call.content), 120)}`)
-  }
+/** A path as a human reads it: the home directory becomes `~`. */
+export const shortPath = (path: string): string => {
+  const home = homedir()
+  return path === home ? "~" : path.startsWith(`${home}/`) ? `~${path.slice(home.length)}` : path
+}
 
-  if (event.type === "vigil.tick") {
-    const parts = [
-      `calls=${number(event.data, "toolCalls")}`,
-      `tokens=${number(event.data, "inputTokens")}/${number(event.data, "outputTokens")}`,
-      `episode=${String(event.data.episode ?? "-")}`,
-      `focus=${String(event.data.focus ?? "-")}`,
-      `energy=${number(event.data, "energy", 2)}`,
-    ]
-    return oneLine(parts.join(" · "))
-  }
+/** A readable drives line: `survival 0.50 · energy 0.90 · ...`. */
+const drivesLine = (drives: unknown): string | undefined => {
+  if (!drives || typeof drives !== "object") return undefined
+  const entries = Object.entries(drives)
+  if (entries.length === 0) return undefined
+  return entries.map(([name, level]) => `${name} ${typeof level === "number" ? level.toFixed(2) : String(level)}`).join(" · ")
+}
 
-  const fields = Object.entries(event.data)
+/** What one event says: a headline, and detail lines that belong under it. */
+interface Block {
+  readonly headline: string
+  readonly details: readonly string[]
+}
+
+const identityBlock = (event: VigilEvent, color: boolean): Block => {
+  const card = event.data as { name?: unknown; nature?: unknown; world?: unknown; drives?: unknown }
+  const world =
+    card.world && typeof card.world === "object"
+      ? (card.world as { name?: unknown; description?: unknown; facts?: unknown })
+      : undefined
+  const facts = Array.isArray(world?.facts) ? world.facts.map((fact) => `· ${oneLine(String(fact))}`) : []
+  const drives = drivesLine(card.drives)
+  return {
+    headline: `${paint(String(card.name ?? "Vigil"), "magenta", color)} - ${oneLine(String(card.nature ?? "an autonomous entity"))}`,
+    details: [
+      ...(world ? [`world    ${String(world.name ?? "Dark")} - ${String(world.description ?? "")}`] : []),
+      ...facts,
+      ...(drives ? [`drives   ${drives}`] : []),
+    ],
+  }
+}
+
+const roomBlock = (event: VigilEvent): Block => {
+  const data = event.data
+  const detail = (label: string, key: string): string[] =>
+    data[key] === undefined ? [] : [`${label.padEnd(9)} ${shortPath(String(data[key]))}`]
+  return {
+    headline: `${String(data.room ?? "-")} · capacity ${String(data.capacity ?? "-")}`,
+    details: [
+      ...detail("world", "world"),
+      ...detail("data", "data"),
+      ...detail("mind", "database"),
+      ...detail("orders", "orders"),
+      ...detail("inventory", "inventory"),
+      ...(data.pid === undefined ? [] : [`${"pid".padEnd(9)} ${String(data.pid)}`]),
+    ],
+  }
+}
+
+const wokeBlock = (event: VigilEvent): Block => {
+  const data = event.data
+  if (data.firstBoot === true) {
+    return { headline: "for the first time", details: [] }
+  }
+  const backlog = Number(data.backlog ?? 0)
+  return {
+    headline: [
+      `after ${number(data, "missedBeats")} missed beats`,
+      `${number(data, "lost")} lost`,
+      `boot ${number(data, "boots")}`,
+      ...(backlog > 0 ? [`backlog ${backlog}`] : []),
+    ].join(" · "),
+    details: [`world ${number(data, "worldBeats")} beats · lived ${number(data, "livedTicks")} ticks`],
+  }
+}
+
+const breathBlock = (event: VigilEvent): Block => {
+  const data = event.data
+  const interval = typeof data.intervalMs === "number" ? `${Math.round(data.intervalMs / 1000)}s` : "-"
+  return {
+    headline: [
+      `interval ${interval}`,
+      `idle ${number(data, "idleBeats")}`,
+      `spent ${number(data, "spent")}`,
+      `energy ${number(data, "energy", 2)}`,
+    ].join(" · "),
+    details: data.day === undefined ? [] : [`day       ${String(data.day)}`],
+  }
+}
+
+const tickBlock = (event: VigilEvent): Block => {
+  const data = event.data
+  const drives = drivesLine(data.drives)
+  return {
+    headline: [
+      `calls ${number(data, "toolCalls")}`,
+      `tokens ${number(data, "inputTokens")}/${number(data, "outputTokens")}`,
+      `episode ${String(data.episode ?? "-")}`,
+      `focus ${String(data.focus ?? "-")}`,
+      `energy ${number(data, "energy", 2)}`,
+    ].join(" · "),
+    details: drives ? [`drives   ${drives}`] : [],
+  }
+}
+
+const callBlock = (event: VigilEvent, color: boolean): Block => {
+  const call = event.data as { name?: unknown; ok?: unknown; content?: unknown }
+  return {
+    headline: `${String(call.name ?? "call")}  ${paint(`ok=${String(call.ok === true)}`, call.ok === true ? "green" : "red", color)}`,
+    details: call.content === undefined ? [] : [String(call.content)],
+  }
+}
+
+const genericBlock = (event: VigilEvent, color: boolean): Block => ({
+  headline: Object.entries(event.data)
     .filter(([, value]) => isPrimitive(value))
     .map(([key, value]) => field(key, value, color))
-    .join(" ")
-  return oneLine(fields)
+    .join(" · "),
+  details: [],
+})
+
+const blockFor = (event: VigilEvent, color: boolean): Block => {
+  switch (event.type) {
+    case "vigil.identity":
+      return identityBlock(event, color)
+    case "vigil.room":
+      return roomBlock(event)
+    case "vigil.woke":
+      return wokeBlock(event)
+    case "vigil.breath":
+      return breathBlock(event)
+    case "vigil.tick":
+      return tickBlock(event)
+    case "computer.call":
+      return callBlock(event, color)
+    default:
+      return genericBlock(event, color)
+  }
 }
+
+/**
+ * The compact, human part of a tail block: what the event is about.
+ * Special cases make the harness's own events read like sentences.
+ */
+export const summarize = (event: VigilEvent, color = false): string => blockFor(event, color).headline
 
 /** One event as a single JSONL line. */
 export const renderJsonl = (event: VigilEvent): string => `${JSON.stringify(event)}\n`
 
-/** Options for one readable tail line. */
+/** Options for one readable tail block. */
 export interface TailOptions {
   readonly color?: boolean
-  /** Terminal width to wrap a long summary to; defaults to stderr's width when it has one. */
+  /** Terminal width to wrap to; defaults to stderr's width when it has one. */
   readonly columns?: number
 }
 
 /**
- * One event as a readable line: time, source, type, summary.
- *
- * The summary wraps at the terminal width when one is known, with a hanging
- * indent so continuation lines line up under it; ANSI codes survive the wrap.
+ * One event as a readable block: a header line (time, kind, headline), then
+ * indented details. Everything wraps at the terminal width when one is known;
+ * ANSI codes survive the wrap.
  */
 export const renderTail = (event: VigilEvent, options: TailOptions = {}): string => {
   const color = options.color ?? colorsAvailable()
-  const time = paint(clockTime(event.ts), "gray", color)
-  const source = paint(padColumns(event.source, 8), "gray", color)
-  const type = paint(padColumns(event.type, 26), typeColor(event.type), color)
-  const head = `${time}  ${source}  ${type}  `
-  const indent = Bun.stringWidth(head)
   const columns = options.columns ?? terminalColumns()
-  const width = columns === undefined ? undefined : columns - indent
-  const summary = summarize(event, color)
-  const body =
-    width === undefined || width < MIN_WRAP_WIDTH
-      ? summary
-      : Bun.wrapAnsi(summary, width, { hard: true })
-          .split("\n")
-          .join(`\n${" ".repeat(indent)}`)
-  return `${head}${body}\n`
+  const kind = paint(padColumns(kindOf(event.type), KIND_WIDTH), typeColor(event.type), color)
+  const head = `${paint(clockTime(event.ts), "gray", color)}  ${kind}  `
+  const indent = " ".repeat(Bun.stringWidth(head))
+
+  const wrap = (text: string): string => {
+    const width = columns === undefined ? undefined : columns - Bun.stringWidth(indent)
+    if (width === undefined || width < MIN_WRAP_WIDTH) return text
+    return Bun.wrapAnsi(text, width, { hard: true }).split("\n").join(`\n${indent}`)
+  }
+
+  const { headline, details } = blockFor(event, color)
+  const lines = [`${head}${wrap(headline)}`]
+  for (const detail of details) lines.push(`${indent}${wrap(detail)}`)
+  return `${lines.join("\n")}\n`
 }

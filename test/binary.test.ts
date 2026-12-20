@@ -35,6 +35,7 @@ test(
       const room = startProcess({
         cmd: [binary, "--room", "room-bin", "--world", join(runDir, "world"), "--data", join(runDir, "data")],
         cwd: scratch,
+        logFile: join(runDir, "data", "log", "events.jsonl"),
         env: {
           ...process.env,
           // No real model calls from a test: the first beat fails fast offline.
@@ -47,13 +48,13 @@ test(
 
       try {
         await room.waitFor('"type":"vigil.ready"')
-        expect(room.stdout()).toContain('"room":"room-bin"')
+        expect(room.log()).toContain('"room":"room-bin"')
         expect(existsSync(join(runDir, "world", "orders", "room-bin"))).toBe(true)
         expect(existsSync(join(runDir, "data", "vigil.db"))).toBe(true)
 
-        const { code, stdout } = await room.stop("SIGTERM")
+        const { code } = await room.stop("SIGTERM")
         expect(code).toBe(0)
-        expect(stdout).toContain('"type":"vigil.shutdown"')
+        expect(room.log()).toContain('"type":"vigil.shutdown"')
       } finally {
         room.proc.kill("SIGKILL")
       }

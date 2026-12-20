@@ -1,8 +1,10 @@
 import { BunRuntime } from "@effect/platform-bun"
 import { Cause, Effect, Exit, Runtime } from "effect"
+import { mkdirSync } from "node:fs"
+import { join } from "node:path"
 import { startLife } from "../harness/life"
 import { makeEventLog } from "../logging/event-log"
-import { stderrSink, stdoutSink } from "../logging/sinks"
+import { fileSink, stderrSink } from "../logging/sinks"
 import { localEmbedding } from "../memory/embedding"
 import { makeMemory } from "../memory/memory"
 import type { RoomLayout } from "./room"
@@ -27,7 +29,12 @@ const cleanInterruptTeardown: Runtime.Teardown = (exit, onExit) => {
 export const roomMain = (room: RoomLayout, operatorNotes: readonly string[] = []) =>
   Effect.scoped(
     Effect.gen(function* () {
-      const log = makeEventLog({ jsonl: stdoutSink, tail: stderrSink })
+      // The terminal is for the human view: the raw JSONL stream goes to a file in the room.
+      const log = yield* Effect.sync(() => {
+        const logDir = join(room.data, "log")
+        mkdirSync(logDir, { recursive: true })
+        return makeEventLog({ jsonl: fileSink(join(logDir, "events.jsonl")), tail: stderrSink })
+      })
       yield* Effect.sync(() =>
         log.emit({
           type: "vigil.room",

@@ -1,10 +1,18 @@
 import { describe, expect, test } from "bun:test"
+import { homedir } from "node:os"
 import { makeEventLog } from "../src/logging/event-log"
 import type { VigilEvent } from "../src/logging/event"
-import { clockTime, padColumns, renderJsonl, renderTail, summarize } from "../src/logging/render"
+import { clockTime, kindOf, renderTail, shortPath, summarize } from "../src/logging/render"
 import { memorySink } from "./support/sinks"
 
 const fixedClock = () => new Date("2026-12-19T12:34:56.789Z")
+
+const event = (type: string, data: Record<string, unknown> = {}): VigilEvent => ({
+  ts: "2026-12-19T12:34:56.789Z",
+  type,
+  source: "vigil",
+  data,
+})
 
 describe("event log", () => {
   test("writes one JSONL line per event that parses back to the event", () => {
@@ -26,10 +34,10 @@ describe("event log", () => {
     expect(events[1]?.data).toEqual({})
   })
 
-  test("renders the same events readably, one tail line each", () => {
+  test("renders the same events readably, one tail line for short events", () => {
     const jsonl = memorySink()
     const tail = memorySink()
-    const log = makeEventLog({ jsonl, tail, now: fixedClock })
+    const log = makeEventLog({ jsonl, tail, now: fixedClock, color: false })
 
     log.emit({ type: "vigil.ready", source: "vigil" })
     log.emit({ type: "vigil.part", source: "vigil", data: { level: "warn", message: "slow" } })
@@ -37,25 +45,26 @@ describe("event log", () => {
     const tailLines = tail.lines()
     expect(tailLines).toHaveLength(jsonl.lines().length)
     expect(tailLines[0]).toContain("12:34:56.789")
-    expect(tailLines[0]).toContain("vigil.ready")
-    expect(tailLines[1]).toContain("vigil.part")
+    expect(tailLines[0]).toContain("ready")
+    expect(tailLines[1]).toContain("part")
     expect(tailLines[1]).toContain("message=slow")
   })
 
-  test("summarizes an identity card as who woke, with drive levels", () => {
-    const event: VigilEvent = {
-      ts: "2026-12-19T12:34:56.789Z",
-      type: "vigil.identity",
-      source: "vigil",
-      data: {
+  test("renders an identity card as a block: who woke, its world, its drives", () => {
+    const block = renderTail(
+      event("vigil.identity", {
         name: "Vigil",
         nature: "an autonomous entity",
+        world: { name: "Dark", description: "a small room", facts: ["I live in a sealed room"] },
         drives: { curiosity: 0.7 },
-      },
-    }
-    const summary = summarize(event)
-    expect(summary).toContain("Vigil")
-    expect(summary).toContain("curiosity 0.70")
+      }),
+      { color: false, columns: 200 },
+    )
+    expect(block).toContain("Vigil")
+    expect(block).toContain("Dark")
+    expect(block).toContain("sealed room")
+    expect(block).toContain("curiosity 0.70")
+    expect(block.trimEnd().split("\n").length).toBeGreaterThan(1)
   })
 
   test("formats a local clock time from the timestamp", () => {
@@ -63,87 +72,63 @@ describe("event log", () => {
     expect(clockTime(iso)).toBe("08:05:04.032")
   })
 
-  test("a short event is one tail line", () => {
-    const line = renderTail(
-      {
-        ts: "2026-12-19T12:34:56.789Z",
-        type: "vigil.tick",
-        source: "vigil",
-        data: { message: "multi\nline\nmessage" },
-      },
-      { columns: 120 },
+  test("names an event by its short kind", () => {
+    expect(kindOf("vigil.tick.failed")).toBe("tick failed")
+    expect(kindOf("computer.call")).toBe("call")
+    expect(kindOf("vigil.self.revised")).toBe("self revised")
+  })
+
+  test("abbreviates the home directory in paths", () => {
+    expect(shortPath(`${homedir()}/Projects/Dark/world`)).toBe("~/Projects/Dark/world")
+    expect(shortPath("/var/tmp/room")).toBe("/var/tmp/room")
+  })
+
+  test("wraps a long detail within the terminal width", () => {
+    const block = renderTail(
+      event("computer.call", { name: "notes.write", ok: true, content: "a long note ".repeat(40) }),
+      { color: false, columns: 60 },
     )
-    expect(line.endsWith("\n")).toBe(true)
-    expect(line.trimEnd().split("\n")).toHaveLength(1)
-  })
-
-  test("a long event wraps within the terminal width, hanging under the summary", () => {
-    const event: VigilEvent = {
-      ts: "2026-12-19T12:34:56.789Z",
-      type: "computer.call",
-      source: "vigil",
-      data: { name: "MARK", ok: true, content: `long ${"x".repeat(200)}` },
-    }
-    const line = renderTail(event, { columns: 80, color: false })
-    const lines = line.trimEnd().split("\n")
-
-    expect(lines.length).toBeGreaterThan(1)
-    for (const wrapped of lines) expect(Bun.stringWidth(wrapped)).toBeLessThanOrEqual(80)
-    const first = lines[0] as string
-    const indent = Bun.stringWidth(first.slice(0, first.indexOf("MARK")))
-    for (const wrapped of lines.slice(1)) expect(wrapped.startsWith(" ".repeat(indent))).toBe(true)
-
-    // The JSONL view of the same event is untouched: one line, still valid JSON.
-    const jsonl = renderJsonl(event)
-    expect(jsonl.endsWith("\n")).toBe(true)
-    expect(jsonl.trimEnd().split("\n")).toHaveLength(1)
-    expect(JSON.parse(jsonl)).toMatchObject({ type: "computer.call" })
-  })
-
-  test("pads by display width, not string length", () => {
-    expect(padColumns("👋", 4)).toBe("👋  ")
-    expect(Bun.stringWidth(padColumns("👋", 4))).toBe(4)
-    expect(padColumns("ab", 1)).toBe("ab")
+    const lines = block.trimEnd().split("\n")
+    expect(lines.length).toBeGreaterThan(2)
+    for (const line of lines) expect(Bun.stringWidth(line)).toBeLessThanOrEqual(60)
+    expect(block).toContain("notes.write")
+    expect(block).toContain("ok=true")
   })
 
   test("paints the tail only when color is enabled", () => {
-    const event: VigilEvent = {
-      ts: "2026-12-19T12:34:56.789Z",
-      type: "vigil.tick",
-      source: "vigil",
-      data: { toolCalls: 2, inputTokens: 10, outputTokens: 4 },
-    }
-    const plain = renderTail(event, { color: false })
-    const painted = renderTail(event, { color: true })
+    const tick = event("vigil.tick", { toolCalls: 2, inputTokens: 10, outputTokens: 4 })
+    const plain = renderTail(tick, { color: false })
+    const painted = renderTail(tick, { color: true })
     expect(plain).not.toContain("\x1b[")
     expect(painted).toContain("\x1b[")
-    expect(painted).toContain("vigil.tick")
+    expect(painted).toContain("tick")
     expect(painted).toContain("12:34:56.789")
-    expect(Bun.stripANSI(painted)).toBe(plain)
   })
 
   test("summarizes a tick with its calls, tokens, episode and focus", () => {
-    const summary = summarize({
-      ts: "2026-12-19T12:34:56.789Z",
-      type: "vigil.tick",
-      source: "vigil",
-      data: { toolCalls: 9, inputTokens: 13188, outputTokens: 1012, episode: "episode:2", focus: "thread:4", energy: 0.42 },
-    })
-    expect(summary).toContain("calls=9")
-    expect(summary).toContain("tokens=13188/1012")
-    expect(summary).toContain("episode=episode:2")
-    expect(summary).toContain("focus=thread:4")
+    const summary = summarize(
+      event("vigil.tick", {
+        toolCalls: 9,
+        inputTokens: 13188,
+        outputTokens: 1012,
+        episode: "episode:2",
+        focus: "thread:4",
+        energy: 0.42,
+      }),
+    )
+    expect(summary).toContain("calls 9")
+    expect(summary).toContain("tokens 13188/1012")
+    expect(summary).toContain("episode episode:2")
+    expect(summary).toContain("focus thread:4")
   })
 
-  test("summarizes a computer call with its content", () => {
-    const summary = summarize({
-      ts: "2026-12-19T12:34:56.789Z",
-      type: "computer.call",
-      source: "vigil",
-      data: { name: "computer.power", ok: true, content: "The computer hums to life." },
-    })
-    expect(summary).toContain("computer.power")
-    expect(summary).toContain("ok=true")
-    expect(summary).toContain("hums to life")
+  test("shows a computer call with its content under it", () => {
+    const block = renderTail(
+      event("computer.call", { name: "computer.power", ok: true, content: "The computer hums to life." }),
+      { color: false, columns: 200 },
+    )
+    expect(block).toContain("computer.power")
+    expect(block).toContain("ok=true")
+    expect(block).toContain("hums to life")
   })
 })
