@@ -11,7 +11,7 @@ import { localDayName } from "../../src/vigil/mind/rhythm/moment"
 import type { Savant } from "../../src/providers/subq/savant"
 import type { Cron } from "../../src/vigil/mind/sleep/schedule"
 import { NOW } from "../support/fixtures"
-import { scriptedModel } from "../support/ports"
+import { reportingUsage, scriptedModel } from "../support/ports"
 import { memorySink } from "../support/sinks"
 
 test("operator notes become durable inbox inputs, not a conversation", () => {
@@ -42,8 +42,9 @@ test(
       },
     }
     const model = scriptedModel({ text: "I woke up and noticed the lamp arrived. I want to know my room." })
+    const reporting = reportingUsage(model, { input: 120, output: 30, reasoning: 12 })
     const savant: Savant = {
-      ...model,
+      ...reporting,
       generate: () =>
         Effect.succeed(
           JSON.stringify({
@@ -89,6 +90,25 @@ test(
     }
     // Closing the scope ran the finalizers: the room said goodbye.
     expect(types).toContain("vigil.shutdown")
+
+    // Every event of the boot carries the same envelope: which room, which
+    // tick, which boot, and one trace tying the whole life together.
+    const envelopes = events.map((event) => event.envelope)
+    expect(envelopes.every((envelope) => envelope !== undefined)).toBe(true)
+    for (const envelope of envelopes) {
+      expect(envelope?.room).toBe("room-test")
+      expect(envelope?.boot).toBe(1)
+      expect(envelope?.tick).toBeGreaterThanOrEqual(1)
+    }
+    expect(typeof envelopes[0]?.traceId).toBe("string")
+    expect(envelopes[0]?.traceId?.length).toBeGreaterThan(0)
+    expect(new Set(envelopes.map((envelope) => envelope?.traceId)).size).toBe(1)
+
+    // The tick's body: its beat, how long it took, and what the model reasoned.
+    const tickEvent = events.find((event) => event.type === "vigil.tick")
+    expect(tickEvent?.data.beat).toBe(1)
+    expect(typeof tickEvent?.data.durationMs).toBe("number")
+    expect(tickEvent?.data.reasoningTokens).toBe(12)
 
     // The operator's note was lived as an input, and the first beat of a life
     // asks the model for high reasoning while it invents its own goals.
@@ -162,6 +182,72 @@ test(
     }
 
     expect(model.turns[0]?.prompt).toContain("energy feels burning")
+  },
+  { timeout: 120_000 },
+)
+
+test(
+  "a restart's lost time is announced on the first tick and not repeated on the next",
+  async () => {
+    const jsonl = memorySink()
+    const log = makeEventLog({ jsonl, tail: memorySink() })
+    const memory = makeMemory({ now: () => NOW })
+    const world = mkdtempSync(join(tmpdir(), "dark-harness-"))
+    const cron: Cron = { schedule: () => ({ stop: () => {} }) }
+    const model = scriptedModel({ text: "I am back." })
+    const savant: Savant = {
+      ...model,
+      generate: () =>
+        Effect.succeed(
+          JSON.stringify({
+            episode: "I am back.",
+            linger: null,
+            openLoops: { add: [], complete: [], abandon: [] },
+            focus: null,
+          }),
+        ),
+    }
+    // Ten minutes down: ten world beats passed unlived, none announced yet.
+    memory.saveLife({
+      bornAt: new Date(Date.now() - 60 * 60_000).toISOString(),
+      worldBeats: 100,
+      livedTicks: 90,
+      boots: 1,
+      lastSeenAt: new Date(Date.now() - 10 * 60_000).toISOString(),
+    })
+
+    try {
+      await Effect.runPromise(
+        Effect.gen(function* () {
+          const scope = yield* Scope.make()
+          yield* startLife({
+            log,
+            memory,
+            roomId: "room-test",
+            worldDir: world,
+            model: savant,
+            decide: () => Effect.succeed([]),
+            cron,
+            // The floor, so the second beat comes right after the first.
+            breath: { baseMs: 1, floorMs: 1, ceilingMs: 1 },
+          }).pipe(Scope.provide(scope))
+
+          const deadline = Date.now() + 60_000
+          const lived = () => (jsonl.text().match(/"type":"vigil.tick"/g) ?? []).length
+          while (lived() < 2) {
+            if (Date.now() > deadline) throw new Error(`the room never lived twice:\n${jsonl.text()}`)
+            yield* Effect.sleep("10 millis")
+          }
+          yield* Scope.close(scope, Exit.void)
+        }),
+      )
+    } finally {
+      rmSync(world, { recursive: true, force: true })
+    }
+
+    // The gap is news once: spoken on the first beat back, quiet on the next.
+    expect(model.turns[0]?.prompt).toContain("Some time passed while I was out.")
+    expect(model.turns[1]?.prompt).not.toContain("Some time passed while I was out.")
   },
   { timeout: 120_000 },
 )

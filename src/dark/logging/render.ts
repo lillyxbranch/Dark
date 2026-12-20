@@ -1,6 +1,6 @@
 import { homedir } from "node:os"
 import { oneLine } from "../../shared/text"
-import type { VigilEvent } from "./event"
+import type { EventEnvelope, VigilEvent } from "./event"
 
 const pad = (value: number, width = 2): string => String(value).padStart(width, "0")
 
@@ -65,6 +65,20 @@ const field = (key: string, value: unknown, color: boolean): string => {
 
 const number = (data: Readonly<Record<string, unknown>>, key: string, digits = 0): string =>
   typeof data[key] === "number" ? (data[key] as number).toFixed(digits) : String(data[key] ?? "-")
+
+/** A duration as the tail reads it: milliseconds under a second, seconds above. */
+export const durationText = (ms: number): string =>
+  ms < 1000 ? `${Math.round(ms)}ms` : `${(ms / 1000).toFixed(1)}s`
+
+/** The envelope as the tail's short locator: `room-01 t5 b2`. */
+export const envelopeTag = (envelope: EventEnvelope | undefined): string => {
+  if (envelope === undefined) return ""
+  return [
+    ...(envelope.room === undefined ? [] : [envelope.room]),
+    ...(envelope.tick === undefined ? [] : [`t${envelope.tick}`]),
+    ...(envelope.boot === undefined ? [] : [`b${envelope.boot}`]),
+  ].join(" ")
+}
 
 /** The short word an event is known by: `vigil.tick.failed` -> `tick failed`. */
 export const kindOf = (type: string): string => type.replace(/^(vigil|computer)\./, "").replaceAll(".", " ")
@@ -198,10 +212,19 @@ const tickBlock = (event: VigilEvent): Block => {
       ? []
       : [`effort ${String(data.effort)}${data.effortSource === undefined ? "" : ` (${String(data.effortSource)})`}`]
   const cached = typeof data.cachedTokens === "number" && data.cachedTokens > 0 ? [`cached ${data.cachedTokens}`] : []
+  const beat = typeof data.beat === "number" ? [`beat ${data.beat}`] : []
+  const duration = typeof data.durationMs === "number" ? [durationText(data.durationMs)] : []
+  const reasoning =
+    typeof data.reasoningTokens === "number" && data.reasoningTokens > 0
+      ? [`reasoning ${data.reasoningTokens}`]
+      : []
   return {
     headline: [
+      ...beat,
+      ...duration,
       `calls ${number(data, "toolCalls")}`,
       `tokens ${number(data, "inputTokens")}/${number(data, "outputTokens")}`,
+      ...reasoning,
       ...cached,
       String(data.episode ?? "-"),
       `focus ${String(data.focus ?? "-")}`,
@@ -283,7 +306,9 @@ export const renderTail = (event: VigilEvent, options: TailOptions = {}): string
   const color = options.color ?? colorsAvailable()
   const columns = options.columns ?? terminalColumns()
   const kind = paint(padColumns(kindOf(event.type), KIND_WIDTH), typeColor(event.type), color)
-  const head = `${paint(clockTime(event.ts), "gray", color)}  ${kind}  `
+  const tag = envelopeTag(event.envelope)
+  const where = tag === "" ? "" : `${paint(tag, "gray", color)}  `
+  const head = `${paint(clockTime(event.ts), "gray", color)}  ${kind}  ${where}`
   const indent = " ".repeat(Bun.stringWidth(head))
 
   const wrap = (text: string): string => {

@@ -2,6 +2,8 @@ import { describe, expect, test } from "bun:test"
 import { Effect, Fiber, Ref } from "effect"
 import { TestClock } from "effect/testing"
 import {
+  applyPace,
+  arrive,
   type Breath,
   defaultBreathConfig,
   energyOf,
@@ -217,6 +219,42 @@ describe("heartbeat: living on a breath", () => {
 
     expect(result.ticks[1]).toEqual(["a knock"])
     expect(result.intervalMs).toBe(defaultBreathConfig.floorMs)
+  })
+
+  test("a pace update is waited as its pace, not stretched by the next idle beat", async () => {
+    const result = await Effect.runPromise(
+      Effect.provide(
+        Effect.gen(function* () {
+          const breath = yield* Ref.make(arrive(firstBreath(DAY)))
+          const ticks = yield* Ref.make(0)
+          const fiber = yield* heartbeat({
+            interval: "1 minute",
+            breath,
+            day: Effect.succeed(DAY),
+            cost: 0,
+            tick: () =>
+              Effect.gen(function* () {
+                const count = yield* Ref.updateAndGet(ticks, (made) => made + 1)
+                // Snap picks an eager pace on the first beat.
+                if (count === 1) yield* Ref.update(breath, (before) => applyPace(before, "eager"))
+              }),
+          }).pipe(Effect.forkChild)
+
+          // The wait after the pace is the pace itself: 8 s.
+          yield* TestClock.adjust("8 seconds")
+          const atEight = yield* Ref.get(ticks)
+          // Without the skipped growth the next wait would be 12 s; with it, 8 s.
+          yield* TestClock.adjust("8 seconds")
+          const atSixteen = yield* Ref.get(ticks)
+          yield* Fiber.interrupt(fiber)
+          return { atEight, atSixteen }
+        }),
+        TestClock.layer(),
+      ),
+    )
+
+    expect(result.atEight).toBe(2)
+    expect(result.atSixteen).toBe(3)
   })
 
   test("a spent budget slows the heartbeat", async () => {

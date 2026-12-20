@@ -129,6 +129,19 @@ export const NOVELTY_HALF_LIFE_MS = 10 * 60_000
 export const MIN_URGENCY = 0.25
 /** Even a long-familiar goal keeps some freshness: novelty never reaches 0. */
 export const NOVELTY_FLOOR = 0.5
+/** How many beats one focus may be held before it starts to feel stale. */
+export const STAGNATION_BEATS = 4
+/** Past that, a stale focus loses half of its remaining grip every this many beats. */
+export const FATIGUE_HALF_LIFE_BEATS = STAGNATION_BEATS
+
+/**
+ * How much a focus held for this many beats still grips me: whole while it is
+ * fresh, then halving with every further half-life. Holding one thing forever
+ * cannot outrank a livelier goal forever - but a stale goal is still preferred
+ * on a tie, and moving attention never closes it.
+ */
+export const gripOf = (focusStreak: number): number =>
+  focusStreak <= STAGNATION_BEATS ? 1 : 0.5 ** ((focusStreak - STAGNATION_BEATS) / FATIGUE_HALF_LIFE_BEATS)
 
 /** Milliseconds since an ISO timestamp, never negative; an unreadable one is no time at all. */
 const elapsed = (from: string, at: Date): number => {
@@ -254,10 +267,21 @@ export interface AttendInput {
   readonly at: Date
   /** The goal I was attending to when I last rested. */
   readonly carried?: Thread | null
+  /** How many consecutive beats the carried goal has been held; past the threshold its grip decays. */
+  readonly focusStreak?: number
   /** What woke this tick, in order. */
   readonly inbox?: readonly string[]
   /** Optional 0..1 drive relevance scores by thread id (from Snap). */
   readonly relevanceOverrides?: Readonly<Record<string, number>>
+}
+
+/** The carried goal while its grip holds, else the liveliest goal that is not it. */
+const heldFocus = (carried: Thread, ranked: readonly GoalScore[], focusStreak: number): Thread => {
+  const grip = gripOf(focusStreak)
+  if (grip === 1) return carried
+  const carriedScore = ranked.find((entry) => entry.thread.id === carried.id)?.score ?? 0
+  const livelier = ranked.find((entry) => entry.thread.id !== carried.id)
+  return livelier !== undefined && livelier.score > carriedScore * grip ? livelier.thread : carried
 }
 
 /**
@@ -265,9 +289,11 @@ export interface AttendInput {
  *
  * A carried goal that is still open keeps the focus - intention persists until
  * it is completed or abandoned, not merely until something else looks shinier.
- * A high-salience input cuts in: attention goes to the goal it speaks to (or,
- * if it is about nothing I carry, to the input itself for this tick), while my
- * carried goal waits where it was.
+ * But a focus held too long goes stale: past STAGNATION_BEATS its pull decays
+ * exponentially, and a fresher goal can take attention while the old goal
+ * stays open where it was. A high-salience input cuts in: attention goes to the
+ * goal it speaks to (or, if it is about nothing I carry, to the input itself
+ * for this tick), while my carried goal waits where it was.
  */
 export const attend = (input: AttendInput): Attention => {
   const ranked = rankGoals(input.goals, input.drives, input.at, input.relevanceOverrides)
@@ -276,7 +302,12 @@ export const attend = (input: AttendInput): Attention => {
       ? null
       : (input.goals.find((goal) => goal.id === input.carried?.id) ?? null)
   const interruption = interruptionOf(input.inbox ?? [], ranked, input.drives)
-  const focus = interruption === null ? (carried ?? ranked[0]?.thread ?? null) : interruption.goal
+  const focus =
+    interruption !== null
+      ? interruption.goal
+      : carried === null
+        ? (ranked[0]?.thread ?? null)
+        : heldFocus(carried, ranked, input.focusStreak ?? 0)
   return { focus, carried, ranked, interruption }
 }
 

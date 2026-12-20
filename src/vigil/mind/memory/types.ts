@@ -138,6 +138,12 @@ export interface DayPageInput {
   readonly day: string
   /** The night's summary of that day. */
   readonly page: string
+  /**
+   * The last episode the page was written from. When the day has grown past
+   * it, the write is refused: a final page never closes over an episode it
+   * did not see.
+   */
+  readonly through?: MemoryId
 }
 
 /** One input waiting in the durable inbox: an operator note, a chat line, a clock event. */
@@ -179,9 +185,13 @@ export interface LifeRecord {
 /** One day of Vigil's life: its page, how many episodes it held, when it was written. */
 export interface DayPage {
   readonly day: string
-  /** The consolidated summary, `null` until the day has been written up. */
+  /**
+   * The day's page: a running digest of new episodes while the day is lived,
+   * replaced by the final summary once the day has been written up.
+   */
   readonly page: string | null
   readonly episodeCount: number
+  /** When the final page was written; `null` while the day is still open. */
   readonly consolidatedAt: string | null
 }
 
@@ -212,7 +222,7 @@ export interface EntityMemory {
   readonly entity: string
   /** The current belief(s) about the entity. */
   readonly current: readonly Note[]
-  /** Superseded versions, newest first - what was believed before. */
+  /** Superseded versions and set-aside notes, newest first - what was believed before. */
   readonly history: readonly Note[]
   readonly episodes: readonly Episode[]
   readonly links: readonly Link[]
@@ -269,6 +279,12 @@ export interface MemoryOptions {
   readonly embedder?: Embedder
 }
 
+/** A current note's stored vector, read where it lives: what semantic work compares. */
+export interface NoteVector {
+  readonly id: MemoryId
+  readonly embedding: Float32Array
+}
+
 export interface Memory {
   readonly writeEpisode: (input: EpisodeInput) => Episode
   readonly writeNote: (input: NoteInput) => Note
@@ -283,14 +299,15 @@ export interface Memory {
   readonly recall: (query: string | readonly string[], k: number) => readonly RecallHit[]
   readonly openLoops: () => readonly Thread[]
   readonly dayPage: (day: string) => DayPage | null
+  /** Write a day's final page. A day already written up is final and never rewritten. */
   readonly writeDayPage: (input: DayPageInput) => DayPage
   readonly link: (from: MemoryId, to: MemoryId, rel: string) => Link
   readonly touch: (id: MemoryId) => TouchedMemory | null
-  /** Days with episodes whose page is missing or older than their latest episode. */
+  /** Days with episodes whose page has not been written up yet. */
   readonly unconsolidatedDays: () => readonly string[]
   /** Every episode of one day, oldest first. */
   readonly episodesOfDay: (day: string) => readonly Episode[]
-  /** Every written day page, oldest day first. */
+  /** Every written-up day page, oldest day first. */
   readonly dayPages: () => readonly DayPage[]
   /** Episodes not yet distilled into facts and reflections, oldest first. */
   readonly undistilledEpisodes: (limit: number) => readonly Episode[]
@@ -302,6 +319,8 @@ export interface Memory {
   readonly archiveNote: (id: MemoryId) => Note | null
   /** Notes currently in play: valid and not archived, oldest first. */
   readonly currentNotes: () => readonly Note[]
+  /** The stored vectors of those notes that have one, oldest first. */
+  readonly currentNoteVectors: () => readonly NoteVector[]
   /** The newest current notes first, bounded - what a linking pass considers. */
   readonly recentNotes: (limit: number) => readonly Note[]
   /**
@@ -337,6 +356,10 @@ export interface Memory {
   readonly readState: (key: string) => string | null
   /** Keep a harness fact; writing the same key again replaces it. */
   readonly writeState: (key: string, value: string) => void
+  /** Every harness fact whose key starts with `prefix`, in key order. */
+  readonly readStates: (prefix: string) => readonly { readonly key: string; readonly value: string }[]
+  /** Forget one harness fact; a key that was never written is a no-op. */
+  readonly deleteState: (key: string) => void
   /** A durable counter (the room's quotas), or null if never written. */
   readonly readCounter: (key: string) => string | null
   /** Keep a durable counter; writing the same key again replaces it. */
@@ -370,5 +393,11 @@ export interface Memory {
    * free pages back to the filesystem. Returns what it reclaimed.
    */
   readonly maintain: (before: string) => MaintenanceReport
+  /**
+   * Fold the write-ahead log back into the database file when nothing blocks
+   * it. Called after consolidation's write burst; safe at any time.
+   */
+  readonly checkpoint: () => void
+  /** Close the database and release the room it was mounted as. */
   readonly close: () => void
 }

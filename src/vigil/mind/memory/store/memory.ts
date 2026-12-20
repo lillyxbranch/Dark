@@ -1,4 +1,4 @@
-import { encodeEmbedding } from "../retrieval/embedding"
+import { encodeEmbedding, embeddingView } from "../retrieval/embedding"
 import { makeRecallStore } from "../retrieval/recall"
 import {
   type DayRow,
@@ -14,7 +14,7 @@ import {
   toNote,
   toThread,
 } from "./rows"
-import { openMemoryDatabase } from "./schema"
+import { closeMemoryDatabase, openMemoryDatabase } from "./schema"
 import { makeStateStore } from "./state"
 import { BEATS_PER_DAY } from "../../rhythm/moment"
 import { clamp } from "../../../../shared/text"
@@ -143,26 +143,38 @@ export const makeMemory = (options: MemoryOptions = {}): Memory => {
   `)
   const touchThread = db.prepare(`UPDATE threads SET last_touched = ? WHERE id = ? RETURNING *`)
   const openThreads = db.prepare(`SELECT * FROM threads WHERE status = 'open' ORDER BY last_touched DESC, id DESC`)
-  // Writing an episode counts it into its day, creating the day on first sight.
+  // Writing an episode counts it into its day and extends the day's running
+  // digest - both in the same transaction, so the page never misses an episode
+  // and a reader never sees half of one. A day already written up is final.
   const bumpDay = db.prepare(`
     INSERT INTO days (day, episode_count) VALUES (?, 1)
     ON CONFLICT(day) DO UPDATE SET episode_count = episode_count + 1
   `)
+  const digestDay = db.prepare(`
+    UPDATE days
+    SET page = CASE WHEN page IS NULL OR page = '' THEN ? ELSE page || char(10) || ? END
+    WHERE day = ? AND consolidated_at IS NULL
+  `)
+  // The day's final page: written once, and only from the episodes it saw.
+  // `through` is the last episode id the model read; if the day has grown past
+  // it, the write is refused rather than closing over an episode it never saw.
   const writeDay = db.prepare(`
     INSERT INTO days (day, page, episode_count, consolidated_at)
     VALUES (?, ?, (SELECT COUNT(*) FROM episodes WHERE day = ?), ?)
     ON CONFLICT(day) DO UPDATE SET page = excluded.page,
       episode_count = excluded.episode_count, consolidated_at = excluded.consolidated_at
+    WHERE days.consolidated_at IS NULL
+      AND (? < 0 OR (SELECT COALESCE(MAX(id), 0) FROM episodes WHERE day = excluded.day) = ?)
   `)
   const getDay = db.prepare(`SELECT * FROM days WHERE day = ?`)
   const pendingDaysStmt = db.prepare(`
     SELECT day FROM days d
-    WHERE d.page IS NULL
-       OR d.consolidated_at < (SELECT MAX(e.ts) FROM episodes e WHERE e.day = d.day)
+    WHERE d.consolidated_at IS NULL
+      AND EXISTS (SELECT 1 FROM episodes e WHERE e.day = d.day)
     ORDER BY d.day
   `)
   const episodesOfDayStmt = db.prepare(`${EPISODE_SELECT} WHERE e.day = ? ORDER BY e.id`)
-  const allDayPagesStmt = db.prepare(`SELECT * FROM days WHERE page IS NOT NULL ORDER BY day`)
+  const allDayPagesStmt = db.prepare(`SELECT * FROM days WHERE consolidated_at IS NOT NULL ORDER BY day`)
   const undistilledStmt = db.prepare(`${EPISODE_SELECT} WHERE e.distilled_at IS NULL ORDER BY e.id LIMIT ?`)
   const markDistilledStmt = db.prepare(
     `UPDATE episodes SET distilled_at = ? WHERE id = ? AND distilled_at IS NULL`,
@@ -184,6 +196,10 @@ export const makeMemory = (options: MemoryOptions = {}): Memory => {
   `)
   const currentNotesStmt = db.prepare(
     `SELECT * FROM notes WHERE valid_to IS NULL AND archived_at IS NULL ORDER BY id`,
+  )
+  // Only the bytes a semantic pass compares: no row is decoded just to be read.
+  const currentNoteVectorsStmt = db.prepare(
+    `SELECT id, embedding FROM notes WHERE embedding IS NOT NULL AND valid_to IS NULL AND archived_at IS NULL ORDER BY id`,
   )
   const recentNotesStmt = db.prepare(
     `SELECT * FROM notes WHERE valid_to IS NULL AND archived_at IS NULL ORDER BY id DESC LIMIT ?`,
@@ -347,6 +363,7 @@ export const makeMemory = (options: MemoryOptions = {}): Memory => {
           input.workKey ?? null,
         ) as { id: number }
         bumpDay.run(day)
+        digestDay.run(`- ${input.summary}`, `- ${input.summary}`, day)
         return row
       })()
       return toEpisode(getEpisode.get(inserted.id) as EpisodeRow)
@@ -398,8 +415,8 @@ export const makeMemory = (options: MemoryOptions = {}): Memory => {
       )
       return {
         entity,
-        current: notes.filter((note) => note.validTo === null),
-        history: notes.filter((note) => note.validTo !== null),
+        current: notes.filter((note) => note.validTo === null && note.archivedAt === null),
+        history: notes.filter((note) => note.validTo !== null || note.archivedAt !== null),
         episodes,
         links,
       }
@@ -457,7 +474,9 @@ export const makeMemory = (options: MemoryOptions = {}): Memory => {
 
     writeDayPage: (input) => {
       const at = now().toISOString()
-      writeDay.run(input.day, input.page, input.day, at)
+      const through = input.through === undefined ? null : parseMemoryId(input.through)
+      const rowId = through !== null && through.type === "episode" ? through.rowId : -1
+      writeDay.run(input.day, input.page, input.day, at, rowId, rowId)
       return toDayPage(getDay.get(input.day) as DayRow)
     },
 
@@ -511,6 +530,12 @@ export const makeMemory = (options: MemoryOptions = {}): Memory => {
 
     currentNotes: () => (currentNotesStmt.all() as NoteRow[]).map(toNote),
 
+    currentNoteVectors: () =>
+      (currentNoteVectorsStmt.all() as { id: number; embedding: Uint8Array }[]).map((row) => ({
+        id: `note:${row.id}`,
+        embedding: embeddingView(row.embedding),
+      })),
+
     recentNotes: (limit) =>
       limit <= 0 ? [] : (recentNotesStmt.all(limit) as NoteRow[]).map(toNote),
 
@@ -559,6 +584,13 @@ export const makeMemory = (options: MemoryOptions = {}): Memory => {
     // groups as savepoints, so a commit may call advanceLife inside it.
     transaction: <A>(body: () => A): A => db.transaction(body)(),
 
-    close: () => db.close(),
+    // Fold the write-ahead log back into the database file after a write
+    // burst. PASSIVE never blocks a reader or writer: it checkpoints what it
+    // can and leaves the rest for the next opportunity.
+    checkpoint: () => {
+      db.run("PRAGMA wal_checkpoint(PASSIVE)")
+    },
+
+    close: () => closeMemoryDatabase(db),
   }
 }

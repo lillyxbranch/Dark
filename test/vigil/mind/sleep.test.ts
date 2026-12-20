@@ -6,9 +6,10 @@ import { join } from "node:path"
 import { makeMemory, type Memory } from "../../../src/vigil/mind/memory/store/memory"
 import { sleepJobs } from "../../../src/vigil/mind/sleep/schedule"
 import { autoLink, decay, MAX_LINK_PAIRS, nightly, rehearse, weekly } from "../../../src/vigil/mind/sleep/sleep"
+import { LINGER_NOTE_SUBJECT } from "../../../src/vigil/mind/tick/tools"
 import type { NotePairToJudge } from "../../../src/vigil/mind/subconscious"
 import { fakeSleepModel, type FakeSleepModel } from "../../support/sleep"
-import { testMemory } from "../../support/fixtures"
+import { semanticFixtureEmbedder, testMemory } from "../../support/fixtures"
 import { faultyMemory } from "../../support/faults"
 
 const NOW = new Date("2026-12-19T23:00:00.000Z")
@@ -16,6 +17,67 @@ const NOW = new Date("2026-12-19T23:00:00.000Z")
 const memory = () => testMemory({ now: () => NOW })
 
 describe("sleep: nightly", () => {
+  test("a long day makes no page call until it ends, then one page for the whole day", async () => {
+    const mind = memory()
+    for (let index = 0; index < 100; index++) {
+      const hour = String(8 + Math.floor(index / 60)).padStart(2, "0")
+      const minute = String(index % 60).padStart(2, "0")
+      mind.writeEpisode({ summary: `moment ${index}`, ts: `2026-12-19T${hour}:${minute}:00.000Z` })
+    }
+    const model = fakeSleepModel()
+    const today = { day: "2026-12-19" }
+    // One consolidation per five episodes, as the consolidator runs it.
+    for (let batch = 0; batch < 20; batch++) {
+      await Effect.runPromise(nightly({ memory: mind, model, today: () => today.day }))
+    }
+    // The day being lived is digested, never summarized: no page-model calls.
+    expect(model.dayPageCalls).toHaveLength(0)
+    expect(mind.dayPage("2026-12-19")?.consolidatedAt).toBeNull()
+    expect(mind.dayPage("2026-12-19")?.page).toContain("moment 99")
+
+    // The day ends: the page is written once, from every episode.
+    today.day = "2026-12-20"
+    await Effect.runPromise(nightly({ memory: mind, model, today: () => today.day }))
+    expect(model.dayPageCalls).toHaveLength(1)
+    expect(model.dayPageCalls[0]?.episodes).toHaveLength(100)
+    expect(mind.dayPage("2026-12-19")?.consolidatedAt).not.toBeNull()
+
+    // And never again.
+    await Effect.runPromise(nightly({ memory: mind, model, today: () => today.day }))
+    expect(model.dayPageCalls).toHaveLength(1)
+  })
+
+  test("a tick writing mid-page never leaves a page that skips its episode", async () => {
+    const mind = memory()
+    mind.writeEpisode({ summary: "the lamp was lit", ts: "2026-12-19T08:00:00.000Z" })
+    let interleaved = false
+    const model = fakeSleepModel({
+      dayPage: () => {
+        // The tick lands while the page model is thinking, as a real one would.
+        if (!interleaved) {
+          interleaved = true
+          mind.writeEpisode({ summary: "the lamp went out", ts: "2026-12-19T09:00:00.000Z" })
+        }
+        return Effect.succeed("The day the lamp went quiet.")
+      },
+    })
+
+    await Effect.runPromise(nightly({ memory: mind, model, today: () => "2026-12-20" }))
+
+    // The stale page is refused: the day stays open and its digest intact.
+    expect(mind.dayPage("2026-12-19")?.consolidatedAt).toBeNull()
+    expect(mind.dayPage("2026-12-19")?.page).not.toBe("The day the lamp went quiet.")
+
+    // The next pass sees every episode and closes the day once.
+    await Effect.runPromise(nightly({ memory: mind, model, today: () => "2026-12-20" }))
+    expect(model.dayPageCalls).toHaveLength(2)
+    expect(model.dayPageCalls[1]?.episodes.map((episode) => episode.summary)).toEqual([
+      "the lamp was lit",
+      "the lamp went out",
+    ])
+    expect(mind.dayPage("2026-12-19")?.page).toBe("The day the lamp went quiet.")
+  })
+
   test("a simulated day produces a readable day page", async () => {
     const mind = memory()
     mind.writeEpisode({ summary: "I found the lamp.", ts: "2026-12-19T08:00:00.000Z" })
@@ -63,6 +125,37 @@ describe("sleep: nightly", () => {
     const newId = about.current[0]?.id
     if (oldId === undefined || newId === undefined) throw new Error("expected both versions")
     expect(about.links).toContainEqual({ from: oldId, to: newId, rel: "supersedes" })
+  })
+
+  test("a note carries the episodes it was distilled from, not the whole batch", async () => {
+    const mind = memory()
+    const batch = Array.from({ length: 8 }, (_, index) =>
+      mind.writeEpisode({ summary: `Episode ${index}.`, ts: `2026-12-19T0${index}:00:00.000Z` }),
+    )
+    const model = fakeSleepModel({
+      extract: () =>
+        Effect.succeed([
+          {
+            kind: "fact",
+            subject: "from two",
+            text: "I came from the third and the eighth.",
+            sourceEpisodeIndices: [3, 7],
+          },
+          { kind: "fact", subject: "from all", text: "I came from everywhere." },
+          { kind: "fact", subject: "from junk", text: "My indices were nonsense.", sourceEpisodeIndices: [99, -1] },
+        ]),
+    })
+
+    await Effect.runPromise(nightly({ memory: mind, model }))
+
+    const third = batch[3]
+    const eighth = batch[7]
+    if (third === undefined || eighth === undefined) throw new Error("expected eight episodes")
+    expect(mind.rememberAbout("from two").current[0]?.sourceIds).toEqual([third.id, eighth.id])
+    // A note that names no usable episode still knows it came from this batch.
+    const wholeBatch = batch.map((episode) => episode.id)
+    expect(mind.rememberAbout("from all").current[0]?.sourceIds).toEqual(wholeBatch)
+    expect(mind.rememberAbout("from junk").current[0]?.sourceIds).toEqual(wholeBatch)
   })
 
   test("a skill note is rewritten when its procedure fails again", async () => {
@@ -228,6 +321,14 @@ describe("sleep: linking keeps discovering new notes", () => {
     expect(autoLink(mind)).toEqual([])
   })
 
+  test("the lingering thought is never linked, however much it shares", () => {
+    const mind = memory()
+    mind.writeNote({ kind: "reflection", subject: LINGER_NOTE_SUBJECT, text: "The lamp glows warm" })
+    mind.writeNote({ kind: "fact", subject: "the lamp", text: "The lamp glows warm" })
+
+    expect(autoLink(mind)).toEqual([])
+  })
+
   test("the heuristic fallback links at most MAX_LINK_PAIRS pairs per pass", () => {
     const mind = memory()
     for (let index = 0; index < 40; index++) {
@@ -261,10 +362,11 @@ describe("sleep: decay", () => {
     expect(model.gistCalls.map((memory) => memory.id)).toEqual([old.id])
 
     // Nothing was deleted: the compressed episode still recalls (as its gist),
-    // and the archived note is still a readable belief.
+    // and the archived note is still a readable belief - just not a current one.
     expect(mind.dayPage("2026-10-01")?.episodeCount).toBe(1)
     expect(mind.recall("road", 10).map((hit) => hit.id).sort()).toEqual([old.id, fresh.id].sort())
-    expect(mind.rememberAbout("old belief").current.map((note) => note.id)).toEqual([staleNote.id])
+    expect(mind.rememberAbout("old belief").current).toEqual([])
+    expect(mind.rememberAbout("old belief").history.map((note) => note.id)).toEqual([staleNote.id])
 
     // A second pass over the same mind finds nothing left to wear away.
     const again = await Effect.runPromise(decay({ memory: mind, model }))
@@ -335,6 +437,65 @@ describe("sleep: weekly", () => {
     const again = await Effect.runPromise(weekly({ memory: mind, model }))
     expect(again.reflection).toBeNull()
     expect(model.reflectCalls).toHaveLength(1)
+  })
+
+  test("paraphrases merge by meaning, keeping the strongest copy and never deleting the other", async () => {
+    const mind = testMemory({ embedder: semanticFixtureEmbedder })
+    const weaker = mind.writeNote({ kind: "reflection", subject: "aloneness", text: "I feel alone", strength: 0.3 })
+    const stronger = mind.writeNote({ kind: "reflection", subject: "company", text: "I feel lonely", strength: 0.8 })
+    const unrelated = mind.writeNote({
+      kind: "fact",
+      subject: "the mountain",
+      text: "The volcano erupts",
+      strength: 0.9,
+    })
+
+    const report = await Effect.runPromise(weekly({ memory: mind, model: fakeSleepModel() }))
+
+    expect(report.merged).toEqual([weaker.id])
+    expect(mind.currentNotes().map((note) => note.id).sort()).toEqual([stronger.id, unrelated.id].sort())
+    // Set aside, never deleted: the weaker copy is archived and still readable.
+    expect(mind.rememberAbout("aloneness").current[0]?.archivedAt).not.toBeNull()
+    expect(mind.rememberAbout("company").links).toContainEqual({
+      from: weaker.id,
+      to: stronger.id,
+      rel: "duplicate",
+    })
+    // An unrelated note, even the strongest, is never folded in.
+    expect(mind.rememberAbout("the mountain").links).toEqual([])
+  })
+
+  test("Snap confirms a paraphrase merge, and a contradicting verdict vetoes it", async () => {
+    const mind = testMemory({ embedder: semanticFixtureEmbedder })
+    const alone = mind.writeNote({ kind: "reflection", subject: "aloneness", text: "I feel alone", strength: 0.3 })
+    const lonely = mind.writeNote({ kind: "reflection", subject: "company", text: "I feel lonely", strength: 0.8 })
+    mind.writeNote({ kind: "fact", subject: "exact", text: "The lamp is dim." })
+    const exactCopy = mind.writeNote({ kind: "fact", subject: "exact copy", text: "The lamp is dim." })
+
+    const judged: NotePairToJudge[] = []
+    const judging =
+      (relation: "related" | "contradicts") =>
+      (pairs: readonly NotePairToJudge[]) => {
+        judged.push(...pairs)
+        return Effect.succeed(pairs.map((pair) => ({ key: pair.key, relation, confidence: 0.9 })))
+      }
+
+    const vetoed = await Effect.runPromise(
+      weekly({ memory: mind, model: fakeSleepModel(), judgeLinks: judging("contradicts") }),
+    )
+    // Only the paraphrase was worth judging: identical text is a certain merge.
+    expect(judged.map((pair) => [pair.from.id, pair.to.id])).toEqual([[alone.id, lonely.id]])
+    expect(vetoed.merged).toEqual([exactCopy.id])
+    expect(mind.rememberAbout("company").links).not.toContainEqual({
+      from: alone.id,
+      to: lonely.id,
+      rel: "duplicate",
+    })
+
+    const confirmed = await Effect.runPromise(
+      weekly({ memory: mind, model: fakeSleepModel(), judgeLinks: judging("related") }),
+    )
+    expect(confirmed.merged).toEqual([alone.id])
   })
 
   test("duplicate notes are merged by archiving the copy, not deleting it", async () => {

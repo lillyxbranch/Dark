@@ -42,9 +42,18 @@ export interface Counted {
   readonly lastBeat: number | null
 }
 
+/**
+ * What a counter key holds: nothing yet, a usable counter, or damage that only
+ * an operator can clear. A damaged counter never reads as a fresh one.
+ */
+export type CounterReading =
+  | { readonly kind: "absent" }
+  | { readonly kind: "counted"; readonly counted: Counted }
+  | { readonly kind: "corrupt"; readonly raw: string }
+
 /** Where counters live between calls: the room's database in life, a Map in tests. */
 export interface LimitCounterStore {
-  readonly read: (key: string) => Counted | null
+  readonly read: (key: string) => CounterReading
   readonly write: (key: string, counted: Counted) => void
 }
 
@@ -52,7 +61,10 @@ export interface LimitCounterStore {
 export const inMemoryLimitStore = (): LimitCounterStore => {
   const counters = new Map<string, Counted>()
   return {
-    read: (key) => counters.get(key) ?? null,
+    read: (key) => {
+      const counted = counters.get(key)
+      return counted === undefined ? { kind: "absent" } : { kind: "counted", counted }
+    },
     write: (key, counted) => {
       counters.set(key, counted)
     },
@@ -61,37 +73,63 @@ export const inMemoryLimitStore = (): LimitCounterStore => {
 
 /**
  * A store over durable key/value storage (the mind's counter table): counters
- * are JSON, and an unreadable one is treated as never written.
+ * are JSON, and one that cannot be read is reported as damaged, never as fresh.
  */
 export interface CounterStorage {
   readonly readCounter: (key: string) => string | null
   readonly writeCounter: (key: string, value: string) => void
 }
 
+const isCounted = (value: unknown): value is Counted => {
+  if (typeof value !== "object" || value === null) return false
+  const candidate = value as Partial<Counted>
+  return (
+    typeof candidate.day === "string" &&
+    typeof candidate.used === "number" &&
+    Number.isFinite(candidate.used) &&
+    candidate.used >= 0 &&
+    (candidate.lastBeat === null ||
+      candidate.lastBeat === undefined ||
+      (typeof candidate.lastBeat === "number" && Number.isFinite(candidate.lastBeat)))
+  )
+}
+
 export const storedLimitCounters = (storage: CounterStorage): LimitCounterStore => ({
   read: (key) => {
     const raw = storage.readCounter(key)
-    if (raw === null) return null
+    if (raw === null) return { kind: "absent" }
+    let parsed: unknown
     try {
-      const parsed = JSON.parse(raw) as Partial<Counted>
-      if (typeof parsed.day !== "string" || typeof parsed.used !== "number") return null
-      return {
-        day: parsed.day,
-        used: Math.max(0, Math.floor(parsed.used)),
-        lastBeat: typeof parsed.lastBeat === "number" ? parsed.lastBeat : null,
-      }
+      parsed = JSON.parse(raw)
     } catch {
-      return null
+      return { kind: "corrupt", raw }
+    }
+    if (!isCounted(parsed)) return { kind: "corrupt", raw }
+    return {
+      kind: "counted",
+      counted: {
+        day: parsed.day,
+        used: Math.floor(parsed.used),
+        lastBeat: parsed.lastBeat ?? null,
+      },
     }
   },
   write: (key, counted) => storage.writeCounter(key, JSON.stringify(counted)),
 })
 
 export interface Limits {
-  readonly check: (key: string, at: WorldTime) => LimitDecision
-  /** Record one completed action. */
-  readonly consume: (key: string, at: WorldTime) => void
+  /**
+   * Decide and, when allowed, record the action in one synchronous step. No
+   * caller can spend the same allowance twice: the read and the write share a
+   * turn, so nothing interleaves between them.
+   */
+  readonly consumeIfAllowed: (key: string, at: WorldTime) => LimitDecision
   readonly view: (key: string, at: WorldTime) => LimitView
+}
+
+export interface LimitsOptions {
+  /** A stored counter that cannot be read: reported, left untouched, and refused. */
+  readonly onCorrupt?: (key: string, raw: string) => void
 }
 
 /**
@@ -106,20 +144,31 @@ export const defaultLimitRules: Readonly<Record<string, LimitRule>> = {
 export const makeLimits = (
   rules: Readonly<Record<string, LimitRule>> = {},
   store: LimitCounterStore = inMemoryLimitStore(),
+  options: LimitsOptions = {},
 ): Limits => {
-  /** The counter for this day: a stored one from another day has expired. */
-  const counter = (key: string, day: string): Counted => {
+  /** Today's counter, or why there is none: a stored one from another day has expired. */
+  const counter = (key: string, day: string): CounterReading => {
     const existing = store.read(key)
-    if (existing !== null && existing.day === day) return existing
-    return { day, used: 0, lastBeat: null }
+    if (existing.kind !== "counted") return existing
+    return existing.counted.day === day ? existing : { kind: "absent" }
   }
 
+  const fresh = (day: string): Counted => ({ day, used: 0, lastBeat: null })
+
   return {
-    check: (key, at) => {
+    consumeIfAllowed: (key, at) => {
       const rule = rules[key]
       if (rule === undefined) return { allowed: true }
       const label = rule.label ?? key
-      const counted = counter(key, at.day)
+      const current = counter(key, at.day)
+
+      // A damaged counter is exhausted for this call: refuse, report, and
+      // never overwrite it with a fresh quota. An operator clears it.
+      if (current.kind === "corrupt") {
+        options.onCorrupt?.(key, current.raw)
+        return { allowed: false, reason: "quota", message: `No ${label} left today.` }
+      }
+      const counted = current.kind === "counted" ? current.counted : fresh(at.day)
 
       if (counted.lastBeat === at.beat) {
         return { allowed: false, reason: "burst", message: `Only one ${label} per beat.` }
@@ -132,18 +181,19 @@ export const makeLimits = (
         const ready = counted.lastBeat + cooldown - at.beat
         return { allowed: false, reason: "cooldown", message: `${label} ready again in ${ready} beats.` }
       }
+      store.write(key, { day: at.day, used: counted.used + 1, lastBeat: at.beat })
       return { allowed: true }
-    },
-
-    consume: (key, at) => {
-      const counted = counter(key, at.day)
-      store.write(key, { day: counted.day, used: counted.used + 1, lastBeat: at.beat })
     },
 
     view: (key, at) => {
       const rule = rules[key]
-      const counted = counter(key, at.day)
       const limit = rule?.perDay ?? null
+      const current = counter(key, at.day)
+      if (current.kind === "corrupt") {
+        // What is known: nothing. Show it as spent rather than as a fresh quota.
+        return { key, used: limit ?? 0, limit, remaining: limit === null ? null : 0, readyInBeats: 0 }
+      }
+      const counted = current.kind === "counted" ? current.counted : fresh(at.day)
       const readyInBeats =
         counted.lastBeat === null
           ? 0

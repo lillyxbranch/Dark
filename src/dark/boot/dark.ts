@@ -1,12 +1,13 @@
 import { BunRuntime } from "@effect/platform-bun"
-import { Cause, Effect, Exit, Runtime, Scope } from "effect"
+import { Cause, Data, Effect, Exit, Runtime, Scope, Semaphore } from "effect"
 import { mkdirSync } from "node:fs"
 import { join, resolve } from "node:path"
+import type { ProviderCall } from "../../providers/subq/http"
 import { makeSavant } from "../../providers/subq/savant"
 import { makeSnap } from "../../providers/subq/snap"
 import { DEFAULT_ROOM_ID, defaultDataDir, type DarkOptions } from "../cli/options"
 import { makeEventLog } from "../logging/event-log"
-import { fileSink, prefixedSink, stderrSink } from "../logging/sinks"
+import { fileSink, prefixedSink, stderrSink, type FileSink } from "../logging/sinks"
 import { prepareRoom, type RoomLayout } from "../rooms/layout"
 import { listRoomDirs, watchAmazon } from "../services/amazon/watch"
 import { makeChatHub } from "../services/chat/bus"
@@ -26,6 +27,22 @@ export const resolveBootRooms = (options: DarkOptions, worldDir: string): readon
   return existing.length > 0 ? existing : [DEFAULT_ROOM_ID]
 }
 
+/**
+ * A boot the world refuses to start: a configuration mistake an operator can
+ * fix, not a room crash to supervise.
+ */
+export class DarkBootError extends Data.TaggedError("DarkBootError")<{
+  readonly message: string
+}> {}
+
+/** Why these rooms may not boot, when the world is not made to hold them all. */
+export const capacityRefusal = (roomIds: readonly string[], capacity: number): DarkBootError | undefined =>
+  roomIds.length > capacity
+    ? new DarkBootError({
+        message: `cannot boot ${roomIds.length} rooms with capacity ${capacity} (${roomIds.join(", ")}): raise --capacity or boot fewer rooms`,
+      })
+    : undefined
+
 /** How one room's life is started; production uses `roomLife`. */
 export type RoomProgram = (
   layout: RoomLayout,
@@ -38,6 +55,8 @@ export interface DarkRuntime {
   readonly room?: RoomProgram
   /** Restart policy for supervised rooms; defaults to `defaultSupervision`. */
   readonly supervision?: Partial<SupervisionConfig>
+  /** How the world opens its one log file; tests count or script the writer. */
+  readonly logFile?: (path: string) => FileSink
 }
 
 /**
@@ -53,21 +72,43 @@ export const darkMain = (options: DarkOptions, runtime: DarkRuntime = {}) =>
   Effect.scoped(
     Effect.gen(function* () {
       const worldDir = resolve(process.cwd(), options.worldDir)
+      const roomIds = resolveBootRooms(options, worldDir)
+      // `--capacity` is the world's real size: refuse before anything of the
+      // world is created, rather than silently booting past it.
+      const refusal = capacityRefusal(roomIds, options.capacity)
+      if (refusal !== undefined) return yield* Effect.fail(refusal)
+
       const logsDir = join(worldDir, "logs")
       mkdirSync(logsDir, { recursive: true })
       const worldLogPath = join(logsDir, "dark.jsonl")
 
+      // One writer per log file: the world, Amazon and every room all append
+      // to dark.jsonl through this single buffered sink, so their lines stay
+      // in order, rotation has one owner, and one flush covers them all.
+      const openLogFile = runtime.logFile ?? fileSink
+      const worldJsonl = openLogFile(worldLogPath)
+      // One semaphore for the whole world: every room's Savant and Snap and
+      // the Amazon service's clients share it, so the API sees a bounded
+      // number of requests no matter how many rooms are alive.
+      const limiter = yield* Semaphore.make(options.maxConcurrentRequests)
+
       const worldLog = makeEventLog({
-        jsonl: fileSink(worldLogPath),
+        jsonl: worldJsonl,
         tail: prefixedSink("dark", stderrSink),
       })
 
-      const roomIds = resolveBootRooms(options, worldDir)
-
+      // Registered first so it runs last: every room has stopped (and said so)
+      // before the world's own shutdown line is written and the file closed.
       yield* Effect.addFinalizer(() =>
-        Effect.sync(() =>
-          worldLog.emit({ type: "dark.shutdown", source: "world", data: { world: worldDir, rooms: roomIds } }),
-        ),
+        Effect.gen(function* () {
+          yield* Effect.sync(() =>
+            worldLog.emit({ type: "dark.shutdown", source: "world", data: { world: worldDir, rooms: roomIds } }),
+          )
+          // The emergency drain is synchronous: even if the process is cut
+          // short right after the signal, the last events are already on disk.
+          yield* Effect.sync(() => worldLog.flushSync())
+          yield* Effect.promise(() => worldJsonl.close())
+        }),
       )
 
       yield* Effect.sync(() =>
@@ -80,11 +121,18 @@ export const darkMain = (options: DarkOptions, runtime: DarkRuntime = {}) =>
 
       if (options.amazon) {
         const amazonLog = makeEventLog({
-          jsonl: fileSink(worldLogPath),
+          jsonl: worldJsonl,
           tail: prefixedSink("amazon", stderrSink),
         })
-        const savant = makeSavant({ metadata: () => ({ role: "amazon" }) })
-        const snap = makeSnap({ metadata: () => ({ role: "amazon" }) })
+        const observeProvider = (call: ProviderCall): void =>
+          amazonLog.emit({ type: "provider.call", source: "world", data: { ...call } })
+        const savant = makeSavant({
+          metadata: () => ({ role: "amazon" }),
+          limiter,
+          log: amazonLog,
+          onProviderCall: observeProvider,
+        })
+        const snap = makeSnap({ metadata: () => ({ role: "amazon" }), limiter, onProviderCall: observeProvider })
 
         yield* Effect.sync(() =>
           amazonLog.emit({ type: "amazon.ready", source: "world", data: { world: worldDir, once: options.once } }),
@@ -133,13 +181,15 @@ export const darkMain = (options: DarkOptions, runtime: DarkRuntime = {}) =>
           // The room's crashes are world log lines, but read on the tail as
           // this room's: the prefix is the room, not the world.
           const roomLog = makeEventLog({
-            jsonl: fileSink(worldLogPath),
+            jsonl: worldJsonl,
             tail: prefixedSink(roomId, stderrSink),
+            context: { room: roomId },
           })
           yield* Effect.forkScoped(
             superviseRoom(
               startRoom(layout, {
                 hub,
+                limiter,
                 tail: prefixedSink(roomId, stderrSink),
                 ...(multiRoom ? { chatName: roomId } : {}),
               }),
@@ -159,5 +209,15 @@ export const darkMain = (options: DarkOptions, runtime: DarkRuntime = {}) =>
 
 /** Run the Dark world as the process's main effect. */
 export const runDark = (options: DarkOptions): void => {
-  BunRuntime.runMain({ teardown: cleanInterruptTeardown })(darkMain(options))
+  const program = darkMain(options).pipe(
+    // A refused boot is the operator's mistake, told plainly like a bad flag:
+    // not a crash report with a stack trace.
+    Effect.catchTag("DarkBootError", (error) =>
+      Effect.sync(() => {
+        console.error(`error: ${error.message}`)
+        process.exit(2)
+      }),
+    ),
+  )
+  BunRuntime.runMain({ teardown: cleanInterruptTeardown })(program)
 }

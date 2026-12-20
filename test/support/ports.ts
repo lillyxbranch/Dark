@@ -1,6 +1,6 @@
 import { Effect } from "effect"
 import type { Moment } from "../../src/vigil/mind/rhythm/moment"
-import type { Clock, Model, ModelTurn, ToolCall, World } from "../../src/vigil/mind/tick/ports"
+import type { Clock, Model, ModelTurn, TokenUsage, ToolCall, World } from "../../src/vigil/mind/tick/ports"
 
 /** One scripted model step: either it calls tools and the turn continues, or it speaks and the turn ends. */
 export type ScriptStep =
@@ -38,6 +38,11 @@ export const scriptedModel = (...steps: readonly ScriptStep[]): ScriptedModel =>
 
 export const fixedWorld = (moment: Moment): World => ({
   moment: () => Effect.succeed(moment),
+})
+
+/** The same model, reporting what a turn spent: for ticks that must carry usage out. */
+export const reportingUsage = (model: Model, usage: TokenUsage): Model => ({
+  turn: (input) => Effect.map(model.turn(input), (report) => ({ ...report, usage })),
 })
 
 export const fixedClock = (date: Date): Clock => ({

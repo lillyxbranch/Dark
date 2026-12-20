@@ -40,6 +40,32 @@ describe("memory: harness state", () => {
     memory.close()
   })
 
+  test("state can be listed by prefix and forgotten", () => {
+    const memory = testMemory()
+    memory.writeState("orders.notified.ord_a", "building")
+    memory.writeState("orders.notified.ord_b", "accepted")
+    memory.writeState("breath", "slow")
+
+    expect(memory.readStates("orders.notified.")).toEqual([
+      { key: "orders.notified.ord_a", value: "building" },
+      { key: "orders.notified.ord_b", value: "accepted" },
+    ])
+
+    memory.deleteState("orders.notified.ord_a")
+    expect(memory.readState("orders.notified.ord_a")).toBeNull()
+    expect(memory.readState("orders.notified.ord_b")).toBe("accepted")
+    memory.close()
+  })
+
+  test("a prefix is matched literally, not as a LIKE pattern", () => {
+    const memory = testMemory()
+    memory.writeState("odd_prefix.one", "kept")
+    memory.writeState("oddxprefix.two", "not matched by the prefix")
+
+    expect(memory.readStates("odd_prefix.")).toEqual([{ key: "odd_prefix.one", value: "kept" }])
+    memory.close()
+  })
+
   test("state survives a restart", () => {
     const directory = mkdtempSync(join(tmpdir(), "dark-state-"))
     const filename = join(directory, "vigil.db")

@@ -1,9 +1,10 @@
-import { Effect, Queue } from "effect"
-import { existsSync, readdirSync, statSync, watch, type FSWatcher } from "node:fs"
+import { Effect } from "effect"
+import { existsSync, readdirSync, statSync } from "node:fs"
 import { join } from "node:path"
 import { fileAmazonWorld } from "../../../vigil/body/computer/apps/amazon"
 import type { Decide } from "../../../vigil/mind/subconscious"
 import type { ReasoningEffort } from "../../../vigil/mind/tick/ports"
+import { watchBursts, type WatchFactory } from "../../../shared/watch"
 import { processOrder, type AmazonEvent, type ProcessResult } from "./build"
 
 export interface WatchAmazonOptions {
@@ -13,6 +14,8 @@ export interface WatchAmazonOptions {
   readonly pollEvery?: number
   readonly once?: boolean
   readonly onEvent?: (event: AmazonEvent) => void
+  /** The operating system's directory watcher; tests supply a fake. */
+  readonly watch?: WatchFactory
 }
 
 /** Discover all room directories under `<worldDir>/rooms/`. */
@@ -34,33 +37,46 @@ export const listRoomDirs = (worldDir: string): readonly string[] => {
   }
 }
 
-/** Process all pending orders across every room in `<worldDir>/rooms/`. */
+/** How many orders a single sweep processes at once. */
+export const ORDER_SWEEP_CONCURRENCY = 4
+
+/**
+ * Process all pending orders across every room in `<worldDir>/rooms/`, four at
+ * a time. Each order still runs through `processOrder`, so it keeps its own
+ * per-order lock and its own staging directory; a slow order only ever holds
+ * one of the four slots, never the whole sweep.
+ */
 export const sweepWorldOrders = (options: WatchAmazonOptions): Effect.Effect<readonly ProcessResult[]> =>
   Effect.gen(function* () {
-    const results: ProcessResult[] = []
-    for (const roomId of listRoomDirs(options.worldDir)) {
+    const pending = listRoomDirs(options.worldDir).flatMap((roomId) => {
       const roomDir = join(options.worldDir, "rooms", roomId)
       const ordersDir = join(roomDir, "orders")
       const inventoryDir = join(roomDir, "inventory")
-      const amazon = fileAmazonWorld({ ordersDir, inventoryDir })
-      for (const entry of amazon.listOrders()) {
-        const result = yield* processOrder(entry, {
+      return fileAmazonWorld({ ordersDir, inventoryDir })
+        .listOrders()
+        .map((entry) => ({ entry, ordersDir, inventoryDir }))
+    })
+    const results = yield* Effect.forEach(
+      pending,
+      ({ entry, ordersDir, inventoryDir }) =>
+        processOrder(entry, {
           ordersDir,
           inventoryDir,
           worldDir: options.worldDir,
           generate: options.generate,
           ...(options.decide === undefined ? {} : { decide: options.decide }),
           ...(options.onEvent === undefined ? {} : { onEvent: options.onEvent }),
-        })
-        if (result.status !== "skipped") results.push(result)
-      }
-    }
-    return results
+        }),
+      { concurrency: ORDER_SWEEP_CONCURRENCY },
+    )
+    return results.filter((result) => result.status !== "skipped")
   })
 
 /**
  * Watch `<worldDir>/rooms/` for new Amazon orders and fulfill them using
  * Snap (admissibility) + Savant (single-file codegen & isolated verification).
+ * `fs.watch` bursts are debounced and coalesced per directory, so a flurry of
+ * file writes causes one sweep, not one per event.
  */
 export const watchAmazon = (options: WatchAmazonOptions): Effect.Effect<void> =>
   Effect.gen(function* () {
@@ -69,32 +85,16 @@ export const watchAmazon = (options: WatchAmazonOptions): Effect.Effect<void> =>
       return
     }
 
-    const signal = yield* Queue.dropping<void>(1)
-    let watcher: FSWatcher | undefined
-    const ensureWatcher = () => {
-      const roomsRoot = join(options.worldDir, "rooms")
-      if (watcher !== undefined || !existsSync(roomsRoot)) return
-      try {
-        watcher = watch(roomsRoot, { recursive: true }, () => {
-          Queue.offerUnsafe(signal, undefined)
-        })
-      } catch {
-        watcher = undefined
-      }
-    }
+    const bursts = yield* watchBursts({
+      directory: join(options.worldDir, "rooms"),
+      recursive: true,
+      ...(options.watch === undefined ? {} : { watch: options.watch }),
+    })
 
     yield* Effect.forever(
       Effect.gen(function* () {
-        ensureWatcher()
         yield* sweepWorldOrders(options)
-        yield* Effect.raceFirst(Effect.sleep(options.pollEvery ?? 3_000), Queue.take(signal))
+        yield* Effect.raceFirst(Effect.sleep(options.pollEvery ?? 3_000), bursts.awaitBurst())
       }),
-    ).pipe(
-      Effect.ensuring(
-        Effect.sync(() => {
-          watcher?.close()
-          watcher = undefined
-        }),
-      ),
-    )
+    ).pipe(Effect.ensuring(Effect.sync(() => bursts.close())))
   })

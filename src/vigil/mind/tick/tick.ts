@@ -1,5 +1,5 @@
 import { Deferred, Duration, Effect } from "effect"
-import type { Episode, EpisodeInput, Note, NoteInput, Thread } from "../memory/store/memory"
+import type { Episode, EpisodeInput, Thread } from "../memory/store/memory"
 import { identityCard, type DriveLevels, type IdentityCard } from "../identity/card"
 import { attend, nextFocus, sharedWords } from "../limbic/attention"
 import type { BreathPace } from "../rhythm/breathing"
@@ -24,7 +24,7 @@ import {
   type TurnFiling,
 } from "./ports"
 import { perceptionText, type Perception } from "../perception/senses"
-import { LINGER_NOTE_SUBJECT, makeTickTools } from "./tools"
+import { LINGER_STATE_KEY, makeTickTools } from "./tools"
 import {
   MAX_RECALLS,
   STAGNATION_BEATS,
@@ -110,6 +110,8 @@ export interface TickOutcome {
   readonly attentionSource?: "snap" | "heuristic" | "mixed"
   /** Who supplied the episode's valence (`snap` or `heuristic`). */
   readonly valenceSource?: "snap" | "heuristic"
+  /** How long the whole tick took, from waking to its outcome, in milliseconds. */
+  readonly durationMs: number
 }
 
 /**
@@ -234,7 +236,8 @@ const applyOpenLoopUpdates = (memory: CommitMemoryPort, updates: TurnFiling["ope
 /** What applying a commit wrote: the records with the ids only the store can give them. */
 export interface TickWrites {
   readonly episode: Episode | null
-  readonly note: Note | null
+  /** The lingering thought kept for the next beat, if any. */
+  readonly linger: string | null
   /** The open loop filing settled on, after it was held. */
   readonly thread: Thread | null
 }
@@ -259,10 +262,12 @@ export const applyTickCommit = (memory: CommitMemoryPort, commit: TickCommit): T
   applyOpenLoopUpdates(memory, commit.openLoops)
   for (const id of commit.touched) memory.touch(id)
   const episode = commit.episode === null ? null : memory.writeEpisode(commit.episode)
-  const note = commit.note === null ? null : memory.writeNote(commit.note)
+  // The lingering thought is harness state, not a belief: it is replaced by
+  // this beat's thought - or let go - and never enters notes, recall or links.
+  memory.writeState(LINGER_STATE_KEY, commit.linger ?? "")
   const thread = commit.focus === null ? null : holdFocus(memory, commit.focus)
   memory.writeDrives(commit.drives)
-  return { episode, note, thread }
+  return { episode, linger: commit.linger, thread }
 }
 
 /**
@@ -347,6 +352,7 @@ export const runTick = (
       at: now,
       carried: input.focus ?? null,
       inbox: inboxLines,
+      ...(input.focusStreak === undefined ? {} : { focusStreak: input.focusStreak }),
       ...(tickJudgment === undefined ? {} : { relevanceOverrides: tickJudgment.relevance }),
     })
 
@@ -512,10 +518,6 @@ export const runTick = (
             valence,
             ...(input.workKey === undefined ? {} : { workKey: input.workKey }),
           }
-    const note: NoteInput | null =
-      filing.linger === null
-        ? null
-        : { kind: "reflection", subject: LINGER_NOTE_SUBJECT, text: filing.linger }
 
     // The loops as the commit will leave them: focus is chosen against that
     // view now, and the beat that applies the commit holds the real thread.
@@ -525,7 +527,7 @@ export const runTick = (
 
     const commit: TickCommit = {
       episode,
-      note,
+      linger: filing.linger,
       openLoops: filing.openLoops,
       focus: thread,
       drives,
@@ -551,4 +553,9 @@ export const runTick = (
       ...(valenceSource === undefined ? {} : { valenceSource }),
       ...(report.usage === undefined ? {} : { usage: report.usage }),
     }
-  })
+  }).pipe(
+    // The tick times itself around everything it did, so its event can say
+    // how long the whole living took, not just the model's share.
+    Effect.timed,
+    Effect.map(([elapsed, outcome]) => ({ ...outcome, durationMs: Duration.toMillis(elapsed) })),
+  )

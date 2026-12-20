@@ -1,4 +1,4 @@
-import { Cause, Clock as EffectClock, type Duration, Effect, Exit, Queue, Ref, Scope, Stream } from "effect"
+import { Cause, Clock as EffectClock, type Duration, Effect, Exit, Queue, Ref, Scope, Stream, type Semaphore } from "effect"
 import { join } from "node:path"
 import {
   applyPace,
@@ -13,13 +13,13 @@ import {
   restoreBreath,
   spend,
 } from "../../vigil/mind/rhythm/breathing"
-import { makeTurnFiler } from "../../vigil/mind/tick/filing"
+import { fourthWallLeakEvent, makeTurnFiler } from "../../vigil/mind/tick/filing"
 import { heartbeat } from "../../vigil/mind/rhythm/heartbeat"
 import { makeInbox } from "../../vigil/mind/perception/inbox"
 import { localDayName, momentAt } from "../../vigil/mind/rhythm/moment"
 import type { Clock, World } from "../../vigil/mind/tick/ports"
 import { chatSense, orderStatusSense, startSenses, type PerceivedInput, type Sense } from "../../vigil/mind/perception/senses"
-import { lostBeats, tickOnce, wake, WORLD_BEAT } from "../../vigil/mind/rhythm/survival"
+import { lostAnnouncement, lostBeats, tickOnce, wake, WORLD_BEAT } from "../../vigil/mind/rhythm/survival"
 import { makeSubconscious, type Decide, type Subconscious } from "../../vigil/mind/subconscious"
 import { defaultTickLimits, runTick, type TickLimits } from "../../vigil/mind/tick/tick"
 import { MAX_INBOX } from "../../vigil/mind/tick/working-memory"
@@ -40,6 +40,7 @@ import type { SectionPart } from "../../vigil/mind/tick/working-memory"
 import type { EventLog } from "../logging/event-log"
 import type { Memory, Thread } from "../../vigil/mind/memory/store/memory"
 import { SAVANT_TICK_MAX_TOKENS } from "../../providers/subq/config"
+import type { ProviderCall } from "../../providers/subq/http"
 import { makeSavant, type Savant } from "../../providers/subq/savant"
 import { makeSnap } from "../../providers/subq/snap"
 import { sleepModelFrom } from "../../vigil/mind/sleep/model"
@@ -61,6 +62,8 @@ export const HEARTBEAT_INTERVAL = "60 seconds" satisfies Duration.Input
 export const BREATH_STATE_KEY = "breath"
 /** Where the consecutive focus streak is kept so stagnation survives restarts. */
 export const FOCUS_STREAK_STATE_KEY = "focus_streak"
+/** Where the last announced lost count is kept, so a gap is spoken once, not every beat. */
+export const LOST_ANNOUNCED_STATE_KEY = "lost_announced"
 
 /**
  * Queue the operator's notes as durable inputs. A note is not a conversation:
@@ -101,6 +104,8 @@ export interface LifeOptions {
   readonly hub?: ChatHub
   /** Identity this room joins the chat under; defaults to `"Vigil"`. */
   readonly chatName?: string
+  /** The world's shared SubQ request limiter, when the room runs under Dark. */
+  readonly limiter?: Semaphore.Semaphore
   /**
    * The isolate that evaluates parts; defaults to the sandboxed host.
    * Tests inject the in-process fake.
@@ -121,6 +126,12 @@ export interface LifeOptions {
 export const startLife = (options: LifeOptions): Effect.Effect<void, never, Scope.Scope> =>
   Effect.gen(function* () {
     const { log, memory } = options
+    // This boot's place in the room's life. One trace id ties every event and
+    // model call of the boot together; the tick moves as the heartbeat does.
+    let tickNumber = (memory.life()?.livedTicks ?? 0) + 1
+    let bootNumber = (memory.life()?.boots ?? 0) + 1
+    const traceId = Bun.randomUUIDv7()
+    log.setContext({ room: options.roomId, tick: tickNumber, boot: bootNumber, traceId })
     yield* Effect.sync(() =>
       log.emit({ type: "vigil.boot", source: "vigil", data: { room: options.roomId } }),
     )
@@ -152,14 +163,19 @@ export const startLife = (options: LifeOptions): Effect.Effect<void, never, Scop
     const clock: Clock = { now: () => Effect.map(EffectClock.currentTimeMillis, (millis) => new Date(millis)) }
 
     // What every SubQ request carries for tracing: which room, which tick,
-    // which boot. Never a prompt, a key or anything Vigil said or saw.
-    let tickNumber = (memory.life()?.livedTicks ?? 0) + 1
-    let bootNumber = (memory.life()?.boots ?? 0) + 1
+    // which boot, which trace. Never a prompt, a key or anything Vigil said or saw.
     const metadata = (): Record<string, string | number> => ({
       room: options.roomId,
       tick: tickNumber,
       boot: bootNumber,
+      traceId,
     })
+
+    // Every model call is an event: which model, for what, on which attempt,
+    // how it went, how long it waited and what it spent. Never a prompt, a key
+    // or anything Vigil said or saw.
+    const observeProvider = (call: ProviderCall): void =>
+      log.emit({ type: "provider.call", source: "vigil", data: { ...call } })
 
     // The two SubQ clients behind the harness's ports: Savant thinks the
     // ticks, Snap makes the cheap judgments. Both get the room's own key,
@@ -172,8 +188,17 @@ export const startLife = (options: LifeOptions): Effect.Effect<void, never, Scop
         promptCacheKey: `vigil:${options.roomId}`,
         maxTokens: SAVANT_TICK_MAX_TOKENS,
         metadata,
+        ...(options.limiter === undefined ? {} : { limiter: options.limiter }),
+        log,
+        onProviderCall: observeProvider,
       })
-    const decide = options.decide ?? makeSnap({ metadata })
+    const decide =
+      options.decide ??
+      makeSnap({
+        metadata,
+        ...(options.limiter === undefined ? {} : { limiter: options.limiter }),
+        onProviderCall: observeProvider,
+      })
 
     // The subconscious: Snap judges what deserves attention, and the
     // deterministic heuristic takes over whenever Snap cannot answer.
@@ -418,6 +443,7 @@ export const startLife = (options: LifeOptions): Effect.Effect<void, never, Scop
     const currentLife = () => memory.life() ?? reconciled.life
     tickNumber = reconciled.life.livedTicks + 1
     bootNumber = reconciled.life.boots
+    log.setContext({ tick: tickNumber, boot: bootNumber })
 
     // The room's day is counted in beats lived, never read off the wall.
     const localDay = (): string => localDayName(currentLife().bornAt, currentLife().livedTicks)
@@ -450,17 +476,34 @@ export const startLife = (options: LifeOptions): Effect.Effect<void, never, Scop
       reconciled.backlog.length > 0 ? arrive(remembered, breathConfig) : remembered,
     )
 
+    // The last lost count spoken: a gap is announced once, not on every beat.
+    // Kept in the mind so a restart does not repeat what was already said.
+    const readAnnouncedLost = (): number => {
+      const raw = memory.readState(LOST_ANNOUNCED_STATE_KEY)
+      const parsed = raw === null ? Number.NaN : Number(raw)
+      return Number.isFinite(parsed) ? Math.max(0, parsed) : 0
+    }
+    const announcedLost = yield* Ref.make(readAnnouncedLost())
+
     const world: World = {
       computer,
       moment: () =>
         Effect.gen(function* () {
           const now = yield* clock.now()
           const current = currentLife()
+          // Lost time is cumulative; only what grew since the last announcement
+          // is news, and speaking it marks it as said.
+          const news = lostAnnouncement(current, yield* Ref.get(announcedLost))
+          if (news.delta > 0) {
+            yield* Ref.set(announcedLost, news.announced)
+            yield* Effect.sync(() => memory.writeState(LOST_ANNOUNCED_STATE_KEY, String(news.announced)))
+          }
           const moment = momentAt({
             worldBeat: current.worldBeats,
             localBeat: current.livedTicks,
             wall: now,
             bornAt: new Date(current.bornAt),
+            lostDelta: news.delta,
           })
           yield* Ref.set(currentAt, {
             beat: moment.localBeat,
@@ -484,8 +527,10 @@ export const startLife = (options: LifeOptions): Effect.Effect<void, never, Scop
     const lifeScope = yield* Effect.scope
 
     // Autonomic post-tick filer: low-effort structured pass after each natural beat.
-    const filer = makeTurnFiler((prompt, format, opts) =>
-      savant.generate(prompt, { responseFormat: format, effort: opts.effort }),
+    // A leak of the machinery's language is logged for the harness, never shown to Vigil.
+    const filer = makeTurnFiler(
+      (prompt, format, opts) => savant.generate(prompt, { responseFormat: format, effort: opts.effort }),
+      (leak) => log.emit(fourthWallLeakEvent(leak)),
     )
 
     // Sleep model is built before the tick loop so continuous mini-consolidation
@@ -523,6 +568,11 @@ export const startLife = (options: LifeOptions): Effect.Effect<void, never, Scop
 
     const tick = (inputs: readonly PerceivedInput[]) =>
       Effect.gen(function* () {
+        // The tick's identity is its ordinal: a retry keeps it, a lived tick
+        // moves on. It is known before anything is logged, so every event of
+        // the tick - inputs included - carries it in the envelope.
+        tickNumber = currentLife().livedTicks + 1
+        log.setContext({ tick: tickNumber })
         yield* Effect.sync(() => {
           for (const input of inputs) {
             log.emit({ type: "vigil.input", source: "vigil", data: { sense: input.sense, text: input.text } })
@@ -533,8 +583,6 @@ export const startLife = (options: LifeOptions): Effect.Effect<void, never, Scop
         yield* Effect.sync(() => {
           for (const input of inputs) memory.enqueueInbox({ item: input.text, source: input.sense })
         })
-        // The tick's identity is its ordinal: a retry keeps it, a lived tick moves on.
-        tickNumber = currentLife().livedTicks + 1
         const lived = yield* tickOnce({
           memory,
           clock,
@@ -594,7 +642,7 @@ export const startLife = (options: LifeOptions): Effect.Effect<void, never, Scop
           const nextPace = lived.outcome.pace
           yield* Ref.update(breath, (before) => applyPace(before, nextPace, breathConfig))
         }
-        yield* maybeConsolidate(lived.life.livedTicks)
+        yield* maybeConsolidate(lived.life.livedTicks, localDay())
         const spentNow =
           lived.outcome.usage === undefined
             ? breathConfig.costPerTick
@@ -605,11 +653,13 @@ export const startLife = (options: LifeOptions): Effect.Effect<void, never, Scop
             type: "vigil.tick",
             source: "vigil",
             data: {
+              beat: tickNumber,
+              durationMs: lived.outcome.durationMs,
               energy,
               toolCalls: lived.outcome.toolCalls,
               drives: lived.outcome.commit.drives,
               episode: lived.written.episode?.id ?? null,
-              note: lived.written.note?.id ?? null,
+              linger: lived.written.linger,
               thread: lived.written.thread?.id ?? null,
               focus: lived.outcome.focus?.id ?? null,
               effort: lived.outcome.effort,
@@ -621,6 +671,9 @@ export const startLife = (options: LifeOptions): Effect.Effect<void, never, Scop
                 : {
                     inputTokens: lived.outcome.usage.input,
                     outputTokens: lived.outcome.usage.output,
+                    ...(lived.outcome.usage.reasoning === undefined
+                      ? {}
+                      : { reasoningTokens: lived.outcome.usage.reasoning }),
                     ...(lived.outcome.usage.cached === undefined
                       ? {}
                       : { cachedTokens: lived.outcome.usage.cached }),
@@ -668,7 +721,7 @@ export const startLife = (options: LifeOptions): Effect.Effect<void, never, Scop
     // means the next run picks up whatever was missed. The cron callback only
     // enqueues; the maintenance worker runs the job.
     const cronJobs = scheduleSleep(
-      sleepJobs({ memory, model: sleepModel, judgeLinks: judged.judgeLinks }).map((job) => ({
+      sleepJobs({ memory, model: sleepModel, judgeLinks: judged.judgeLinks, today: localDay }).map((job) => ({
         name: job.name,
         run: job.run.pipe(
           Effect.tap((report) =>

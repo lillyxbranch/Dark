@@ -75,6 +75,7 @@ test skips cleanly when the model is absent.
 | `--room <id>` | `DARK_ROOM_ID` | | boot one specific room |
 | `--data <dir>` | `DARK_DATA_DIR` | `<world>/rooms/<id>` | override data dir when booting one room |
 | `--capacity <n>` | `DARK_ROOM_CAPACITY` | `100` | how many rooms the world holds |
+| `--max-concurrent-requests <n>` | `DARK_MAX_CONCURRENT_REQUESTS` | `32` | SubQ requests in flight across the world |
 | `--no-amazon` | | | run rooms without the Amazon fulfillment service |
 | `--only-amazon` | | | run only the Amazon fulfillment service (no rooms) |
 | `--once` | | | with `--only-amazon`, process pending orders once and exit |

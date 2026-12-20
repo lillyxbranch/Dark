@@ -125,6 +125,24 @@ test(
 )
 
 test(
+  "booting more rooms than capacity is refused as a usage error, before anything is created",
+  async () => {
+    const root = mkdtempSync(join(tmpdir(), "dark-over-capacity-"))
+    const room = startRoom(root, ["--rooms", "room-a,room-b,room-c", "--capacity", "2", "--no-amazon"])
+    try {
+      const { code, stderr } = await room.finish()
+      expect(code).toBe(2)
+      expect(stderr).toContain("capacity 2")
+      expect(existsSync(join(root, "world"))).toBe(false)
+    } finally {
+      room.proc.kill("SIGKILL")
+      rmSync(root, { recursive: true, force: true })
+    }
+  },
+  { timeout: 60_000 },
+)
+
+test(
   "an invalid room id is refused before anything is created",
   async () => {
     const root = mkdtempSync(join(tmpdir(), "dark-bad-room-"))
