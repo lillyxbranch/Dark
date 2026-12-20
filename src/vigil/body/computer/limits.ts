@@ -17,7 +17,7 @@ export interface LimitRule {
   readonly perDay?: number
   /** Local beats that must pass between two actions of this kind. */
   readonly cooldownBeats?: number
-  /** How the action is called in plain words: "orders", "chat messages". */
+  /** How the action is called in plain words: "order", "message". */
   readonly label?: string
 }
 
@@ -137,8 +137,8 @@ export interface LimitsOptions {
  * Notes are bounded by size and the body by its active parts, in their apps.
  */
 export const defaultLimitRules: Readonly<Record<string, LimitRule>> = {
-  "amazon.request": { perDay: 3, cooldownBeats: 10, label: "orders" },
-  "chat.send": { perDay: 10, label: "messages" },
+  "amazon.request": { perDay: 3, cooldownBeats: 10, label: "order" },
+  "chat.send": { perDay: 10, label: "message" },
 }
 
 export const makeLimits = (
@@ -171,7 +171,7 @@ export const makeLimits = (
       const counted = current.kind === "counted" ? current.counted : fresh(at.day)
 
       if (counted.lastBeat === at.beat) {
-        return { allowed: false, reason: "burst", message: `${label}: one at a time.` }
+        return { allowed: false, reason: "burst", message: `One ${label} at a time.` }
       }
       if (rule.perDay !== undefined && counted.used >= rule.perDay) {
         return { allowed: false, reason: "quota", message: `No ${label} left today.` }

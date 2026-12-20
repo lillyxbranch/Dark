@@ -1,5 +1,6 @@
 import { describe, expect, test } from "bun:test"
 import {
+  defaultLimitRules,
   makeLimits,
   storedLimitCounters,
   type CounterStorage,
@@ -83,6 +84,33 @@ describe("limits: the room's physics for actions", () => {
     const again = limits.consumeIfAllowed("chat.send", at(5))
     expect(again.allowed).toBe(false)
     if (!again.allowed) expect(again.reason).toBe("burst")
+  })
+
+  test("the default refusals speak of one order or message, and never of a beat", () => {
+    const limits = makeLimits(defaultLimitRules)
+    const refusals: string[] = []
+    const refused = (key: string, beat: number) => {
+      const decision = limits.consumeIfAllowed(key, at(beat))
+      expect(decision.allowed).toBe(false)
+      if (!decision.allowed) refusals.push(decision.message)
+    }
+
+    expect(limits.consumeIfAllowed("amazon.request", at(1)).allowed).toBe(true)
+    refused("amazon.request", 1) // the same beat: one at a time
+    refused("amazon.request", 2) // still cooling down
+    expect(limits.consumeIfAllowed("amazon.request", at(11)).allowed).toBe(true)
+    expect(limits.consumeIfAllowed("amazon.request", at(21)).allowed).toBe(true)
+    refused("amazon.request", 31) // the day's orders are spent
+
+    expect(limits.consumeIfAllowed("chat.send", at(1)).allowed).toBe(true)
+    refused("chat.send", 1)
+
+    // The label is one thing, not a count: "One order at a time", not "one orders".
+    expect(refusals[0]).toBe("One order at a time.")
+    expect(refusals[1]).toBe("order: ready again soon.")
+    expect(refusals[2]).toBe("No order left today.")
+    expect(refusals[3]).toBe("One message at a time.")
+    for (const message of refusals) expect(message).not.toMatch(/\bbeat/i)
   })
 
   test("an action with no rule is unlimited", () => {

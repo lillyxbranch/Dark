@@ -130,7 +130,7 @@ describe("experiment invariants: fourth wall & pure emergence", () => {
           // show their waiting branch: a real configuration, just not the default.
           const limits = makeLimits({
             ...defaultLimitRules,
-            "chat.send": { perDay: 10, cooldownBeats: 5, label: "messages" },
+            "chat.send": { perDay: 10, cooldownBeats: 5, label: "message" },
           })
           const at = { beat: 3, worldBeat: 3, day: "2026-12-20", wall: requestedAt.wall }
           limits.consumeIfAllowed("amazon.request", { ...at, beat: 1 })
@@ -183,6 +183,163 @@ describe("experiment invariants: fourth wall & pure emergence", () => {
     expect(surfaces.collected.length).toBeGreaterThan(0)
     for (const name of surfaces.names) expect(BANNED_BRAIN_TOOLS.test(name)).toBe(false)
     expect(leaksIn(surfaces.collected)).toEqual([])
+  })
+
+  test("a full tool-call transcript passes the fourth-wall invariant", async () => {
+    // A world that answers like the room's own: orders accumulate, cancels are
+    // recorded, and two parts were delivered.
+    const orders: OrderEntry[] = orderEntries.map((entry) => ({ ...entry }))
+    let filed = 0
+    const world: AmazonWorld = {
+      listOrders: () => orders,
+      writeOrder: (order) => {
+        orders.push({ order, status: null, cancelled: false })
+      },
+      writeCancel: (cancel) => {
+        const index = orders.findIndex((entry) => entry.order.id === cancel.order_id)
+        const entry = orders[index]
+        if (entry !== undefined) orders[index] = { ...entry, cancelled: true }
+      },
+      listInventory: () => [
+        { id: "part_eye", name: "weather_eye", kind: "sense" },
+        { id: "part_mood", name: "mood", kind: "prompt-section" },
+      ],
+      writeFeedback: () => {},
+    }
+
+    type Call = readonly [name: string, input: unknown, beat?: number]
+    // One line per tool at least, and every refusal branch a room can show:
+    // power and access gates, quotas, cooldowns, bursts, caps and missing things.
+    const script: readonly Call[] = [
+      ["computer.power", {}],
+      ["computer.open", { app: "calculator" }], // still off
+      ["computer.power", { on: true }],
+      ["computer.power", { on: true }], // already on
+      ["computer.open", { app: "calculator" }],
+      ["computer.open", { app: "calculator" }], // already open
+      ["computer.open", { app: "nothing" }],
+      ["computer.open", {}],
+      ["computer.notifications", { on: true }],
+      ["computer.notifications", { on: true }], // already on
+      ["computer.access", { on: false }],
+      ["calculator.compute", { expression: "1 + 1" }], // access is off
+      ["computer.access", { on: true }],
+      ["computer.help", {}],
+      ["computer.open", { app: "notes" }],
+      ["computer.open", { app: "chat" }],
+      ["computer.open", { app: "amazon" }],
+
+      ["calculator.compute", { expression: "(2 + 3) * 4" }],
+      ["calculator.compute", { expression: "2 +" }],
+      ["calculator.compute", {}],
+      ["calculator.help", {}],
+
+      ["notes.write", { title: "lamp", text: "warm" }],
+      ["notes.write", { title: "lamp" }],
+      ["notes.write", { text: "no title" }],
+      ["notes.write", { title: "too big", text: "x".repeat(4_001) }],
+      ["notes.append", { title: "lamp", text: "and low" }],
+      ["notes.read", { title: "lamp" }],
+      ["notes.read", { title: "missing" }],
+      ["notes.list", {}],
+      ["notes.list", { cursor: "missing" }],
+      ["notes.help", {}],
+
+      ["chat.send", { text: "hello" }, 1],
+      ["chat.send", { text: "   " }, 1],
+      ["chat.send", { text: "x".repeat(1_001) }, 1],
+      ["chat.send", { text: "again" }, 1], // one at a time
+      ["chat.send", { text: "soon" }, 2], // still cooling down
+      ["chat.send", { text: "second" }, 6],
+      ["chat.send", { text: "third" }, 11],
+      ["chat.send", { text: "fourth" }, 16], // the day's messages are spent
+      ["chat.history", { limit: 2 }],
+      ["chat.help", {}],
+
+      ["amazon.request", { kind: "sense", name: "ear", purpose: "to hear" }, 20],
+      ["amazon.request", { kind: "sense", name: "ear", purpose: "to hear" }, 20],
+      ["amazon.request", { kind: "sense", name: "ear", purpose: "to hear" }, 21],
+      ["amazon.request", { kind: "shell", name: "x", purpose: "y" }, 30],
+      ["amazon.request", { kind: "sense", name: "1bad", purpose: "y" }, 30],
+      ["amazon.request", { kind: "sense", name: "eye" }, 30],
+      ["amazon.request", { kind: "sense", name: `a${"n".repeat(64)}`, purpose: "see" }, 30],
+      ["amazon.request", { kind: "sense", name: "ear2", purpose: "listen" }, 30],
+      ["amazon.request", { kind: "sense", name: "ear3", purpose: "hear more" }, 40],
+      ["amazon.request", { kind: "sense", name: "ear4", purpose: "hear even more" }, 50],
+      ["amazon.orders", { filter: "all" }],
+      ["amazon.orders", { filter: "delivered" }],
+      ["amazon.orders", { filter: "unavailable" }],
+      ["amazon.orders", { filter: "cancelled" }],
+      ["amazon.cancel", { order_id: "ord_t1" }],
+      ["amazon.cancel", { order_id: "ord_t1" }],
+      ["amazon.cancel", { order_id: "ord_missing" }],
+      ["amazon.cancel", { order_id: "../../etc" }],
+      ["amazon.inventory", {}],
+      ["amazon.activate", { part_id: "part_eye" }],
+      ["amazon.activate", { part_id: "part_eye" }],
+      ["amazon.activate", { part_id: "part_ghost" }],
+      ["amazon.deactivate", { part_id: "part_eye" }],
+      ["amazon.deactivate", { part_id: "part_eye" }],
+      ["amazon.feedback", { part_id: "part_eye", works: true, note: "it sees" }],
+      ["amazon.feedback", { part_id: "part_ghost", works: true }],
+      ["amazon.help", {}],
+      ["browser.look", {}],
+    ]
+
+    const { lines, called, refused, registered } = await Effect.runPromise(
+      Effect.scoped(
+        Effect.gen(function* () {
+          const hub = yield* makeChatHub()
+          const bus = yield* hub.join("Vigil")
+          // A room's physics, tightened so a short transcript lives every branch.
+          const limits = makeLimits({
+            "amazon.request": { perDay: 3, cooldownBeats: 10, label: "order" },
+            "chat.send": { perDay: 3, cooldownBeats: 5, label: "message" },
+          })
+          const computer = makeComputer({
+            apps: [
+              makeCalculatorApp(),
+              makeNotesApp({ store: inMemoryNotes() }),
+              makeChatApp({ bus, from: "Vigil", limits, log: inMemoryChatLog() }),
+              makeAmazonApp({
+                world,
+                room: "room-01",
+                parts: registryBody(inMemoryParts()),
+                limits,
+                newOrderId: () => `ord_t${++filed}`,
+              }),
+            ],
+            initialState: { access: true },
+          })
+
+          const at = (beat: number) => ({ beat, worldBeat: beat, day: "2026-12-20", wall: requestedAt.wall })
+          const lines: string[] = []
+          const called: string[] = []
+          let refused = 0
+          for (const [name, input, beat = 1] of script) {
+            called.push(name)
+            // Both seams refuse in-world: a tool's own answer, or invoke's when
+            // the name is not there at all.
+            const outcome = yield* computer.invoke({ id: `call-${called.length}`, name, input }, { at: at(beat) }).pipe(
+              Effect.map((result) => ({ content: result.content, refused: result.isError === true })),
+              Effect.catchTag("ComputerError", (error) => Effect.succeed({ content: error.message, refused: true })),
+            )
+            if (outcome.refused) refused += 1
+            lines.push(`${name} ${JSON.stringify(input)} -> ${outcome.content}`)
+          }
+          return { lines, called, refused, registered: computer.tools().map((tool) => tool.name) }
+        }),
+      ),
+    )
+
+    // The transcript is the whole surface, not a sample: every tool was called.
+    const invoked = new Set(called)
+    expect(registered.filter((name) => !invoked.has(name))).toEqual([])
+    expect(lines.length).toBeGreaterThan(40)
+    // Refusals were really lived, not just listed as tools.
+    expect(refused).toBeGreaterThan(25)
+    // Not one answer or refusal names a beat or any other piece of the machinery.
+    expect(lines.filter((line) => fourthWallLeaks(line).length > 0)).toEqual([])
   })
 
   test("Amazon refusal notes and Vigil-facing order statuses stay strictly diegetic", () => {
