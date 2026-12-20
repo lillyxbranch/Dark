@@ -123,7 +123,7 @@ describe("consolidation: the self evolves from day pages and episodes", () => {
           sleepModel: fakeSleepModel({ evolveSelf: () => Effect.succeed(null) }),
           subconscious: driftRecorder(false, judged),
           self,
-          log: { emit: () => {} },
+          log: { emit: () => {}, flush: async () => {}, flushSync: () => {} },
           scope: yield* Effect.scope,
           semaphore: yield* Semaphore.make(1),
         })
@@ -158,7 +158,7 @@ describe("consolidation: the self evolves from day pages and episodes", () => {
           sleepModel,
           subconscious: driftRecorder(true, judged),
           self,
-          log: { emit: () => {} },
+          log: { emit: () => {}, flush: async () => {}, flushSync: () => {} },
           scope: yield* Effect.scope,
           semaphore: yield* Semaphore.make(1),
         })
