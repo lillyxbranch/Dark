@@ -21,7 +21,7 @@ const YESTERDAY = "2026-12-18"
 describe("breathing: the rhythm of the heartbeat", () => {
   test("the first breath is the base interval", () => {
     expect(firstBreath(TODAY).intervalMs).toBe(defaultBreathConfig.baseMs)
-    expect(firstBreath(TODAY).intervalMs).toBe(20_000)
+    expect(firstBreath(TODAY).intervalMs).toBe(10_000)
     expect(firstBreath(TODAY).idleBeats).toBe(0)
   })
 
@@ -39,7 +39,7 @@ describe("breathing: the rhythm of the heartbeat", () => {
   test("idling slows toward the ceiling and never past it", () => {
     let breath = firstBreath(TODAY)
     for (let beat = 0; beat < 100; beat++) breath = idle(breath)
-    expect(breath.intervalMs).toBe(60_000)
+    expect(breath.intervalMs).toBe(defaultBreathConfig.ceilingMs)
     expect(breath.idleBeats).toBe(100)
   })
 
@@ -47,12 +47,13 @@ describe("breathing: the rhythm of the heartbeat", () => {
     const start = firstBreath(TODAY)
     expect(applyPace(start, "eager").intervalMs).toBe(8_000)
     expect(applyPace(start, "steady").intervalMs).toBe(20_000)
-    expect(applyPace(start, "quiet").intervalMs).toBe(50_000)
+    expect(applyPace(start, "quiet").intervalMs).toBe(20_000)
   })
 
   test("pace targets come from the configuration, not literals", () => {
     const config = {
       ...defaultBreathConfig,
+      ceilingMs: 60_000,
       paceMs: { eager: 6_000, steady: 30_000, quiet: 45_000 },
     }
     const start = firstBreath(TODAY, config)
@@ -82,7 +83,7 @@ describe("breathing: the rhythm of the heartbeat", () => {
     const start = firstBreath(TODAY, config)
     expect(applyPace(start, "eager", config).intervalMs).toBe(8_000)
     expect(applyPace(start, "steady", config).intervalMs).toBe(20_000)
-    expect(applyPace(start, "quiet", config).intervalMs).toBe(50_000)
+    expect(applyPace(start, "quiet", config).intervalMs).toBe(20_000)
   })
 
   test("the idle beat after a pace holds it, then growth resumes", () => {

@@ -18,11 +18,11 @@ export type BreathPace = "eager" | "steady" | "quiet"
 
 /** The rhythm's shape, in milliseconds. */
 export interface BreathConfig {
-  /** Where a fresh breath starts: one minute. */
+  /** Where a fresh breath starts: ten seconds. */
   readonly baseMs: number
   /** The shortest wait, used when input arrives: five seconds. */
   readonly floorMs: number
-  /** The longest an idle wait stretches to: five minutes. */
+  /** The longest an idle wait stretches to: twenty seconds. */
   readonly ceilingMs: number
   /** How much one idle beat multiplies the wait by. */
   readonly growth: number
@@ -44,11 +44,11 @@ export interface BreathConfig {
 }
 
 export const defaultBreathConfig: BreathConfig = {
-  baseMs: 20_000,
+  baseMs: 10_000,
   floorMs: 5_000,
-  ceilingMs: 60_000,
+  ceilingMs: 20_000,
   growth: 1.5,
-  paceMs: { eager: 8_000, steady: 20_000, quiet: 50_000 },
+  paceMs: { eager: 8_000, steady: 20_000, quiet: 20_000 },
   dailyBudget: 1_000_000,
   costPerTick: 1_000,
   maxThrottle: 5,
