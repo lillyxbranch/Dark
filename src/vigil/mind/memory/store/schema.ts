@@ -190,6 +190,15 @@ const migrations: readonly (readonly string[])[] = [
        ts TEXT NOT NULL
      )`,
   ],
+  // v14: memory ages in the room's local beats - the beat a memory was written
+  // at and the beat it was last touched at. Nullable on purpose: rows written
+  // before this migration keep only their wall timestamps and fall back to them.
+  [
+    `ALTER TABLE episodes ADD COLUMN local_beat INTEGER`,
+    `ALTER TABLE episodes ADD COLUMN last_access_beat INTEGER`,
+    `ALTER TABLE notes ADD COLUMN local_beat INTEGER`,
+    `ALTER TABLE notes ADD COLUMN last_access_beat INTEGER`,
+  ],
 ]
 
 /** Open (or create) a memory database and bring its schema up to date. */
