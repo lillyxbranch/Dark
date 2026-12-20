@@ -1,7 +1,13 @@
 import { describe, expect, test } from "bun:test"
-import { Effect } from "effect"
+import { Effect, Exit, Fiber } from "effect"
+import { TestClock } from "effect/testing"
 import { makeMemory } from "../../../src/vigil/mind/memory/store/memory"
-import { extractionFormat, reflectionFormat, sleepModelFrom } from "../../../src/vigil/mind/sleep/model"
+import {
+  extractionFormat,
+  reflectionFormat,
+  SLEEP_CALL_TIMEOUT_MS,
+  sleepModelFrom,
+} from "../../../src/vigil/mind/sleep/model"
 import { parseExtractedNotes, parseReflection } from "../../../src/vigil/mind/sleep/prompts"
 import { testMemory } from "../../support/fixtures"
 
@@ -123,5 +129,21 @@ describe("sleep: the model adapter", () => {
       undefined,
       reflectionFormat.name,
     ])
+  })
+
+  test("a sleep call that never answers is cut off by its outer deadline", async () => {
+    const model = sleepModelFrom(() => Effect.never)
+
+    const program = Effect.gen(function* () {
+      const fiber = yield* model
+        .gist({ id: "episode:1", type: "episode", text: "A day.", importance: 1, retention: 0.1, compressed: false, archived: false })
+        .pipe(Effect.forkChild)
+      yield* TestClock.adjust(SLEEP_CALL_TIMEOUT_MS)
+      return yield* Fiber.await(fiber)
+    })
+
+    const exit = await Effect.runPromise(Effect.provide(program, TestClock.layer()))
+
+    expect(Exit.isFailure(exit)).toBe(true)
   })
 })

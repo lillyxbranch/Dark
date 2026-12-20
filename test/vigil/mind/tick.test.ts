@@ -1,15 +1,17 @@
 import { describe, expect, test } from "bun:test"
 import { Effect } from "effect"
-import type { Clock, Model, TickPorts, ToolCall } from "../../../src/vigil/mind/tick/ports"
+import type { Clock, Model, TickPorts, ToolCall, TurnFilerInput } from "../../../src/vigil/mind/tick/ports"
 import { TickError } from "../../../src/vigil/mind/tick/ports"
 import type { EpisodeToJudge } from "../../../src/vigil/mind/subconscious"
 import { runTick } from "../../../src/vigil/mind/tick/tick"
+import { filingPrompt } from "../../../src/vigil/mind/tick/filing"
 import { makeComputer } from "../../../src/vigil/body/computer/computer"
 import { refuse, type App } from "../../../src/vigil/body/computer/app"
+import { inMemoryNotes, makeNotesApp } from "../../../src/vigil/body/computer/apps/notes"
 import { makeMemory, type Memory } from "../../../src/vigil/mind/memory/store/memory"
 import { initialDrives } from "../../../src/vigil/mind/identity/card"
 import { STAGNATION_BEATS } from "../../../src/vigil/mind/tick/working-memory"
-import { DAY, NOW, atMoment, testMemory, tickPorts } from "../../support/fixtures"
+import { DAY, NOW, atMoment, emptyFiling, poweredComputer, testMemory, tickPorts } from "../../support/fixtures"
 import { fixedWorld, scriptedModel } from "../../support/ports"
 
 const memory = () => testMemory()
@@ -136,6 +138,39 @@ describe("tick: one bounded natural turn of Vigil's life", () => {
     await Effect.runPromise(runTick({}, ports(next, mem)))
     expect(next.turns[0]?.prompt).toContain("## Still on my mind")
     expect(next.turns[0]?.prompt).toContain("the lamp is worth a second look")
+  })
+
+  test("the filing remembers the input of what the turn did", async () => {
+    const mem = memory()
+    const computer = await Effect.runPromise(poweredComputer([makeNotesApp({ store: inMemoryNotes() })]))
+    const filed: TurnFilerInput[] = []
+    const model = scriptedModel(
+      { calls: [{ id: "call-1", name: "notes.write", input: { title: "lamp", text: "the lamp hums" } }] },
+      { text: "I wrote down what the lamp does." },
+    )
+
+    await Effect.runPromise(
+      runTick(
+        {},
+        {
+          ...ports(model, mem),
+          world: { moment: () => Effect.succeed(atMoment()), computer },
+          filer: {
+            file: (input) =>
+              Effect.sync(() => {
+                filed.push(input)
+                return emptyFiling
+              }),
+          },
+        },
+      ),
+    )
+
+    const seen = filed[0]
+    if (seen === undefined) throw new Error("the filer never ran")
+    const action = seen.actions.find((entry) => entry.name === "notes.write")
+    expect(action?.input).toEqual({ title: "lamp", text: "the lamp hums" })
+    expect(filingPrompt(seen)).toContain("the lamp hums")
   })
 
   test("perceived inputs reach working memory in the order they arrived", async () => {

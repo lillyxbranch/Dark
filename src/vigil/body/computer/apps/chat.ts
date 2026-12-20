@@ -80,7 +80,7 @@ export const makeChatApp = (options: ChatOptions): App => {
         if (text.length > MAX_MESSAGE_CHARS) return refuse(`A message carries at most ${MAX_MESSAGE_CHARS} characters.`)
         const decision = options.limits.check("chat.send", context.at)
         if (!decision.allowed) return refuse(decision.message)
-        yield* options.bus.send({ from: options.from, text })
+        yield* options.bus.send(text)
         log.append({ from: options.from, text, ts: context.at.wall })
         options.limits.consume("chat.send", context.at)
         return ok("I said it.")

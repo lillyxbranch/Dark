@@ -1,7 +1,7 @@
 import { Effect } from "effect"
 import { asRecord, asText, extractJson } from "../../../shared/read"
 import { oneLine } from "../../../shared/text"
-import type { ReasoningEffort, TurnFiler, TurnFilerInput, TurnFiling } from "./ports"
+import type { ReasoningEffort, TurnAction, TurnFiler, TurnFilerInput, TurnFiling } from "./ports"
 
 /**
  * Autonomic post-tick filing: the invisible subconscious step after Vigil
@@ -49,11 +49,32 @@ export const FILING_SCHEMA: Record<string, unknown> = {
 
 export const filingFormat = { name: "turn_filing", schema: FILING_SCHEMA } as const
 
+/** How much of an action's input and result the filer is shown, in characters. */
+const ACTION_INPUT_CHARS = 500
+const ACTION_RESULT_CHARS = 400
+
+/** A tool call's input as one bounded line, whatever shape it arrived in. */
+const inputLine = (input: unknown, max: number): string => {
+  if (input === undefined) return ""
+  if (typeof input === "string") return oneLine(input, max)
+  let text: string
+  try {
+    text = JSON.stringify(input) ?? String(input)
+  } catch {
+    text = String(input)
+  }
+  return oneLine(text, max)
+}
+
+/** One recorded action as the filer reads it: `name(input) -> result`, single-line and bounded. */
+const actionLine = (action: TurnAction, inputMax: number, resultMax: number): string =>
+  `${action.name}(${inputLine(action.input, inputMax)}) -> ${oneLine(action.result, resultMax)}`
+
 export const filingPrompt = (input: TurnFilerInput): string => {
   const actions =
     input.actions.length === 0
       ? ["(none)"]
-      : input.actions.map((a) => `- ${a.name}: ${oneLine(a.result, 160)}`)
+      : input.actions.map((a) => `- ${actionLine(a, ACTION_INPUT_CHARS, ACTION_RESULT_CHARS)}`)
   const loops =
     input.openLoops.length === 0
       ? ["(none)"]
@@ -113,7 +134,7 @@ export const parseTurnFiling = (raw: string): TurnFiling | null => {
 /** Deterministic fallback filer when no LLM filer is configured (tests or offline). */
 export const heuristicFiling = (input: TurnFilerInput): TurnFiling => {
   const thought = input.thought.trim()
-  const actionSummary = input.actions.map((a) => `${a.name} (${oneLine(a.result, 80)})`).join("; ")
+  const actionSummary = input.actions.map((a) => actionLine(a, 80, 80)).join("; ")
   const episode =
     thought.length > 0
       ? thought
@@ -128,6 +149,9 @@ export const heuristicFiling = (input: TurnFilerInput): TurnFiling => {
   }
 }
 
+/** How long filing may take before the beat's own bookkeeping falls back to the heuristic. */
+export const FILER_TIMEOUT_MS = 60_000
+
 export const makeTurnFiler = (
   generate: (
     prompt: string,
@@ -137,6 +161,8 @@ export const makeTurnFiler = (
 ): TurnFiler => ({
   file: (input) =>
     generate(filingPrompt(input), filingFormat, { effort: "low" }).pipe(
+      // A beat never waits on its own bookkeeping: fall back to the heuristic.
+      Effect.timeout(FILER_TIMEOUT_MS),
       Effect.map((raw) => parseTurnFiling(raw) ?? heuristicFiling(input)),
       Effect.catchCause(() => Effect.succeed(heuristicFiling(input))),
     ),

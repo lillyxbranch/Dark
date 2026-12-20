@@ -8,6 +8,7 @@ import {
   rerankScore,
   retention,
   stabilityDays,
+  wallAgeInDays,
 } from "./ranking"
 import { type EpisodeRow, type NoteRow, toFtsQuery } from "../store/rows"
 import type { FadingMemory, MemoryId, RecallHit } from "../types"
@@ -21,6 +22,8 @@ interface Candidate {
   readonly text: string
   /** When the memory was last lived or accessed, for recency and retention. */
   readonly lastAccess: string
+  /** The local beat of that access; null for rows from before beats. */
+  readonly lastAccessBeat: number | null
   readonly importance01: number
   readonly accessCount: number
   readonly fused: number
@@ -29,6 +32,8 @@ interface Candidate {
 export interface RecallStoreDeps {
   readonly db: Database
   readonly now: () => Date
+  /** The room's current local beat, when one is known. */
+  readonly localBeat?: () => number | null
   readonly embed?: (text: string) => readonly number[]
   readonly searchEpisodes: Statement
   readonly searchNotes: Statement
@@ -36,6 +41,13 @@ export interface RecallStoreDeps {
 
 export const makeRecallStore = (deps: RecallStoreDeps) => {
   const { db, now, embed, searchEpisodes, searchNotes } = deps
+  const beatNow = (): number | null => deps.localBeat?.() ?? null
+  /**
+   * A memory's age in days: its beats when both ends are known, otherwise an
+   * estimate from the wall clock (rows written before memory had beats).
+   */
+  const ageOf = (lastAccess: string, lastAccessBeat: number | null, at: Date, beat: number | null): number =>
+    lastAccessBeat !== null && beat !== null ? ageInDays(lastAccessBeat, beat) : wallAgeInDays(lastAccess, at)
   const allEpisodesStmt = db.prepare(`SELECT * FROM episodes ORDER BY id`)
   const liveNotesStmt = db.prepare(`SELECT * FROM notes WHERE valid_to IS NULL ORDER BY id`)
   const embeddableEpisodes = db.prepare(`SELECT * FROM episodes WHERE embedding IS NOT NULL`)
@@ -60,6 +72,7 @@ export const makeRecallStore = (deps: RecallStoreDeps) => {
           type: "episode",
           text: row.gist ?? row.summary,
           lastAccess: row.last_access,
+          lastAccessBeat: row.last_access_beat ?? row.local_beat,
           importance01: importanceFactor(row.importance / 10),
           accessCount: row.access_count,
         })),
@@ -71,6 +84,7 @@ export const makeRecallStore = (deps: RecallStoreDeps) => {
           type: "note",
           text: row.text,
           lastAccess: row.last_access,
+          lastAccessBeat: row.last_access_beat ?? row.local_beat,
           importance01: importanceFactor(row.strength),
           accessCount: row.access_count,
         })),
@@ -101,6 +115,7 @@ export const makeRecallStore = (deps: RecallStoreDeps) => {
           type: "episode",
           text: row.gist ?? row.summary,
           lastAccess: row.last_access,
+          lastAccessBeat: row.last_access_beat ?? row.local_beat,
           importance01: importanceFactor(row.importance / 10),
           accessCount: row.access_count,
         }),
@@ -111,6 +126,7 @@ export const makeRecallStore = (deps: RecallStoreDeps) => {
           type: "note",
           text: row.text,
           lastAccess: row.last_access,
+          lastAccessBeat: row.last_access_beat ?? row.local_beat,
           importance01: importanceFactor(row.strength),
           accessCount: row.access_count,
         }),
@@ -126,9 +142,10 @@ export const makeRecallStore = (deps: RecallStoreDeps) => {
       const candidates = gatherCandidates(query)
       const maxFused = Math.max(...candidates.map((candidate) => candidate.fused), 0)
       const at = now()
+      const beat = beatNow()
       return candidates
         .map((candidate) => {
-          const age = ageInDays(candidate.lastAccess, at)
+          const age = ageOf(candidate.lastAccess, candidate.lastAccessBeat, at, beat)
           return {
             candidate,
             score: rerankScore({
@@ -152,6 +169,7 @@ export const makeRecallStore = (deps: RecallStoreDeps) => {
     fadingMemories: (limit: number): readonly FadingMemory[] => {
       if (limit <= 0) return []
       const at = now()
+      const beat = beatNow()
       const fading = (
         id: MemoryId,
         type: "episode" | "note",
@@ -159,6 +177,7 @@ export const makeRecallStore = (deps: RecallStoreDeps) => {
         importance01: number,
         accessCount: number,
         lastAccess: string,
+        lastAccessBeat: number | null,
         compressed: boolean,
         archived: boolean,
       ): FadingMemory => ({
@@ -166,7 +185,7 @@ export const makeRecallStore = (deps: RecallStoreDeps) => {
         type,
         text,
         importance: importance01,
-        retention: retention(ageInDays(lastAccess, at), stabilityDays(importance01, accessCount)),
+        retention: retention(ageOf(lastAccess, lastAccessBeat, at, beat), stabilityDays(importance01, accessCount)),
         compressed,
         archived,
       })
@@ -180,6 +199,7 @@ export const makeRecallStore = (deps: RecallStoreDeps) => {
             importanceFactor(row.importance / 10),
             row.access_count,
             row.last_access,
+            row.last_access_beat ?? row.local_beat,
             row.compressed_at !== null,
             false,
           ),
@@ -192,6 +212,7 @@ export const makeRecallStore = (deps: RecallStoreDeps) => {
             importanceFactor(row.strength),
             row.access_count,
             row.last_access,
+            row.last_access_beat ?? row.local_beat,
             false,
             row.archived_at !== null,
           ),

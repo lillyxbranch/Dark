@@ -47,7 +47,7 @@ import { bootstrap } from "../../vigil/mind/identity/card"
 import { makeSelfModel, selfRevisedEvent } from "../../vigil/mind/identity/self-model"
 import { assembleComputer } from "./computer"
 import { LAST_SLEEP_DAY_KEY, makeConsolidator } from "./consolidation"
-import type { LoopbackBus } from "../services/chat/bus"
+import type { ChatHub } from "../services/chat/bus"
 
 export { LAST_SLEEP_DAY_KEY }
 
@@ -94,9 +94,9 @@ export interface LifeOptions {
   readonly model?: Savant
   /** The subconscious's decision model; defaults to the Snap client. */
   readonly decide?: Decide
-  /** Shared world chat bus, if running under Dark with multiple rooms. */
-  readonly bus?: LoopbackBus
-  /** Chat sender name on the bus; defaults to `"Vigil"`. */
+  /** Shared world chat hub, if running under Dark with multiple rooms. */
+  readonly hub?: ChatHub
+  /** Identity this room joins the chat under; defaults to `"Vigil"`. */
   readonly chatName?: string
 }
 
@@ -225,7 +225,7 @@ export const startLife = (options: LifeOptions): Effect.Effect<void, never, Scop
       roomId: options.roomId,
       worldDir: options.worldDir,
       parts,
-      ...(options.bus === undefined ? {} : { bus: options.bus }),
+      ...(options.hub === undefined ? {} : { hub: options.hub }),
       ...(options.chatName === undefined ? {} : { chatName: options.chatName }),
     })
     const computer = machine.computer
@@ -328,7 +328,7 @@ export const startLife = (options: LifeOptions): Effect.Effect<void, never, Scop
     // every live input is judged before it may interrupt me.
     yield* startSenses(
       [
-        chatSense(machine.bus.incoming, availability, options.chatName ?? bootstrap.identity.name, (message) =>
+        chatSense(machine.bus.incoming, availability, (message) =>
           machine.chatLog.append({ from: message.from, text: message.text, ts: new Date().toISOString() }),
         ),
         orderStatusSense(machine.orderFeed.changes, availability),

@@ -1,6 +1,6 @@
 import { describe, expect, test } from "bun:test"
 import { Effect, Stream } from "effect"
-import { makeLoopbackBus } from "../../src/dark/services/chat/bus"
+import { makeChatHub } from "../../src/dark/services/chat/bus"
 import { makeOrderStatusFeed, orderStatusChanges, watchOrderStatus } from "../../src/dark/services/orders/watcher"
 
 const run = <A, E>(effect: Effect.Effect<A, E>): Promise<A> => Effect.runPromise(effect)
@@ -9,9 +9,11 @@ describe("the bus: the one channel between rooms", () => {
   test("a said message is heard with its sender's identity", async () => {
     const heard = await run(
       Effect.gen(function* () {
-        const bus = yield* makeLoopbackBus()
-        yield* bus.send({ from: "Nova", text: "are you awake?" })
-        return yield* bus.incoming.pipe(Stream.take(1), Stream.runCollect)
+        const hub = yield* makeChatHub()
+        const nova = yield* hub.join("Nova")
+        const vigil = yield* hub.join("Vigil")
+        yield* nova.send("are you awake?")
+        return yield* vigil.incoming.pipe(Stream.take(1), Stream.runCollect)
       }),
     )
 
@@ -21,26 +23,17 @@ describe("the bus: the one channel between rooms", () => {
   test("messages said before a listener starts are kept, in order", async () => {
     const heard = await run(
       Effect.gen(function* () {
-        const bus = yield* makeLoopbackBus()
-        yield* bus.send({ from: "Nova", text: "first" })
-        yield* bus.send({ from: "Mote", text: "second" })
-        return yield* bus.incoming.pipe(Stream.take(2), Stream.runCollect)
+        const hub = yield* makeChatHub()
+        const nova = yield* hub.join("Nova")
+        const mote = yield* hub.join("Mote")
+        const vigil = yield* hub.join("Vigil")
+        yield* nova.send("first")
+        yield* mote.send("second")
+        return yield* vigil.incoming.pipe(Stream.take(2), Stream.runCollect)
       }),
     )
 
     expect([...heard].map((message) => message.text)).toEqual(["first", "second"])
-  })
-
-  test("the room keeps a record of what it said", async () => {
-    const said = await run(
-      Effect.gen(function* () {
-        const bus = yield* makeLoopbackBus()
-        yield* bus.send({ from: "Vigil", text: "hello" })
-        return bus.said()
-      }),
-    )
-
-    expect(said).toEqual([{ from: "Vigil", text: "hello" }])
   })
 })
 
