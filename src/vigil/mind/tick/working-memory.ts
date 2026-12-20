@@ -1,4 +1,5 @@
 import type { Contradiction, DayPage, Episode, RecallHit, Thread } from "../memory/store/memory"
+import type { Effect } from "effect"
 import type { Computer } from "../../body/computer/computer"
 import { DRIVE_NAMES, type DriveLevels, type DriveName, type IdentityCard } from "../identity/card"
 import type { SelfVersion } from "../identity/self-model"
@@ -48,11 +49,24 @@ export interface WorkingMemory {
 export interface WorkingSection {
   readonly key: string
   readonly order: number
-  readonly render: (state: {
-    readonly moment: Moment
-    readonly drives: DriveLevels
-    readonly inbox: readonly string[]
-  }) => string
+  readonly render: (state: SectionState) => string
+}
+
+/** What a part's section sees when it renders: the tick's state, as plain data. */
+export interface SectionState {
+  readonly moment: Moment
+  readonly drives: DriveLevels
+  readonly inbox: readonly string[]
+}
+
+/**
+ * One attached part's contribution as the body offers it: the render may leave
+ * the process (a hosted part), so it is an Effect the tick runs before assembly.
+ */
+export interface SectionPart {
+  readonly key: string
+  readonly order: number
+  readonly render: (state: SectionState) => Effect.Effect<string>
 }
 
 export interface AssembleInput {

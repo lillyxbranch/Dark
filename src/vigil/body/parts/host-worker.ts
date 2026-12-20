@@ -1,0 +1,242 @@
+import { Cause, Effect, Exit, Fiber, Scope } from "effect"
+import { mkdirSync, mkdtempSync, rmSync, symlinkSync, unlinkSync, writeFileSync } from "node:fs"
+import { tmpdir } from "node:os"
+import { join } from "node:path"
+import { pathToFileURL } from "node:url"
+import type { ToolDefinition } from "../computer/app"
+import {
+  HOST_METHODS,
+  HOST_NOTICES,
+  type HostLoadParams,
+  type HostLogNotice,
+  type HostPartDescriptor,
+  type HostSectionRenderParams,
+  type HostSenseParams,
+  type HostToolCallParams,
+} from "./host-protocol"
+import { capPartOutput, type Part } from "./loader"
+import { fdChannel, makeRpcPeer, RPC_ERRORS, type RpcPeer } from "./rpc"
+import { validatePartShape } from "./validate"
+
+/**
+ * The part host's inside: this module runs in the isolated subprocess, never
+ * in Dark. It evaluates delivered modules, validates their shapes, and runs
+ * their senses, tools and section renders, speaking framed JSON-RPC over the
+ * two descriptors it was given.
+ *
+ * Everything here is untrusted-adjacent: a part may hang or crash this
+ * process at any moment, which is why Dark watches it from outside.
+ */
+
+export interface HostWorkerOptions {
+  /** Descriptor Dark writes requests to (the host reads). */
+  readonly readFd: number
+  /** Descriptor the host writes answers and notices to. */
+  readonly writeFd: number
+  /** Where modules are evaluated; defaults under the system temp dir (a private tmpfs in production). */
+  readonly scratchDir?: string
+  /** The repository root whose node_modules parts may import `effect` from. */
+  readonly repoRoot?: string
+}
+
+interface RunningSense {
+  readonly fiber: Fiber.Fiber<void>
+  readonly scope: Scope.Closeable
+}
+
+interface HostedEntry {
+  readonly part: Part
+  readonly tools: Map<string, ToolDefinition>
+  readonly sourceFile: string
+  sense: RunningSense | null
+}
+
+const defaultRepoRoot = join(import.meta.dir, "..", "..", "..", "..")
+
+const describe = (entry: HostedEntry): HostPartDescriptor => {
+  const part = entry.part
+  if (part.kind === "actuator") {
+    return {
+      kind: "actuator",
+      name: part.name,
+      tools: part.tools.map((tool) => ({
+        name: tool.name,
+        description: tool.description,
+        ...(tool.fields === undefined ? {} : { fields: tool.fields }),
+      })),
+    }
+  }
+  if (part.kind === "prompt-section") {
+    return { kind: "prompt-section", name: part.name, key: part.key, order: part.order }
+  }
+  return { kind: "sense", name: part.name }
+}
+
+/** Run the host until its channel closes. */
+export const runHostWorker = async (options: HostWorkerOptions): Promise<void> => {
+  // Parts see nothing of the world's environment, not even the shell's PWD:
+  // the sandbox clears it, and the host clears what the runtime adds back.
+  for (const key of Object.keys(process.env)) delete process.env[key]
+  const root = mkdtempSync(join(options.scratchDir ?? tmpdir(), "dark-part-host-"))
+  const partsDir = join(root, "parts")
+  mkdirSync(partsDir, { recursive: true })
+  const repoRoot = options.repoRoot ?? defaultRepoRoot
+  // Part files live beside a node_modules that offers exactly what a part may
+  // import: `effect` (linked from the repo) and `dark/parts` (the safe SDK).
+  // Nothing of the host's own module graph is reachable from there.
+  const modulesDir = join(root, "node_modules")
+  mkdirSync(modulesDir, { recursive: true })
+  try {
+    symlinkSync(join(repoRoot, "node_modules", "effect"), join(modulesDir, "effect"), "dir")
+  } catch {
+    // already linked
+  }
+  const darkPackage = join(modulesDir, "dark")
+  mkdirSync(darkPackage, { recursive: true })
+  writeFileSync(
+    join(darkPackage, "package.json"),
+    JSON.stringify({ name: "dark", type: "module", exports: { "./parts": "./parts.ts" } }),
+  )
+  writeFileSync(
+    join(darkPackage, "parts.ts"),
+    `export * from ${JSON.stringify(pathToFileURL(join(repoRoot, "src", "vigil", "body", "parts", "sdk.ts")).href)}\n`,
+  )
+
+  const entries = new Map<string, HostedEntry>()
+
+  let peer: RpcPeer
+  const notice = (method: string, params: unknown): void => peer.notify(method, params)
+  const log = (level: HostLogNotice["level"], message: string, partId?: string): void =>
+    notice(HOST_NOTICES.log, { level, message, ...(partId === undefined ? {} : { partId }) } satisfies HostLogNotice)
+
+  const stopSense = async (entry: HostedEntry): Promise<void> => {
+    if (entry.sense === null) return
+    const running = entry.sense
+    entry.sense = null
+    await Effect.runPromise(Fiber.interrupt(running.fiber))
+    await Effect.runPromise(Scope.close(running.scope, Exit.void))
+  }
+
+  const startSense = (partId: string, entry: HostedEntry): void => {
+    if (entry.part.kind !== "sense" || entry.sense !== null) return
+    const sense = entry.part
+    // The sense owns a scope for as long as it runs: a `forkScoped` inside it
+    // must outlive the start call, exactly as it does in Dark.
+    const scope = Effect.runSync(Scope.make())
+    const fiber = Effect.runFork(
+      sense.start((text) =>
+        Effect.sync(() => notice(HOST_NOTICES.senseEmit, { partId, text: capPartOutput(text) })),
+      ).pipe(
+        Scope.provide(scope),
+        Effect.catchCause((cause) =>
+          Effect.sync(() => log("error", `sense ${partId} stopped: ${Cause.pretty(cause)}`, partId)),
+        ),
+      ),
+    )
+    entry.sense = { fiber, scope }
+  }
+
+  const unload = async (partId: string): Promise<void> => {
+    const entry = entries.get(partId)
+    if (entry === undefined) return
+    await stopSense(entry)
+    entries.delete(partId)
+    try {
+      unlinkSync(entry.sourceFile)
+    } catch {
+      // the scratch dir is private and discarded with the host
+    }
+  }
+
+  const load = async (params: HostLoadParams): Promise<HostPartDescriptor> => {
+    await unload(params.partId)
+    const sourceFile = join(partsDir, `${params.partId.replace(/[^A-Za-z0-9_-]/g, "_")}-${Bun.randomUUIDv7()}.ts`)
+    writeFileSync(sourceFile, params.source, "utf8")
+    let module: unknown
+    try {
+      module = await import(pathToFileURL(sourceFile).href)
+    } catch (cause) {
+      try {
+        unlinkSync(sourceFile)
+      } catch {
+        // private scratch
+      }
+      throw Object.assign(new Error(cause instanceof Error ? cause.message : String(cause)), {
+        rpcCode: RPC_ERRORS.refused,
+      })
+    }
+    // The shape is judged here, where the module really is - Dark only ever
+    // sees the descriptor of a part that passed.
+    const shape = validatePartShape(params.manifest, module)
+    if (!shape.ok) {
+      try {
+        unlinkSync(sourceFile)
+      } catch {
+        // private scratch
+      }
+      throw Object.assign(new Error(`shape: ${shape.message}`), { rpcCode: RPC_ERRORS.refused })
+    }
+    const entry: HostedEntry = {
+      part: shape.part,
+      tools: shape.part.kind === "actuator" ? new Map(shape.part.tools.map((tool) => [tool.name, tool])) : new Map(),
+      sourceFile,
+      sense: null,
+    }
+    entries.set(params.partId, entry)
+    return describe(entry)
+  }
+
+  const handle = async (method: string, raw: unknown): Promise<unknown> => {
+    switch (method) {
+      case HOST_METHODS.load:
+        return load(raw as HostLoadParams)
+      case HOST_METHODS.unload:
+        await unload((raw as HostSenseParams).partId)
+        return {}
+      case HOST_METHODS.senseStart: {
+        const { partId } = raw as HostSenseParams
+        const entry = entries.get(partId)
+        if (entry === undefined) throw new Error(`no part ${partId}`)
+        startSense(partId, entry)
+        return {}
+      }
+      case HOST_METHODS.senseStop: {
+        const entry = entries.get((raw as HostSenseParams).partId)
+        if (entry !== undefined) await stopSense(entry)
+        return {}
+      }
+      case HOST_METHODS.toolCall: {
+        const params = raw as HostToolCallParams
+        const tool = entries.get(params.partId)?.tools.get(params.toolName)
+        if (tool === undefined) throw new Error(`no tool ${params.toolName} on ${params.partId}`)
+        return await Effect.runPromise(tool.handler(params.input, { at: params.at }))
+      }
+      case HOST_METHODS.sectionRender: {
+        const params = raw as HostSectionRenderParams
+        const entry = entries.get(params.partId)
+        if (entry === undefined || entry.part.kind !== "prompt-section") return { text: "" }
+        return { text: entry.part.render(params.state) }
+      }
+      case HOST_METHODS.ping:
+        return { pong: true }
+      case HOST_METHODS.shutdown:
+        return { goodbye: true }
+      default:
+        throw Object.assign(new Error(`unknown method ${method}`), { rpcCode: RPC_ERRORS.methodNotFound })
+    }
+  }
+
+  peer = makeRpcPeer(fdChannel(options.readFd, options.writeFd), {
+    request: (method, params) => handle(method, params),
+    onClose: () => log("info", "channel closed"),
+  })
+
+  await peer.closed
+  for (const entry of entries.values()) await stopSense(entry)
+  entries.clear()
+  rmSync(root, { recursive: true, force: true })
+}
+
+if (import.meta.main) {
+  await runHostWorker({ readFd: 3, writeFd: 4 })
+}

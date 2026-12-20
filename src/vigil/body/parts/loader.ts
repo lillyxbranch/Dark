@@ -2,11 +2,10 @@ import { CryptoHasher } from "bun"
 import { Cause, Effect, Exit, type Scope } from "effect"
 import { readFileSync } from "node:fs"
 import { join } from "node:path"
-import { pathToFileURL } from "node:url"
 import * as partsSdk from "./sdk"
 import type { ToolDefinition } from "../computer/app"
+import type { PartHost } from "./host"
 import { checkPartSource } from "./sandbox"
-import { validatePartShape } from "./validate"
 
 export {
   MAX_PART_SOURCE_BYTES,
@@ -42,6 +41,9 @@ export { validatePartShape, type PartShape } from "./validate"
  */
 
 export type PartKind = "sense" | "actuator" | "prompt-section"
+
+/** The diegetic refusal when parts cannot load at all: never says why. */
+export const NOTHING_WEARABLE = "Nothing new can be worn right now."
 
 export const PART_KINDS: readonly PartKind[] = ["sense", "actuator", "prompt-section"]
 
@@ -270,8 +272,8 @@ export interface PartLoaderOptions {
   readonly source: PartSource
   readonly registry: PartsRegistry
   readonly hooks: PartHooks
-  /** Injectable for tests; defaults to importing the delivered file. */
-  readonly importModule?: (path: string) => Promise<unknown>
+  /** The isolate that evaluates and runs delivered parts; the loader never imports one. */
+  readonly host: PartHost
   /** A part that cannot be loaded is reported, never fatal. */
   readonly onError?: (partId: string, message: string) => void
 }
@@ -309,7 +311,6 @@ export const registerPartsSdkPlugin = (): void => {
 
 export const makePartLoader = (options: PartLoaderOptions): PartLoader => {
   registerPartsSdkPlugin()
-  const importModule = options.importModule ?? ((path: string) => import(pathToFileURL(path).href))
   const loaded = new Map<string, LoadedPart>()
 
   const fail = (partId: string, message: string): PartLoad => {
@@ -331,27 +332,25 @@ export const makePartLoader = (options: PartLoaderOptions): PartLoader => {
         return { ok: false, message: `Item ${partId} could not be connected.` }
       }
 
-      const attempt = yield* Effect.exit(
-        Effect.tryPromise({
-          try: () => importModule(delivered.modulePath),
-          catch: (cause) => (cause instanceof Error ? cause.message : String(cause)),
-        }),
-      )
-      if (Exit.isFailure(attempt)) {
-        options.onError?.(partId, `Part ${partId} failed to import: ${Cause.pretty(attempt.cause)}.`)
+      // Evaluation and shape validation happen in the host, never here: Dark
+      // never imports part code into its own process.
+      const hosted = yield* Effect.exit(options.host.load(delivered))
+      if (Exit.isFailure(hosted)) {
+        options.onError?.(partId, `Part ${partId} lost its host: ${Cause.pretty(hosted.cause)}.`)
         return { ok: false, message: `Item ${partId} could not be connected.` }
       }
-      const module: unknown = attempt.value
-
-      const shape = validatePartShape(delivered.manifest, module)
-      if (!shape.ok) {
-        options.onError?.(partId, `Part ${partId} failed shape validation: ${shape.message}.`)
-        return { ok: false, message: `Item ${partId} could not be connected.` }
+      if (!hosted.value.ok) {
+        options.onError?.(partId, `Part ${partId} refused by the host: ${hosted.value.reason}.`)
+        return {
+          ok: false,
+          message: hosted.value.unavailable ? NOTHING_WEARABLE : `Item ${partId} could not be connected.`,
+        }
       }
+      const part = hosted.value.part
 
       options.registry.set(partId, true, at)
       const record = options.registry.get(partId) ?? { partId, active: true, activatedAt: at }
-      const attached: LoadedPart = { record, manifest: delivered.manifest, part: shape.part }
+      const attached: LoadedPart = { record, manifest: delivered.manifest, part }
       loaded.set(partId, attached)
       yield* options.hooks.load(attached).pipe(
         Effect.catchCause(() =>
@@ -375,6 +374,7 @@ export const makePartLoader = (options: PartLoaderOptions): PartLoader => {
         return { ok: false, message: `Part ${partId} is not active.` }
       }
       yield* options.hooks.unload(worn).pipe(Effect.catchCause(() => Effect.void))
+      yield* options.host.unload(partId).pipe(Effect.catchCause(() => Effect.void))
       loaded.delete(partId)
       options.registry.set(partId, false, at)
       return { ok: true, loaded: worn }

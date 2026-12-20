@@ -13,5 +13,9 @@ jobs:
       - uses: oven-sh/setup-bun@v2
         with:
           bun-version: 1.4.5
+      # The part-host integration tests run the real bubblewrap sandbox; they
+      # skip on machines without it, but CI must exercise them.
+      - run: sudo apt-get update && sudo apt-get install -y bubblewrap
+      - run: sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0 || true
       - run: bun install --frozen-lockfile
       - run: bun run check

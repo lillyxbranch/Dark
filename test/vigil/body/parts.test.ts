@@ -20,6 +20,7 @@ import {
   type DeliveredPart,
   type LoadedPart,
 } from "../../../src/vigil/body/parts/loader"
+import { inProcessHost } from "../../../src/vigil/body/parts/host"
 import { makeMemory } from "../../../src/vigil/mind/memory/store/memory"
 
 const AT = "2026-12-19T12:00:00.000Z"
@@ -168,7 +169,7 @@ describe("parts: the loader", () => {
         load: (part) => Effect.sync(() => void loaded.push(part)),
         unload: () => Effect.void,
       },
-      importModule: async () => senseModule,
+      host: inProcessHost({ importModule: async () => senseModule }),
     })
 
     const outcome = await Effect.runPromise(loader.activate("part_eye", AT))
@@ -190,10 +191,12 @@ describe("parts: the loader", () => {
       ),
       registry,
       hooks: { load: () => Effect.void, unload: () => Effect.void },
-      importModule: async () => {
-        imported += 1
-        return senseModule
-      },
+      host: inProcessHost({
+        importModule: async () => {
+          imported += 1
+          return senseModule
+        },
+      }),
     })
 
     const outcome = await Effect.runPromise(loader.activate("part_eye", AT))
@@ -208,7 +211,7 @@ describe("parts: the loader", () => {
       source: sourceOf(delivered()),
       registry,
       hooks: { load: () => Effect.void, unload: () => Effect.void },
-      importModule: async () => ({ part: { tools: [] } }),
+      host: inProcessHost({ importModule: async () => ({ part: { tools: [] } }) }),
     })
 
     const outcome = await Effect.runPromise(loader.activate("part_eye", AT))
@@ -221,7 +224,7 @@ describe("parts: the loader", () => {
       source: sourceOf(),
       registry: inMemoryParts(),
       hooks: { load: () => Effect.void, unload: () => Effect.void },
-      importModule: async () => senseModule,
+      host: inProcessHost({ importModule: async () => senseModule }),
     })
 
     const outcome = await Effect.runPromise(loader.activate("part_ghost", AT))
@@ -238,7 +241,7 @@ describe("parts: the loader", () => {
         load: (part) => Effect.sync(() => void loaded.push(part.record.partId)),
         unload: () => Effect.void,
       },
-      importModule: async () => senseModule,
+      host: inProcessHost({ importModule: async () => senseModule }),
     })
 
     await Effect.runPromise(loader.restore())
@@ -255,7 +258,7 @@ describe("parts: the loader", () => {
         load: () => Effect.void,
         unload: () => Effect.sync(() => void (unloaded += 1)),
       },
-      importModule: async () => senseModule,
+      host: inProcessHost({ importModule: async () => senseModule }),
     })
 
     await Effect.runPromise(loader.activate("part_eye", AT))
@@ -377,6 +380,7 @@ export default definePromptSection({
     const loader = makePartLoader({
       source: filePartSource(root),
       registry: inMemoryParts(),
+      host: inProcessHost(),
       hooks: {
         load: (loaded) =>
           Effect.sync(() => {
