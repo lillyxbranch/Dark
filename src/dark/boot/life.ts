@@ -172,6 +172,7 @@ export const startLife = (options: LifeOptions): Effect.Effect<void, never, Scop
         promptCacheKey: `vigil:${options.roomId}`,
         maxTokens: SAVANT_TICK_MAX_TOKENS,
         metadata,
+        log,
       })
     const decide = options.decide ?? makeSnap({ metadata })
 
