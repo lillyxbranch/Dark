@@ -65,4 +65,17 @@ describe("moment: the time every tick carries", () => {
 
     expect(lostTime({ ...moment, existedBeats: 3, livedTicks: 5 })).toBe(0)
   })
+
+  test("the lost time a moment carries is only what is news, never the whole gap", () => {
+    const wall = new Date("2026-12-19T18:30:00.000Z")
+    // The gap since birth is 300 beats, but only 10 of them have not been spoken.
+    const news = momentAt({ worldBeat: 1000, localBeat: 700, wall, lostDelta: 10 })
+    expect(lostTime(news)).toBe(300)
+    expect(news.lostDelta).toBe(10)
+
+    // A moment with nothing new says nothing, however old the gap is.
+    expect(momentAt({ worldBeat: 1000, localBeat: 700, wall }).lostDelta).toBe(0)
+    // A backwards count is never negative news.
+    expect(momentAt({ worldBeat: 1000, localBeat: 700, wall, lostDelta: -3 }).lostDelta).toBe(0)
+  })
 })

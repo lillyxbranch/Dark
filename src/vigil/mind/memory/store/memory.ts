@@ -14,7 +14,7 @@ import {
   toNote,
   toThread,
 } from "./rows"
-import { openMemoryDatabase } from "./schema"
+import { closeMemoryDatabase, openMemoryDatabase } from "./schema"
 import { makeStateStore } from "./state"
 import { BEATS_PER_DAY } from "../../rhythm/moment"
 import { clamp } from "../../../../shared/text"
@@ -414,6 +414,13 @@ export const makeMemory = (options: MemoryOptions = {}): Memory => {
     // groups as savepoints, so a commit may call advanceLife inside it.
     transaction: <A>(body: () => A): A => db.transaction(body)(),
 
-    close: () => db.close(),
+    // Fold the write-ahead log back into the database file after a write
+    // burst. PASSIVE never blocks a reader or writer: it checkpoints what it
+    // can and leaves the rest for the next opportunity.
+    checkpoint: () => {
+      db.run("PRAGMA wal_checkpoint(PASSIVE)")
+    },
+
+    close: () => closeMemoryDatabase(db),
   }
 }

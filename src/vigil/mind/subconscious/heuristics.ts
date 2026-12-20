@@ -72,7 +72,10 @@ export const MIN_IMPORTANCE_CONFIDENCE = 0.35
 export const RECENT_INPUTS = 8
 /** Maximum questions Snap accepts in one Decisions API call. */
 export const MAX_SNAP_QUESTIONS = 256
-export const SELF_DRIFT_THRESHOLD = 0.7
+/** One window of evidence must be this sure before the self-model is revised. */
+export const SELF_DRIFT_THRESHOLD = 0.85
+/** The same evidence corroborated across days keeps the older, lower bar. */
+export const SELF_DRIFT_CORROBORATED_THRESHOLD = 0.7
 
 export const NOVELTY_LEVELS = ["already heard", "familiar", "new detail", "new", "never seen"] as const
 
