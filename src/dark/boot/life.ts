@@ -86,6 +86,12 @@ export interface LifeOptions {
   readonly roomId: string
   /** Where the world volume lives: orders out, inventory in. */
   readonly worldDir: string
+  /**
+   * Where the room's own data lives (its mind and logs). Defaults to the room
+   * directory inside the world; `--data` may move it outside, and the part
+   * sandbox must mask it wherever it is.
+   */
+  readonly dataDir?: string
   /** Operator notes left for this run, queued in the durable inbox. */
   readonly notes?: readonly string[]
   /** The rhythm's shape; defaults to the adaptive heartbeat's own. */
@@ -373,9 +379,13 @@ export const startLife = (options: LifeOptions): Effect.Effect<void, never, Scop
       options.host ??
       (yield* makeSandboxHost({
         inventoryDir,
-        // A part sees the world's volume only as an empty shelf: its own
-        // inventory is mounted back after the mask.
-        maskedPaths: [options.worldDir],
+        // A part sees the world's volume and the room's mind only as empty
+        // shelves: its own inventory is mounted back after the mask. `--data`
+        // can put the mind outside the world, so both are named.
+        maskedPaths: [
+          options.worldDir,
+          ...(options.dataDir === undefined ? [] : [options.dataDir]),
+        ],
         onQuarantine: (partId, reason) => Queue.offerUnsafe(quarantined, { partId, reason }),
         onLog: (event) => log.emit({ type: "vigil.part.host", source: "vigil", data: { ...event } }),
       }))

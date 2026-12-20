@@ -108,6 +108,7 @@ export const roomLife = (
       memory,
       roomId: room.id,
       worldDir: room.world,
+      dataDir: room.data,
       ...(operatorNotes.length === 0 ? {} : { notes: operatorNotes }),
       ...(runtime.hub === undefined ? {} : { hub: runtime.hub }),
       ...(runtime.chatName === undefined ? {} : { chatName: runtime.chatName }),

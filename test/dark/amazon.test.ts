@@ -1,4 +1,4 @@
-import { afterEach, describe, expect, test } from "bun:test"
+import { afterEach, describe, expect, spyOn, test } from "bun:test"
 import { Deferred, Effect, Fiber } from "effect"
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync, type FSWatcher } from "node:fs"
 import { tmpdir } from "node:os"
@@ -9,6 +9,7 @@ import { inProcessHost } from "../../src/vigil/body/parts/host"
 import { processOrder, stagePart, type AmazonEvent, type ProcessResult } from "../../src/dark/services/amazon/build"
 import { judgeAdmissibility, VAGUE_UNAVAILABLE_NOTES } from "../../src/dark/services/amazon/admissibility"
 import { sweepWorldOrders, watchAmazon } from "../../src/dark/services/amazon/watch"
+import * as verifyModule from "../../src/dark/services/amazon/verify"
 import type { WatchFactory } from "../../src/shared/watch"
 
 const dirs: string[] = []
@@ -466,6 +467,30 @@ describe("dark amazon service: Snap admissibility + Savant single-file codegen +
 
     expect(outcome.fiveDone).toBe(true)
     expect(outcome.results).toHaveLength(6)
+  }, 20_000)
+
+  test("a sweep hands verification the world and the room's mind", async () => {
+    const { worldDir, amazon } = scratchRoom()
+    amazon.writeOrder(makeOrder({ id: "ord_mask" }))
+    // `--data` moved the mind outside the world: verification must follow it.
+    const dataDir = join(worldDir, "outside-data")
+    mkdirSync(dataDir, { recursive: true })
+    const verify = spyOn(verifyModule, "verifyGeneratedSource")
+    try {
+      const results = await Effect.runPromise(
+        sweepWorldOrders({
+          worldDir,
+          dataDir,
+          generate: () => Effect.succeed(PROMPT_SECTION_SOURCE),
+        }),
+      )
+      expect(results.map((result) => result.status)).toEqual(["delivered"])
+      const masked = verify.mock.calls.at(-1)?.[2]?.maskedPaths
+      expect(masked).toContain(worldDir)
+      expect(masked).toContain(dataDir)
+    } finally {
+      verify.mockRestore()
+    }
   }, 20_000)
 
   test("parallel atomic writes to one path do not corrupt it", async () => {

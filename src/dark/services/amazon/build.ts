@@ -19,6 +19,8 @@ export interface AmazonDeps {
   readonly inventoryDir: string
   /** The world volume; verification's sandbox masks it from generated parts. */
   readonly worldDir?: string
+  /** The room's own data (its mind and logs); `--data` may put it outside the world. */
+  readonly dataDir?: string
   readonly generate: (prompt: string, options?: { readonly effort?: ReasoningEffort }) => Effect.Effect<string, unknown>
   readonly decide?: Decide
   readonly now?: () => Date
@@ -305,9 +307,10 @@ const processOrderUnlocked = (entry: OrderEntry, deps: AmazonDeps): Effect.Effec
 
       const source = extractTypeScript(generated)
       lastSource = source
+      const maskedPaths = [deps.worldDir, deps.dataDir].filter((path): path is string => path !== undefined)
       const verification = yield* Effect.promise(() =>
         verifyGeneratedSource(baseManifest, source, {
-          ...(deps.worldDir === undefined ? {} : { maskedPaths: [deps.worldDir] }),
+          ...(maskedPaths.length === 0 ? {} : { maskedPaths }),
         }),
       )
       if (verification.ok) {

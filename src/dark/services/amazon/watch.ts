@@ -9,6 +9,12 @@ import { processOrder, type AmazonEvent, type ProcessResult } from "./build"
 
 export interface WatchAmazonOptions {
   readonly worldDir: string
+  /**
+   * The room's data root when `--data` moved it outside the world. Only a
+   * single-room world can have one; each sweep still masks the room's own
+   * directory by default.
+   */
+  readonly dataDir?: string
   readonly generate: (prompt: string, options?: { readonly effort?: ReasoningEffort }) => Effect.Effect<string, unknown>
   readonly decide?: Decide
   readonly pollEvery?: number
@@ -52,17 +58,21 @@ export const sweepWorldOrders = (options: WatchAmazonOptions): Effect.Effect<rea
       const roomDir = join(options.worldDir, "rooms", roomId)
       const ordersDir = join(roomDir, "orders")
       const inventoryDir = join(roomDir, "inventory")
+      // The room's mind lives beside it unless `--data` moved it elsewhere;
+      // either way verification masks it along with the world.
+      const dataDir = options.dataDir ?? roomDir
       return fileAmazonWorld({ ordersDir, inventoryDir })
         .listOrders()
-        .map((entry) => ({ entry, ordersDir, inventoryDir }))
+        .map((entry) => ({ entry, ordersDir, inventoryDir, dataDir }))
     })
     const results = yield* Effect.forEach(
       pending,
-      ({ entry, ordersDir, inventoryDir }) =>
+      ({ entry, ordersDir, inventoryDir, dataDir }) =>
         processOrder(entry, {
           ordersDir,
           inventoryDir,
           worldDir: options.worldDir,
+          dataDir,
           generate: options.generate,
           ...(options.decide === undefined ? {} : { decide: options.decide }),
           ...(options.onEvent === undefined ? {} : { onEvent: options.onEvent }),

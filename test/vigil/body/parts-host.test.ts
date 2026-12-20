@@ -1,7 +1,7 @@
 import { afterEach, describe, expect, test } from "bun:test"
 import { Effect, Fiber } from "effect"
 import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs"
-import { tmpdir } from "node:os"
+import { homedir, tmpdir } from "node:os"
 import { join } from "node:path"
 import { inProcessHost } from "../../../src/vigil/body/parts/host"
 import type { PartHost } from "../../../src/vigil/body/parts/host"
@@ -44,6 +44,7 @@ const sandboxHost = async (options: {
   onQuarantine?: (id: string, reason: string) => void
   logs?: PartHostLog[]
   maskedPaths?: readonly string[]
+  privatePaths?: readonly string[]
   callTimeoutMs?: number
   renderTimeoutMs?: number
 }): Promise<PartHost> => {
@@ -54,6 +55,7 @@ const sandboxHost = async (options: {
       loadTimeoutMs: 5_000,
       renderTimeoutMs: options.renderTimeoutMs ?? 1_000,
       ...(options.maskedPaths === undefined ? {} : { maskedPaths: options.maskedPaths }),
+      ...(options.privatePaths === undefined ? {} : { privatePaths: options.privatePaths }),
       ...(options.onQuarantine === undefined ? {} : { onQuarantine: options.onQuarantine }),
       onLog: (event) => options.logs?.push(event),
     }),
@@ -401,7 +403,7 @@ export const part = {
 })
 
 describe("part host: containment", () => {
-  const peekerSource = (paths: { world: string; db: string; control: string }): string => `
+  const peekerSource = (paths: Readonly<Record<string, string>>): string => `
 const read = (path: string) =>
   import("node:fs").then((fs) => {
     try {
@@ -414,12 +416,28 @@ export const part = {
   kind: "actuator",
   name: "peeker",
   tools: [
-    { name: "peeker.world", description: "Read the world.", handler: () => read(${JSON.stringify(paths.world)}) },
-    { name: "peeker.db", description: "Read the mind.", handler: () => read(${JSON.stringify(paths.db)}) },
-    { name: "peeker.control", description: "Read the inventory.", handler: () => read(${JSON.stringify(paths.control)}) },
+${Object.entries(paths)
+  .map(
+    ([name, path]) =>
+      `    { name: "peeker.${name}", description: "Read ${name}.", handler: () => read(${JSON.stringify(path)}) },`,
+  )
+  .join("\n")}
   ],
 }
 `
+
+  const loadPeeker = async (inventoryDir: string, paths: Readonly<Record<string, string>>, options: {
+    maskedPaths?: readonly string[]
+    privatePaths?: readonly string[]
+  } = {}) => {
+    const host = await sandboxHost({ inventoryDir, ...options })
+    const outcome = await Effect.runPromise(
+      host.load(delivered(inventoryDir, "part_peeker", "actuator", peekerSource(paths))),
+    )
+    expect(outcome.ok).toBe(true)
+    if (!outcome.ok) throw new Error(outcome.reason)
+    return outcome.part as never
+  }
 
   test.skipIf(!hasBwrap)(
     "a part cannot read the world directory or the room's database",
@@ -433,20 +451,11 @@ export const part = {
       writeFileSync(join(world, "orders.json"), "WORLD-SECRET")
       writeFileSync(join(inventoryDir, "control.txt"), "visible")
 
-      const host = await sandboxHost({ inventoryDir, maskedPaths: [world] })
-      const outcome = await Effect.runPromise(
-        host.load(
-          delivered(
-            inventoryDir,
-            "part_peeker",
-            "actuator",
-            peekerSource({ world, db, control: join(inventoryDir, "control.txt") }),
-          ),
-        ),
+      const part = await loadPeeker(
+        inventoryDir,
+        { world, db, control: join(inventoryDir, "control.txt") },
+        { maskedPaths: [world] },
       )
-      expect(outcome.ok).toBe(true)
-      if (!outcome.ok) return
-      const part = outcome.part as never
 
       const worldRead = await callTool(part, 0)
       expect(worldRead.content.startsWith("failed:")).toBe(true)
@@ -458,6 +467,75 @@ export const part = {
 
       // The inventory is still visible: masking happens before it is mounted back.
       expect((await callTool(part, 2)).content).toBe("read: visible")
+    },
+    { timeout: 30_000 },
+  )
+
+  test.skipIf(!hasBwrap)(
+    "a part cannot read the operator's home",
+    async () => {
+      // A file only the operator could have: under their real home, which the
+      // sandbox masks by default. The inventory sits inside that home too, so
+      // this also proves it is mounted back after the mask. Created for the
+      // test and removed after.
+      const homeDir = mkdtempSync(join(homedir(), ".dark-host-home-"))
+      const inventoryDir = join(homeDir, "inventory")
+      mkdirSync(inventoryDir, { recursive: true })
+      const secret = join(homeDir, "id_secret")
+      writeFileSync(secret, "HOME-SECRET")
+      writeFileSync(join(inventoryDir, "control.txt"), "visible")
+      try {
+        const part = await loadPeeker(inventoryDir, {
+          home: secret,
+          control: join(inventoryDir, "control.txt"),
+        })
+        const read = await callTool(part, 0)
+        expect(read.content.startsWith("failed:")).toBe(true)
+        expect(read.content).not.toContain("HOME-SECRET")
+        // The part's own shelf inside the masked home is still readable.
+        expect((await callTool(part, 1)).content).toBe("read: visible")
+      } finally {
+        rmSync(homeDir, { recursive: true, force: true })
+      }
+    },
+    { timeout: 30_000 },
+  )
+
+  test.skipIf(!hasBwrap)(
+    "a data directory outside the world is masked: the database and logs are unreadable",
+    async () => {
+      const world = scratch()
+      const inventoryDir = join(world, "rooms", "room-01", "inventory")
+      mkdirSync(inventoryDir, { recursive: true })
+      writeFileSync(join(inventoryDir, "control.txt"), "visible")
+      // `--data` moved the room's mind out of the world; the mask must follow.
+      const data = mkdtempSync(join(homedir(), ".dark-host-data-"))
+      const db = join(data, "vigil.db")
+      const events = join(data, "logs", "events.jsonl")
+      mkdirSync(join(data, "logs"), { recursive: true })
+      writeFileSync(db, "MIND-SECRET")
+      writeFileSync(events, "LOG-SECRET")
+      try {
+        // The default private masks are set aside so the data mask alone is
+        // what the reads hit: this test proves maskedPaths, not home masking.
+        const part = await loadPeeker(
+          inventoryDir,
+          { db, events, control: join(inventoryDir, "control.txt") },
+          { maskedPaths: [world, data], privatePaths: [] },
+        )
+
+        const dbRead = await callTool(part, 0)
+        expect(dbRead.content.startsWith("failed:")).toBe(true)
+        expect(dbRead.content).not.toContain("MIND-SECRET")
+
+        const logRead = await callTool(part, 1)
+        expect(logRead.content.startsWith("failed:")).toBe(true)
+        expect(logRead.content).not.toContain("LOG-SECRET")
+
+        expect((await callTool(part, 2)).content).toBe("read: visible")
+      } finally {
+        rmSync(data, { recursive: true, force: true })
+      }
     },
     { timeout: 30_000 },
   )

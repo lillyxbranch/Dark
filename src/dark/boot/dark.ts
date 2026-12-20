@@ -69,6 +69,11 @@ export const darkMain = (options: DarkOptions, runtime: DarkRuntime = {}) =>
     Effect.gen(function* () {
       const worldDir = resolve(process.cwd(), options.worldDir)
       const roomIds = resolveBootRooms(options, worldDir)
+      // `--data` names one room's mind, so it only applies to a single-room world.
+      const customDataDir =
+        roomIds.length === 1 && options.dataDir !== undefined
+          ? resolve(process.cwd(), options.dataDir)
+          : undefined
       // `--capacity` is the world's real size: refuse before anything of the
       // world is created, rather than silently booting past it.
       const refusal = capacityRefusal(roomIds, options.capacity)
@@ -136,6 +141,7 @@ export const darkMain = (options: DarkOptions, runtime: DarkRuntime = {}) =>
 
         const amazonFiber = watchAmazon({
           worldDir,
+          ...(customDataDir === undefined ? {} : { dataDir: customDataDir }),
           once: options.once,
           decide: snap,
           generate: (prompt, opts) => savant.generate(prompt, opts),
@@ -161,10 +167,7 @@ export const darkMain = (options: DarkOptions, runtime: DarkRuntime = {}) =>
         const multiRoom = roomIds.length > 1
         const startRoom: RoomProgram = runtime.room ?? ((layout, roomRuntime) => roomLife(layout, options.notes, roomRuntime))
         for (const roomId of roomIds) {
-          const dataDir =
-            roomIds.length === 1 && options.dataDir !== undefined
-              ? resolve(process.cwd(), options.dataDir)
-              : resolve(process.cwd(), defaultDataDir(roomId, worldDir))
+          const dataDir = customDataDir ?? resolve(process.cwd(), defaultDataDir(roomId, worldDir))
           const layout = prepareRoom(
             {
               roomId,

@@ -1,6 +1,7 @@
 import { Effect, type Scope } from "effect"
-import { existsSync, statSync } from "node:fs"
-import { join, resolve } from "node:path"
+import { existsSync, realpathSync, statSync } from "node:fs"
+import { homedir } from "node:os"
+import { dirname, join, resolve } from "node:path"
 import type { ToolDefinition, ToolResult } from "../computer/app"
 import { refuse } from "../computer/app"
 import { startHeapWatchdog, type HeapWatchdog } from "./heap-watchdog"
@@ -33,11 +34,11 @@ import { fdChannel, makeRpcPeer, RpcRemoteError, type RpcPeer } from "./rpc"
  * sandbox. Parts are evaluated there and nowhere else; Dark keeps only
  * proxies (tools, senses, sections) that speak framed JSON-RPC to it.
  *
- * The sandbox has an empty environment, a read-only root, a private tmpfs, no
- * network namespace, its own process group, resource rlimits and the room's
- * inventory mounted read-only. Dark kills the whole group when the host hangs
- * or dies, quarantines the part that was running, restarts the host and
- * restores the others.
+ * The sandbox has an empty environment, a read-only root with the operator's
+ * private surfaces masked, a private tmpfs, no network namespace, its own
+ * process group, resource rlimits and the room's inventory mounted read-only.
+ * Dark kills the whole group when the host hangs or dies, quarantines the part
+ * that was running, restarts the host and restores the others.
  */
 
 export interface PartHostLog {
@@ -74,6 +75,12 @@ export interface SandboxHostOptions {
    * never the real thing. The inventory is re-mounted after the masks.
    */
   readonly maskedPaths?: readonly string[]
+  /**
+   * Paths always hidden, on top of `maskedPaths`: the operator's private
+   * surfaces, never a part's business. Defaults to
+   * {@link operatorPrivatePaths}. Tests narrow it to prove one mask alone.
+   */
+  readonly privatePaths?: readonly string[]
   /** Internal technical logging: Dark's event log, never Vigil's eyes. */
   readonly onLog?: (event: PartHostLog) => void
   /** A part was quarantined after a host crash; the body detaches it. */
@@ -108,6 +115,37 @@ export const SANDBOX_DEFAULTS = {
   callTimeoutMs: PART_CALL_TIMEOUT_MS,
   renderTimeoutMs: 1_000,
 } as const
+
+/**
+ * The operator's private surfaces, hidden from parts by default: every
+ * account's home (keys, profiles, dotfiles), temp and runtime state, removable
+ * media, service data and logs, and the system's own credential files. A part
+ * legitimately needs only the room's inventory, which is mounted back after
+ * these masks.
+ *
+ * `/tmp` is not listed: the sandbox always mounts a fresh tmpfs there.
+ */
+export const operatorPrivatePaths = (): readonly string[] => [
+  homedir(),
+  "/home",
+  "/root",
+  "/var/tmp",
+  "/var/lib",
+  "/var/log",
+  "/var/mail",
+  "/run",
+  "/mnt",
+  "/media",
+  "/srv",
+  "/opt",
+  "/etc/ssh",
+  "/etc/shadow",
+  "/etc/gshadow",
+  "/etc/sudoers",
+  "/etc/sudoers.d",
+  "/etc/ssl/private",
+  "/etc/pki",
+]
 
 class HostTimeout extends Error {
   constructor(ms: number) {
@@ -579,17 +617,19 @@ class SandboxedHost implements PartHost {
     command.push(
       bwrap,
       "--ro-bind", "/", "/",
-      ...this.maskArgs(),
       "--tmpfs", "/tmp",
       "--dev", "/dev",
       "--proc", "/proc",
+      // Masks last-but-one: after the tmpfs and dev mounts they may target,
+      // and before the paths a part legitimately sees are bound back.
+      ...this.maskArgs(),
+      ...this.allowedArgs(bun, worker),
       "--unshare-net",
       "--unshare-pid",
       "--die-with-parent",
       "--new-session",
       "--clearenv",
       "--chdir", "/",
-      "--ro-bind", resolve(this.options.inventoryDir), resolve(this.options.inventoryDir),
       "--",
       bun, "run", worker,
     )
@@ -598,9 +638,15 @@ class SandboxedHost implements PartHost {
 
   /** The paths the sandbox must not expose, resolved and classified. */
   private maskedPaths(): { path: string; directory: boolean }[] {
+    const wanted = [...(this.options.privatePaths ?? operatorPrivatePaths()), ...(this.options.maskedPaths ?? [])]
     const masked: { path: string; directory: boolean }[] = []
-    for (const path of this.options.maskedPaths ?? []) {
+    const seen = new Set<string>()
+    // Shortest first: a mask nested in another is applied after its ancestor,
+    // so the outer tmpfs cannot shadow it.
+    for (const path of [...wanted].sort((a, b) => a.length - b.length)) {
       const absolute = resolve(path)
+      if (seen.has(absolute)) continue
+      seen.add(absolute)
       const stats = statSync(absolute, { throwIfNoEntry: false })
       if (stats !== undefined) masked.push({ path: absolute, directory: stats.isDirectory() })
     }
@@ -608,9 +654,44 @@ class SandboxedHost implements PartHost {
   }
 
   /**
+   * What a part legitimately sees, bound back after the masks: the Bun
+   * executable, the source tree holding the host worker and its SDK/shim
+   * (never the whole repository), the modules it resolves, and the room's
+   * inventory (which carries the part's own delivered module).
+   *
+   * The checkout is first covered by an empty mount, so nothing else in it -
+   * dotfiles, notes, stray secrets - is reachable. Sources are bound at their
+   * real target, and the modules where the worker's imports look for them.
+   */
+  private allowedArgs(bun: string, worker: string): string[] {
+    const repoRoot = resolve(dirname(worker), "..", "..", "..", "..")
+    const allowed: string[] = []
+    const seen = new Set<string>()
+    const add = (source: string, destination = source): void => {
+      let real: string
+      try {
+        real = realpathSync(source)
+      } catch {
+        return
+      }
+      const target = resolve(destination)
+      if (seen.has(target)) return
+      seen.add(target)
+      allowed.push("--ro-bind", real, target)
+    }
+    if (repoRoot !== "/" && existsSync(repoRoot)) allowed.push("--tmpfs", realpathSync(repoRoot))
+    add(bun)
+    add(join(repoRoot, "src"))
+    add(dirname(worker))
+    add(join(repoRoot, "node_modules"))
+    add(resolve(this.options.inventoryDir))
+    return allowed
+  }
+
+  /**
    * Hide each masked path behind an empty mount. Directories become a private
    * empty tmpfs; files are bound over with the null device. Applied after the
-   * root bind and before the inventory, so the room's own shelf stays visible.
+   * root bind and before the paths a part legitimately sees are bound back.
    */
   private maskArgs(): string[] {
     return this.maskedPaths().flatMap(({ path, directory }) =>
