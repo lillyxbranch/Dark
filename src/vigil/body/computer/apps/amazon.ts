@@ -1,6 +1,5 @@
 import { Effect } from "effect"
-import { randomUUID } from "node:crypto"
-import { mkdirSync, readFileSync, renameSync, rmSync, writeFileSync } from "node:fs"
+import { mkdirSync, readFileSync } from "node:fs"
 import { join } from "node:path"
 import {
   booleanField,
@@ -16,6 +15,7 @@ import {
 import type { Limits } from "../limits"
 import type { PartsBody } from "../../parts/loader"
 import { asRecord } from "../../../../shared/read"
+import { writeJsonAtomic } from "../../../../shared/json-file"
 import { resolveInside, safeOrderId, safeSegment } from "../../../../shared/path"
 import { oneLine } from "../../../../shared/text"
 import { type OrderStatusFile } from "../../../../dark/services/orders/watcher"
@@ -183,19 +183,6 @@ const readJson = <A>(path: string): A | null => {
     return JSON.parse(readFileSync(path, "utf8")) as A
   } catch {
     return null
-  }
-}
-
-/** Write one JSON file atomically: the reader never sees a half-written order. */
-const writeJsonAtomic = (path: string, value: unknown): void => {
-  // A unique temp name per write: concurrent writers to one path never share a temp file.
-  const temporary = `${path}.${process.pid}.${randomUUID()}.tmp`
-  try {
-    writeFileSync(temporary, `${JSON.stringify(value, null, 2)}\n`)
-    renameSync(temporary, path)
-  } catch (error) {
-    rmSync(temporary, { force: true })
-    throw error
   }
 }
 

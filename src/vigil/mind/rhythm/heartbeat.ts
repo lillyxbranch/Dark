@@ -4,6 +4,7 @@ import {
   type Breath,
   type BreathConfig,
   defaultBreathConfig,
+  hardStopReached,
   idle,
   intervalOf,
   spend,
@@ -42,6 +43,11 @@ export interface HeartbeatOptions<A = never> {
   readonly cost?: number
   /** After every change of breath, so the caller can persist it. */
   readonly onBreath?: (breath: Breath) => Effect.Effect<void>
+  /**
+   * Runs once when the configured hard stop ends the loop, before it returns.
+   * Without a hard stop it never runs: the heartbeat lives until interrupted.
+   */
+  readonly onStopped?: Effect.Effect<void>
 }
 
 /** The local day of a moment, `YYYY-MM-DD` - how the budget counts days. */
@@ -60,9 +66,11 @@ export const dayOf = (date: Date): string => date.toISOString().slice(0, 10)
  * With a breath the interval is not fixed: it starts at the base, snaps to the
  * floor when input arrives, stretches toward the ceiling while nothing happens,
  * and stretches further as the day's budget is spent - Vigil throttles itself
- * instead of crashing into a limit.
+ * instead of crashing into a limit. Only when the operator opts into the hard
+ * stop does a spent budget end the loop (cleanly, through `onStopped`) instead
+ * of merely slowing it.
  */
-export const heartbeat = <A = never>(options: HeartbeatOptions<A>): Effect.Effect<never> =>
+export const heartbeat = <A = never>(options: HeartbeatOptions<A>): Effect.Effect<void> =>
   Effect.gen(function* () {
     const inbox = options.inbox
     const breath = options.breath
@@ -97,6 +105,15 @@ export const heartbeat = <A = never>(options: HeartbeatOptions<A>): Effect.Effec
         }
       })
 
+    /** Whether the day's hard stop is reached; reports it once and says yes. */
+    const stopReached = (): Effect.Effect<boolean> =>
+      Effect.gen(function* () {
+        if (breath === undefined) return false
+        if (!hardStopReached(yield* Ref.get(breath), config)) return false
+        if (options.onStopped !== undefined) yield* options.onStopped
+        return true
+      })
+
     const wait = Effect.gen(function* () {
       const before = breath === undefined ? undefined : yield* Ref.get(breath)
       const interval =
@@ -113,8 +130,12 @@ export const heartbeat = <A = never>(options: HeartbeatOptions<A>): Effect.Effec
       }
     })
 
-    // The heartbeat fires at once, then waits between beats.
-    yield* beat()
-    yield* Effect.forever(Effect.andThen(wait, beat()))
-    return yield* Effect.never
+    // The heartbeat fires at once, then waits between beats - unless the day's
+    // hard stop is already reached, in which case it ends before spending more.
+    if (yield* stopReached()) return
+    for (;;) {
+      yield* beat()
+      if (yield* stopReached()) return
+      yield* wait
+    }
   })

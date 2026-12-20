@@ -8,6 +8,7 @@ import {
   energyOf,
   energyNeedOf,
   firstBreath,
+  hardStopReached,
   idle,
   intervalOf,
   restoreBreath,
@@ -196,23 +197,29 @@ describe("breathing: self-throttling", () => {
   })
 
   test("no hard daily stop is configured by default: an exhausted day still breathes", () => {
-    // The default shape has a soft budget, not a stop: there is no "stop at N"
-    // setting, only the throttle's floor and multiple.
-    expect(Object.keys(defaultBreathConfig).sort()).toEqual([
-      "baseMs",
-      "ceilingMs",
-      "costPerTick",
-      "dailyBudget",
-      "floorMs",
-      "growth",
-      "maxThrottle",
-      "paceMs",
-    ])
+    // The default shape has a soft budget, not a stop.
+    expect(defaultBreathConfig.hardStop).toBe(false)
     const farPast = spend(firstBreath(TODAY), 100 * defaultBreathConfig.dailyBudget)
     expect(energyOf(farPast)).toBe(0)
+    expect(hardStopReached(farPast)).toBe(false)
     // Fully throttled is the slowest it gets - a finite wait, never a stop.
     expect(Number.isFinite(intervalOf(farPast))).toBe(true)
     expect(intervalOf(farPast)).toBe(defaultBreathConfig.baseMs * defaultBreathConfig.maxThrottle)
+  })
+
+  test("the opt-in hard stop is reached only once the day's budget is gone", () => {
+    const config = { ...defaultBreathConfig, hardStop: true }
+    expect(hardStopReached(firstBreath(TODAY), config)).toBe(false)
+    expect(hardStopReached(spend(firstBreath(TODAY), config.dailyBudget / 2), config)).toBe(false)
+    expect(hardStopReached(spend(firstBreath(TODAY), config.dailyBudget), config)).toBe(true)
+    expect(hardStopReached(spend(firstBreath(TODAY), 2 * config.dailyBudget), config)).toBe(true)
+  })
+
+  test("the hard stop follows the day: yesterday's exhaustion does not stop today", () => {
+    const config = { ...defaultBreathConfig, hardStop: true }
+    const exhausted = spend(firstBreath(YESTERDAY), config.dailyBudget)
+    expect(hardStopReached(exhausted, config)).toBe(true)
+    expect(hardStopReached(spend(exhausted, 1, TODAY), config)).toBe(false)
   })
 })
 

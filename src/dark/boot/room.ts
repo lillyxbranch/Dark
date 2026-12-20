@@ -1,5 +1,5 @@
 import { BunRuntime } from "@effect/platform-bun"
-import { Effect, Scope, type Semaphore } from "effect"
+import { Deferred, Effect, Scope, type Semaphore } from "effect"
 import { mkdirSync } from "node:fs"
 import { join } from "node:path"
 import { startLife } from "./life"
@@ -103,6 +103,10 @@ export const roomLife = (
       (mind) => Effect.sync(() => mind.close()),
     )
 
+    // The heartbeat normally lives until the scope closes. With the opt-in
+    // hard stop configured it can end the day by itself, and this deferred is
+    // how that ends the room cleanly rather than leaving it waiting forever.
+    const stopped = yield* Deferred.make<void>()
     yield* startLife({
       log,
       memory,
@@ -112,8 +116,9 @@ export const roomLife = (
       ...(runtime.hub === undefined ? {} : { hub: runtime.hub }),
       ...(runtime.chatName === undefined ? {} : { chatName: runtime.chatName }),
       ...(runtime.limiter === undefined ? {} : { limiter: runtime.limiter }),
+      onStopped: Deferred.succeed(stopped, undefined).pipe(Effect.asVoid),
     })
-    yield* Effect.never
+    yield* Deferred.await(stopped)
   })
 
 /** One room as its own scoped program: the scope is closed when it ends. */

@@ -90,6 +90,11 @@ export interface LifeOptions {
   readonly notes?: readonly string[]
   /** The rhythm's shape; defaults to the adaptive heartbeat's own. */
   readonly breath?: Partial<BreathConfig>
+  /**
+   * Runs when the day's hard stop (opt-in through `breath.hardStop`) ends the
+   * heartbeat. The room uses it to end its own life cleanly.
+   */
+  readonly onStopped?: Effect.Effect<void>
   readonly limits?: TickLimits
   /** Where sleep jobs are placed; defaults to the in-process Bun.cron. */
   readonly cron?: Cron
@@ -697,6 +702,17 @@ export const startLife = (options: LifeOptions): Effect.Effect<void, never, Scop
       // the inbox and wake the next tick immediately.
       maxInputsPerTick: MAX_INBOX,
       tick,
+      onStopped: Effect.gen(function* () {
+        const final = yield* Ref.get(breath)
+        yield* Effect.sync(() =>
+          log.emit({
+            type: "vigil.budget.stop",
+            source: "vigil",
+            data: { spent: final.spent, budget: breathConfig.dailyBudget },
+          }),
+        )
+        if (options.onStopped !== undefined) yield* options.onStopped
+      }),
       onError: (cause) =>
         Effect.sync(() =>
           log.emit({

@@ -9,6 +9,18 @@ import type { DeliveredManifest, PromptSectionState } from "./loader"
  * line). Both sides import these names so a rename can never silently drift.
  */
 
+/**
+ * The extra descriptors the part host speaks JSON-RPC over, numbered as the
+ * host sees them (stdio 3 and 4). Dark holds the other end of each pipe, so it
+ * reads what the host writes and writes what the host reads.
+ */
+export const HOST_FDS = {
+  /** The host reads requests from this descriptor; Dark writes them here. */
+  requests: 3,
+  /** The host writes answers and notices to this descriptor; Dark reads them here. */
+  replies: 4,
+} as const
+
 export const HOST_METHODS = {
   load: "part.load",
   unload: "part.unload",

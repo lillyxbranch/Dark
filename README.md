@@ -29,7 +29,7 @@ src/
     rooms/                    room directory layout (`world/rooms/<id>/`)
     services/
       amazon/                 automated fulfillment (Snap admissibility, Savant codegen, isolated verification, watcher)
-      chat/                   shared live cross-room ChatBus
+      chat/                   shared live cross-room ChatHub
       orders/                 instant/lossless order-status watcher
     logging/                  structured JSONL + prefixed terminal tail (`[dark]`, `[amazon]`, `[room-01]`)
   vigil/                      the living entity inside a room
@@ -52,7 +52,7 @@ bun run typecheck
 ```
 
 `bun run dark` starts the world as a single Bun process running Amazon and all configured
-rooms as concurrent supervised Effect fibers sharing a live `ChatBus`.
+rooms as concurrent supervised Effect fibers sharing a live `ChatHub`.
 
 ### Embedding model
 

@@ -6,6 +6,7 @@ import { pathToFileURL } from "node:url"
 import type { ToolDefinition, ToolResult } from "../computer/app"
 import { settlePartResult } from "./adapt"
 import {
+  HOST_FDS,
   HOST_METHODS,
   HOST_NOTICES,
   type HostLoadParams,
@@ -48,6 +49,7 @@ interface RunningSense {
 }
 
 interface HostedEntry {
+  readonly partId: string
   readonly part: Part
   readonly tools: Map<string, ToolDefinition>
   readonly sourceFile: string
@@ -161,7 +163,7 @@ export const runHostWorker = async (options: HostWorkerOptions): Promise<void> =
     entry.sense = null
     await Effect.runPromise(Fiber.interrupt(running.fiber))
     await Effect.runPromise(Scope.close(running.scope, Exit.void))
-    log("info", `sense stopped`, entry.part.name)
+    log("info", `sense stopped`, entry.partId)
   }
 
   const startSense = async (partId: string, entry: HostedEntry): Promise<void> => {
@@ -245,6 +247,7 @@ export const runHostWorker = async (options: HostWorkerOptions): Promise<void> =
       throw Object.assign(new Error(`shape: ${shape.message}`), { rpcCode: RPC_ERRORS.refused })
     }
     const entry: HostedEntry = {
+      partId: params.partId,
       part: shape.part,
       tools: shape.part.kind === "actuator" ? new Map(shape.part.tools.map((tool) => [tool.name, tool])) : new Map(),
       sourceFile,
@@ -309,5 +312,5 @@ export const runHostWorker = async (options: HostWorkerOptions): Promise<void> =
 }
 
 if (import.meta.main) {
-  await runHostWorker({ readFd: 3, writeFd: 4 })
+  await runHostWorker({ readFd: HOST_FDS.requests, writeFd: HOST_FDS.replies })
 }

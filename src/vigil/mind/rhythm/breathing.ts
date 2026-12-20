@@ -34,6 +34,13 @@ export interface BreathConfig {
   readonly costPerTick: number
   /** The longest the wait may stretch when the budget is exhausted, as a multiple. */
   readonly maxThrottle: number
+  /**
+   * End the day's life once the daily budget is spent, instead of only
+   * throttling. Off by default: an exhausted day is normally lived slower,
+   * never stopped. The budget is whatever the operator counts - tokens or
+   * their dollar equivalent - so this is the one opt-in hard stop for both.
+   */
+  readonly hardStop?: boolean
 }
 
 export const defaultBreathConfig: BreathConfig = {
@@ -45,6 +52,7 @@ export const defaultBreathConfig: BreathConfig = {
   dailyBudget: 1_000_000,
   costPerTick: 1_000,
   maxThrottle: 5,
+  hardStop: false,
 }
 
 /**
@@ -104,6 +112,7 @@ const rhythm = (config: BreathConfig): BreathConfig => ({
   dailyBudget: config.dailyBudget,
   costPerTick: config.costPerTick,
   maxThrottle: Math.max(1, config.maxThrottle),
+  hardStop: config.hardStop,
 })
 
 /** The first breath of a life: the base interval, nothing idled, nothing spent. */
@@ -179,6 +188,13 @@ export const energyOf = (breath: Breath, config: BreathConfig = defaultBreathCon
  */
 export const energyNeedOf = (breath: Breath, config: BreathConfig = defaultBreathConfig): number =>
   1 - energyOf(breath, config)
+
+/**
+ * Whether the day's hard stop is reached: it is configured, and the budget is
+ * spent. Off by default, so an exhausted day is lived slower, never stopped.
+ */
+export const hardStopReached = (breath: Breath, config: BreathConfig = defaultBreathConfig): boolean =>
+  config.hardStop === true && energyOf(breath, config) <= 0
 
 /**
  * How long to actually wait before the next beat: the rhythm's interval,

@@ -1,5 +1,6 @@
 import { appendFileSync, existsSync, readdirSync, renameSync, statSync, unlinkSync } from "node:fs"
 import { basename, dirname, join } from "node:path"
+import { padNumber } from "../../shared/text"
 
 /**
  * A buffered log-file writer.
@@ -43,14 +44,13 @@ export const DEFAULT_SLICE_BYTES = 64 * 1024
 /** What one drain slice achieved. */
 type Drain = "drained" | "more" | "failed"
 
-const pad = (value: number, width = 2): string => String(value).padStart(width, "0")
-
 /** The local calendar day, used to rotate at midnight. */
-const localDay = (date: Date): string => `${date.getFullYear()}-${pad(date.getMonth() + 1)}-${pad(date.getDate())}`
+const localDay = (date: Date): string =>
+  `${date.getFullYear()}-${padNumber(date.getMonth() + 1)}-${padNumber(date.getDate())}`
 
 /** A filename-safe timestamp: sortable and unique to the millisecond. */
 const stamp = (date: Date): string =>
-  `${date.getFullYear()}-${pad(date.getMonth() + 1)}-${pad(date.getDate())}T${pad(date.getHours())}-${pad(date.getMinutes())}-${pad(date.getSeconds())}-${pad(date.getMilliseconds(), 3)}`
+  `${date.getFullYear()}-${padNumber(date.getMonth() + 1)}-${padNumber(date.getDate())}T${padNumber(date.getHours())}-${padNumber(date.getMinutes())}-${padNumber(date.getSeconds())}-${padNumber(date.getMilliseconds(), 3)}`
 
 const escapeRegExp = (text: string): string => text.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")
 

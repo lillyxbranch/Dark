@@ -3,6 +3,9 @@ import { Cause, Effect, Exit } from "effect"
 import { refuse, type ToolDefinition, type ToolResult } from "../computer/app"
 import { adaptPartHandler } from "./adapt"
 import type { Part } from "./loader"
+import { partSdk } from "./sdk"
+
+export { PART_MAX_STATE_BYTES, createBoundedStore, type BoundedPartStore } from "./part-store"
 
 /**
  * Defense-in-depth sandbox for delivered parts.
@@ -24,21 +27,11 @@ export const PART_EFFECT_SHIM_MODULE = "effect"
 /** The only names the `effect` shim exposes. */
 export const PART_EFFECT_SHIM_EXPORTS: readonly string[] = ["Effect"]
 
-/** The only names `dark/parts` exposes: its frozen constructors and helpers. */
-export const PART_SDK_EXPORTS: readonly string[] = [
-  "booleanField",
-  "contentField",
-  "createBoundedStore",
-  "defineActuator",
-  "definePromptSection",
-  "defineSense",
-  "numberField",
-  "ok",
-  "partSdk",
-  "refuse",
-  "stringListField",
-  "textField",
-]
+/**
+ * The only names `dark/parts` exposes: the snapshot's own keys plus the
+ * snapshot itself, derived from the SDK so the surface cannot drift.
+ */
+export const PART_SDK_EXPORTS: readonly string[] = Object.freeze([...Object.keys(partSdk), "partSdk"])
 
 /**
  * Effect capabilities a part may never reach, by any name or alias. The shim
@@ -65,9 +58,6 @@ export const PART_CALL_TIMEOUT_MS = 3_000
 
 /** Hard ceiling on any single tool result or sense emission (bytes). */
 export const PART_MAX_OUTPUT_BYTES = 4 * 1024
-
-/** Hard ceiling on per-part persisted/in-memory state (bytes). */
-export const PART_MAX_STATE_BYTES = 64 * 1024
 
 /** Bounded sense queue size so a noisy sense can never OOM the world. */
 export const PART_SENSE_QUEUE_CAPACITY = 32
@@ -179,16 +169,27 @@ const childNodes = (node: AstNode): AstNode[] => {
   return children
 }
 
-/** Depth-first walk; returns the first violation the visitor reports, if any. */
-const findViolation = (root: AstNode, visit: (node: AstNode) => string | null): string | null => {
+/**
+ * Depth-first walk of every node under `root`. The visitor returns `false`
+ * to stop early; anything else keeps walking.
+ */
+const forEachNode = (root: AstNode, visit: (node: AstNode) => boolean | void): void => {
   const pending: AstNode[] = [root]
   while (pending.length > 0) {
     const node = pending.pop()!
-    const violation = visit(node)
-    if (violation !== null) return violation
+    if (visit(node) === false) return
     for (const child of childNodes(node)) pending.push(child)
   }
-  return null
+}
+
+/** Depth-first walk; returns the first violation the visitor reports, if any. */
+const findViolation = (root: AstNode, visit: (node: AstNode) => string | null): string | null => {
+  let violation: string | null = null
+  forEachNode(root, (node) => {
+    violation = visit(node)
+    return violation === null
+  })
+  return violation
 }
 
 /** The static name a property or literal carries, decoded; null when dynamic. */
@@ -269,30 +270,30 @@ const alwaysTrueNames = (root: AstNode): ReadonlySet<string> => {
     for (const child of childNodes(pattern)) bindPattern(child)
   }
 
-  findViolation(root, (node) => {
+  forEachNode(root, (node) => {
     switch (node.type) {
       case "VariableDeclarator": {
         const id = nodeField(node, "id")
-        if (id === null) return null
+        if (id === null) return
         if (id.type === "Identifier") {
           const name = stringField(id, "name")
           if (name !== null) bind(name, nodeField(node, "init"))
         } else {
           bindPattern(id)
         }
-        return null
+        return
       }
       case "AssignmentExpression":
       case "UpdateExpression": {
         const target = nodeField(node, node.type === "UpdateExpression" ? "argument" : "left")
         if (target !== null) bindPattern(target)
-        return null
+        return
       }
       case "ForInStatement":
       case "ForOfStatement": {
         const left = nodeField(node, "left")
         if (left !== null && left.type !== "VariableDeclaration") bindPattern(left)
-        return null
+        return
       }
       case "FunctionDeclaration":
       case "FunctionExpression":
@@ -300,28 +301,27 @@ const alwaysTrueNames = (root: AstNode): ReadonlySet<string> => {
         const id = nodeField(node, "id")
         if (id !== null) bindPattern(id)
         for (const param of arrayField(node, "params")) if (isAstNode(param)) bindPattern(param)
-        return null
+        return
       }
       case "CatchClause": {
         const param = nodeField(node, "param")
         if (param !== null) bindPattern(param)
-        return null
+        return
       }
       case "ImportSpecifier":
       case "ImportDefaultSpecifier":
       case "ImportNamespaceSpecifier": {
         const local = nodeField(node, "local")
         if (local !== null) bindPattern(local)
-        return null
+        return
       }
       case "ClassDeclaration":
       case "ClassExpression": {
         const id = nodeField(node, "id")
         if (id !== null) bindPattern(id)
-        return null
+        return
       }
     }
-    return null
   })
 
   const resolved = new Set<string>()
@@ -493,61 +493,6 @@ export const capPartOutput = (text: string, maxBytes = PART_MAX_OUTPUT_BYTES): s
   // and never longer than the budget.
   const sliced = new TextDecoder().decode(Buffer.from(text, "utf8").subarray(0, budget), { stream: true })
   return `${sliced}${marker}`
-}
-
-/** Bounded key-value store a part can instantiate via `dark/parts`. */
-export interface BoundedPartStore {
-  readonly get: (key: string) => unknown
-  readonly set: (key: string, value: unknown) => boolean
-  readonly delete: (key: string) => void
-  readonly keys: () => readonly string[]
-  readonly bytes: () => number
-}
-
-export const createBoundedStore = (maxBytes = PART_MAX_STATE_BYTES): BoundedPartStore => {
-  const data = new Map<string, string>()
-  // The byte total is kept incrementally: every write costs the bytes it
-  // changes, never a walk over what the store already holds.
-  let usedBytes = 0
-  return {
-    get: (key) => {
-      const raw = data.get(key)
-      if (raw === undefined) return undefined
-      try {
-        return JSON.parse(raw) as unknown
-      } catch {
-        return undefined
-      }
-    },
-    set: (key, value) => {
-      let serialized: string
-      try {
-        serialized = JSON.stringify(value)
-      } catch {
-        return false
-      }
-      if (serialized === undefined) return false
-      const prev = data.get(key)
-      const keyBytes = Buffer.byteLength(key, "utf8")
-      const nextUsed =
-        usedBytes +
-        Buffer.byteLength(serialized, "utf8") -
-        (prev === undefined ? 0 : Buffer.byteLength(prev, "utf8")) +
-        (prev === undefined ? keyBytes : 0)
-      if (nextUsed > maxBytes) return false
-      data.set(key, serialized)
-      usedBytes = nextUsed
-      return true
-    },
-    delete: (key) => {
-      const prev = data.get(key)
-      if (prev === undefined) return
-      data.delete(key)
-      usedBytes -= Buffer.byteLength(key, "utf8") + Buffer.byteLength(prev, "utf8")
-    },
-    keys: () => [...data.keys()],
-    bytes: () => usedBytes,
-  }
 }
 
 export interface PartGuardOptions {
