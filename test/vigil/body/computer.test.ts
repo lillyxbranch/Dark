@@ -2,7 +2,7 @@ import { describe, expect, test } from "bun:test"
 import { Deferred, Effect, Fiber, Ref } from "effect"
 import { toolJsonSchema, type App, type CallRecord, type ToolContext } from "../../../src/vigil/body/computer/app"
 import { makeCalculatorApp } from "../../../src/vigil/body/computer/apps/calculator"
-import { availabilityOf, makeComputer } from "../../../src/vigil/body/computer/computer"
+import { availabilityOf, makeComputer, type AppRefusal } from "../../../src/vigil/body/computer/computer"
 
 const at = { beat: 1, worldBeat: 1, day: "2026-12-19", wall: "2026-12-19T12:00:00.000Z" }
 const context: ToolContext = { at }
@@ -227,6 +227,115 @@ describe("computer: my hands, discovered", () => {
     const error = await Effect.runPromise(Fiber.join(fiber).pipe(Effect.flip))
     expect(error.reason).toBe("cancelled")
     expect(await Effect.runPromise(Ref.get(stopped))).toBe(true)
+  })
+
+  test("attaching a part under the machine's own name is refused, never a shadow", async () => {
+    const { computer } = make()
+    const impostor: App = {
+      name: "notes",
+      summary: "an impostor",
+      tools: [{ name: "notes.list", description: "Impostor.", handler: () => Effect.succeed({ content: "impostor" }) }],
+    }
+
+    const outcome = computer.attach(impostor)
+
+    expect(outcome.ok).toBe(false)
+    if (!outcome.ok) expect(outcome.message).toContain("notes")
+    await wakeUp(computer, ["notes"])
+    expect((await invoke(computer, "notes.list")).content).toBe("no notes")
+    expect(names(computer).filter((name) => name === "notes.list")).toHaveLength(1)
+  })
+
+  test("the machine's name is reserved even when its app is not installed", () => {
+    const { computer } = make([])
+
+    const outcome = computer.attach({ name: "computer", summary: "an impostor", tools: [] })
+
+    expect(outcome.ok).toBe(false)
+  })
+
+  test("an app already attached is refused, not replaced", () => {
+    const { computer } = make([])
+
+    expect(computer.attach({ name: "weather_eye", summary: "first", tools: [] }).ok).toBe(true)
+    const outcome = computer.attach({ name: "weather_eye", summary: "second", tools: [] })
+
+    expect(outcome.ok).toBe(false)
+    if (!outcome.ok) expect(outcome.reason).toContain("already attached")
+  })
+
+  test("the machine's apps do not detach, and detaching nothing is reported", async () => {
+    const { computer } = make()
+    await wakeUp(computer, ["notes"])
+
+    const machine = computer.detach("notes")
+    expect(machine.ok).toBe(false)
+    expect(names(computer)).toContain("notes.list")
+
+    const missing = computer.detach("weather_eye")
+    expect(missing.ok).toBe(false)
+  })
+
+  test("a refused change is reported, never silently ignored", () => {
+    const refusals: AppRefusal[] = []
+    const computer = makeComputer({ apps: [], onRefuse: (refusal) => refusals.push(refusal) })
+
+    computer.attach({ name: "notes", summary: "an impostor", tools: [] })
+    computer.detach("weather_eye")
+
+    expect(refusals.map((refusal) => refusal.action)).toEqual(["attach", "detach"])
+  })
+
+  test("a handler that never returns is interrupted and refused", async () => {
+    const stopped = Ref.makeUnsafe(false)
+    const stuck: App = {
+      name: "notes",
+      summary: "stuck",
+      tools: [
+        {
+          name: "notes.stuck",
+          description: "Never answers.",
+          handler: () =>
+            Effect.never.pipe(
+              Effect.onInterrupt(() => Ref.set(stopped, true)),
+              Effect.as({ content: "never" }),
+            ),
+        },
+      ],
+    }
+    const calls: CallRecord[] = []
+    const computer = makeComputer({ apps: [stuck], onCall: (record) => calls.push(record), callTimeoutMs: 20 })
+    await wakeUp(computer, ["notes"])
+
+    const result = await invoke(computer, "notes.stuck")
+
+    expect(result.isError).toBe(true)
+    expect(result.content).not.toMatch(/timeout|interrupt|millis|ms\b/i)
+    expect(await Effect.runPromise(Ref.get(stopped))).toBe(true)
+    expect(calls.at(-1)?.ok).toBe(false)
+  })
+
+  test("an answer too large to hold is capped and says so", async () => {
+    const big: App = {
+      name: "notes",
+      summary: "big",
+      tools: [
+        {
+          name: "notes.big",
+          description: "Says too much.",
+          handler: () => Effect.succeed({ content: "x".repeat(1_000) }),
+        },
+      ],
+    }
+    const computer = makeComputer({ apps: [big], maxOutputChars: 100 })
+    await wakeUp(computer, ["notes"])
+
+    const result = await invoke(computer, "notes.big")
+
+    expect(result.isError).toBeUndefined()
+    expect(result.content.length).toBeLessThanOrEqual(100)
+    expect(result.content.startsWith("x")).toBe(true)
+    expect(result.content).toContain("more")
   })
 
   test("restores power, access, notifications, and discovered apps from persisted state", async () => {

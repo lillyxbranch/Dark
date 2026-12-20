@@ -106,6 +106,8 @@ export const assembleComputer = (
       onStateChange: (state) => options.memory.writeState(COMPUTER_STATE_KEY, JSON.stringify(state)),
       onCall: (record) =>
         options.log.emit({ type: "computer.call", source: "vigil", data: { ...record } }),
+      onRefuse: (refusal) =>
+        options.log.emit({ type: "computer.app.refused", source: "vigil", data: { ...refusal } }),
     })
 
     // The order-status feed: instant fs.watch + lossless delivery gated on
