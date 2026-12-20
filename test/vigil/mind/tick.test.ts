@@ -141,6 +141,7 @@ describe("tick: one bounded natural turn of Vigil's life", () => {
                 linger: "the lamp is worth a second look",
                 openLoops: { add: [], complete: [], abandon: [] },
                 focus: "the lamp",
+                usedRecalls: [],
               }),
           },
         },
@@ -213,13 +214,13 @@ describe("tick: one bounded natural turn of Vigil's life", () => {
     expect(prompt.indexOf("second")).toBeLessThan(prompt.indexOf("third"))
   })
 
-  test("what surfaced in working memory is reinforced", async () => {
+  test("what the turn used is reinforced", async () => {
     const mem = memory()
     const episode = mem.writeEpisode({ summary: "I found the lamp." })
     const before = mem.rememberAbout("lamp").episodes.find((entry) => entry.id === episode.id)?.accessCount ?? 0
 
     const outcome = await Effect.runPromise(
-      runTick({ inbox: [{ source: "operator", text: "lamp" }] }, ports(scriptedModel({ text: "Thinking of it." }), mem)),
+      runTick({ inbox: [{ source: "operator", text: "lamp" }] }, ports(scriptedModel({ text: "I found the lamp." }), mem)),
     )
     applyTickCommit(mem, outcome.commit)
 

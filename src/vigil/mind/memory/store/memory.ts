@@ -15,11 +15,23 @@ import {
 } from "./rows"
 import { openMemoryDatabase } from "./schema"
 import { makeStateStore } from "./state"
+import { BEATS_PER_DAY } from "../../rhythm/moment"
 import { clamp } from "../../../../shared/text"
 import type { Memory, MemoryOptions } from "../types"
 
 export * from "../types"
 export { parseMemoryId, toFtsQuery }
+
+/**
+ * How much one touch counts toward strength, from the local beats since the
+ * last access: a full gain on first use (or when no beat clock is known), then
+ * a saturating share of a day, so rapid consecutive touches add almost nothing.
+ */
+const spacingFactor = (beat: number | null, lastAccessBeat: number | null, accessCount: number): number => {
+  if (accessCount <= 0 || beat === null || lastAccessBeat === null) return 1
+  const gap = Math.max(0, beat - lastAccessBeat)
+  return gap / (gap + BEATS_PER_DAY)
+}
 
 export const makeMemory = (options: MemoryOptions = {}): Memory => {
   const db = openMemoryDatabase(options.filename ?? ":memory:")
@@ -74,17 +86,18 @@ export const makeMemory = (options: MemoryOptions = {}): Memory => {
     ORDER BY from_id, to_id, rel
   `)
   // Strengthening with diminishing returns: each touch gains a smaller share
-  // of what is left to gain, and harder-won strength makes decay slower.
+  // of what is left to gain, and harder-won strength makes decay slower. The
+  // gain is spaced too: a touch right after the last one adds almost nothing.
   const touchEpisode = db.prepare(`
     UPDATE episodes
     SET access_count = access_count + 1, last_access = ?, last_access_beat = ?,
-        strength = strength + (1 - strength) / (2 + access_count)
+        strength = strength + (1 - strength) / (2 + access_count) * ?
     WHERE id = ? RETURNING *
   `)
   const touchNote = db.prepare(`
     UPDATE notes
     SET access_count = access_count + 1, last_access = ?, last_access_beat = ?,
-        strength = strength + (1 - strength) / (2 + access_count),
+        strength = strength + (1 - strength) / (2 + access_count) * ?,
         archived_at = NULL
     WHERE id = ? RETURNING *
   `)
@@ -262,15 +275,19 @@ export const makeMemory = (options: MemoryOptions = {}): Memory => {
       const at = now().toISOString()
       const beat = localBeat()
       if (parsed.type === "episode") {
-        const row = touchEpisode.get(at, beat, parsed.rowId) as EpisodeRow | null
-        return row === null ? null : toEpisode(row)
+        const existing = getEpisode.get(parsed.rowId) as EpisodeRow | null
+        if (existing === null) return null
+        const spacing = spacingFactor(beat, existing.last_access_beat, existing.access_count)
+        return toEpisode(touchEpisode.get(at, beat, spacing, parsed.rowId) as EpisodeRow)
       }
       if (parsed.type === "thread") {
         const row = touchThread.get(at, parsed.rowId) as ThreadRow | null
         return row === null ? null : toThread(row)
       }
-      const row = touchNote.get(at, beat, parsed.rowId) as NoteRow | null
-      return row === null ? null : toNote(row)
+      const existing = getNote.get(parsed.rowId) as NoteRow | null
+      if (existing === null) return null
+      const spacing = spacingFactor(beat, existing.last_access_beat, existing.access_count)
+      return toNote(touchNote.get(at, beat, spacing, parsed.rowId) as NoteRow)
     },
 
     openThread: (input) => {

@@ -97,6 +97,14 @@ export interface TurnAction {
   readonly isError?: boolean
 }
 
+/** One memory that came to mind during the turn, as the filer sees it. */
+export interface TurnRecall {
+  /** The memory's stable id (`episode:12`, `note:3`). */
+  readonly id: string
+  /** What surfaced: the gist once an episode is compressed, else its summary. */
+  readonly text: string
+}
+
 /** The tools of one bounded turn: purely external world/computer tools. */
 export interface TickTools {
   readonly specs: readonly ToolSpec[]
@@ -181,6 +189,8 @@ export interface TurnFiling {
     readonly abandon: readonly string[]
   }
   readonly focus: string | null
+  /** Ids of the recalls the turn actually used; only those are strengthened. */
+  readonly usedRecalls: readonly string[]
 }
 
 /**
@@ -212,6 +222,8 @@ export interface TurnFilerInput {
   readonly inbox: readonly string[]
   readonly openLoops: readonly { readonly id: string; readonly title: string; readonly summary: string }[]
   readonly currentFocus: string | null
+  /** What came to mind this beat, with stable ids the filing can refer to. */
+  readonly recalls: readonly TurnRecall[]
 }
 
 export interface TurnFiler {

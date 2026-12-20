@@ -60,6 +60,7 @@ export const emptyFiling: TurnFiling = {
   linger: null,
   openLoops: { add: [], complete: [], abandon: [] },
   focus: null,
+  usedRecalls: [],
 }
 
 /** A commit that leaves nothing new: for fake ticks that only exercise bookkeeping. */

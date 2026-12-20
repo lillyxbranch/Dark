@@ -6,6 +6,7 @@ import {
   filingPrompt,
   heuristicFiling,
   makeTurnFiler,
+  parseTurnFiling,
 } from "../../../src/vigil/mind/tick/filing"
 import type { TurnAction, TurnFilerInput } from "../../../src/vigil/mind/tick/ports"
 
@@ -15,6 +16,7 @@ const input: TurnFilerInput = {
   inbox: ["a knock at the door"],
   openLoops: [{ id: "loop-1", title: "fix the lamp", summary: "the bulb may be loose" }],
   currentFocus: "loop-1",
+  recalls: [{ id: "episode:7", text: "the lamp flickered last night" }],
 }
 
 const filingInput = (actions: readonly TurnAction[]): TurnFilerInput => ({
@@ -23,6 +25,7 @@ const filingInput = (actions: readonly TurnAction[]): TurnFilerInput => ({
   inbox: [],
   openLoops: [],
   currentFocus: null,
+  recalls: [],
 })
 
 const actionLine = (prompt: string, name: string): string =>
@@ -85,6 +88,25 @@ describe("filing: the prompt the quiet filer reads", () => {
 
     expect(filing.episode).toContain("notes.write")
     expect(filing.episode).toContain("the lamp hums")
+  })
+
+  test("recalls are shown with their stable ids so the filing can name the used ones", () => {
+    const prompt = filingPrompt({
+      ...filingInput([]),
+      recalls: [{ id: "episode:7", text: "the lamp flickered last night" }],
+    })
+
+    expect(prompt).toContain("- episode:7: the lamp flickered last night")
+    expect(prompt).toContain("usedRecalls")
+  })
+
+  test("a filing parses used recall ids; a reply from before them means none", () => {
+    const base = { episode: null, linger: null, openLoops: { add: [], complete: [], abandon: [] }, focus: null }
+    expect(parseTurnFiling(JSON.stringify({ ...base, usedRecalls: ["episode:7", "note:2"] }))?.usedRecalls).toEqual([
+      "episode:7",
+      "note:2",
+    ])
+    expect(parseTurnFiling(JSON.stringify(base))?.usedRecalls).toEqual([])
   })
 })
 

@@ -13,7 +13,7 @@ import {
   valenceOf,
   type TickActions,
 } from "../limbic/drives"
-import { heuristicFiling } from "./filing"
+import { heuristicFiling, overlappingRecalls } from "./filing"
 import {
   TickError,
   type CommitMemoryPort,
@@ -452,13 +452,22 @@ export const runTick = (
       inbox: inboxLines,
       openLoops: goals.map((g) => ({ id: g.id, title: g.title, summary: g.summary })),
       currentFocus: attention.focus?.id ?? null,
+      recalls: working.recalls.map((hit) => ({ id: hit.id, text: hit.text })),
     }
-    const filing =
+    const filed =
       ports.filer !== undefined
         ? yield* ports.filer
             .file(filerInput)
             .pipe(Effect.catchCause(() => Effect.succeed(heuristicFiling(filerInput))))
         : heuristicFiling(filerInput)
+
+    // Only what the turn actually used is strengthened: a memory that merely
+    // surfaced was glanced at, not lived. The filer's word is taken, and a clear
+    // lexical echo of the thought is conservative evidence it was used.
+    const used = new Set([...filed.usedRecalls, ...overlappingRecalls(working.recalls, thought)])
+    const usedRecalls = working.recalls.filter((hit) => used.has(hit.id)).map((hit) => hit.id)
+    const filing: TurnFiling = { ...filed, usedRecalls }
+
 
     const refusals = actions.filter((action) => action.isError === true)
     const lived: TickActions = {
@@ -520,7 +529,7 @@ export const runTick = (
       openLoops: filing.openLoops,
       focus: thread,
       drives,
-      touched: working.recalls.map((hit) => hit.id),
+      touched: usedRecalls,
     }
     const focus = nextFocus({
       attended: attention.interruption === null ? attention.focus : attention.carried,
