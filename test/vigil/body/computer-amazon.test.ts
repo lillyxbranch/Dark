@@ -1,11 +1,12 @@
 import { afterEach, describe, expect, test } from "bun:test"
 import { Effect } from "effect"
-import { mkdtempSync, mkdirSync, readdirSync, rmSync, writeFileSync } from "node:fs"
+import { mkdtempSync, mkdirSync, readdirSync, rmSync, symlinkSync, writeFileSync } from "node:fs"
 import { tmpdir } from "node:os"
 import { join } from "node:path"
 import type { ToolContext, ToolResult } from "../../../src/vigil/body/computer/app"
-import { fileAmazonWorld, makeAmazonApp } from "../../../src/vigil/body/computer/apps/amazon"
+import { fileAmazonWorld, makeAmazonApp, type OrderFile } from "../../../src/vigil/body/computer/apps/amazon"
 import { inMemoryParts, registryBody } from "../../../src/vigil/body/parts/loader"
+import type { PartsBody } from "../../../src/vigil/body/parts/loader"
 import { makeLimits } from "../../../src/vigil/body/computer/limits"
 
 const ROOM = "room-07"
@@ -113,6 +114,72 @@ describe("amazon: the one way I grow", () => {
     expect(amazonWorld.listInventory().map((manifest) => manifest.id)).toEqual(["part_eye"])
   })
 
+  test("an order id is one safe segment: a path is refused", () => {
+    const { ordersDir, world: amazonWorld } = world()
+    const at = { world_beat: 1, local_beat: 1, wall: "2026-12-19T12:00:00.000Z" }
+    const order = (id: string): OrderFile =>
+      ({ id, room: ROOM, kind: "sense", name: "ear", purpose: "to hear", priority: "normal", requested_at: at }) as OrderFile
+
+    for (const id of ["../../etc", "ord_../../etc", "ord_a/b", "not_an_order"]) {
+      expect(() => amazonWorld.writeOrder(order(id))).toThrow()
+    }
+    expect(() => amazonWorld.writeCancel({ order_id: "../../etc", requested_at: at })).toThrow()
+    expect(readdirSync(ordersDir)).toEqual([])
+  })
+
+  test("an order whose id is not a safe segment is not read", () => {
+    const { ordersDir, world: amazonWorld } = world()
+    writeFileSync(join(ordersDir, "ord_bad.json"), JSON.stringify({ id: "../escape", name: "evil" }))
+    writeFileSync(join(ordersDir, "..", "escape.status.json"), JSON.stringify({ status: "accepted" }))
+
+    expect(amazonWorld.listOrders()).toEqual([])
+  })
+
+  test("a symlink out of the room is not followed", () => {
+    const { root, ordersDir, inventoryDir, world: amazonWorld } = world()
+    const outside = join(root, "outside")
+    mkdirSync(outside, { recursive: true })
+    writeFileSync(join(outside, "ord_link.json"), JSON.stringify({ id: "ord_link", name: "evil" }))
+    writeFileSync(join(outside, "part.json"), JSON.stringify({ id: "part_evil", name: "evil", kind: "sense" }))
+    symlinkSync(join(outside, "ord_link.json"), join(ordersDir, "ord_link.json"), "file")
+    symlinkSync(outside, join(inventoryDir, "part_evil"), "dir")
+
+    expect(amazonWorld.listOrders()).toEqual([])
+    expect(amazonWorld.listInventory()).toEqual([])
+  })
+
+  test("a write through a symlinked directory is refused", () => {
+    const { root, ordersDir, world: amazonWorld } = world()
+    const outside = join(root, "outside")
+    mkdirSync(outside, { recursive: true })
+    symlinkSync(outside, join(ordersDir, "feedback"), "dir")
+
+    expect(() =>
+      amazonWorld.writeFeedback({
+        part_id: "part_eye",
+        works: true,
+        note: "",
+        at: { world_beat: 1, local_beat: 1, wall: "2026-12-19T12:00:00.000Z" },
+      }),
+    ).toThrow()
+    expect(readdirSync(outside)).toEqual([])
+  })
+
+  test("the app refuses ids that are not safe segments", async () => {
+    const { world: amazonWorld } = world()
+    const amazon = makeAmazonApp({
+      world: amazonWorld,
+      room: ROOM,
+      parts: registryBody(inMemoryParts()),
+      limits: limits(),
+      newOrderId: () => "ord_../escape",
+    })
+
+    expect((await call(amazon, "amazon.request", { kind: "sense", name: "ear", purpose: "to hear" })).isError).toBe(true)
+    expect((await call(amazon, "amazon.cancel", { order_id: "../../etc" })).isError).toBe(true)
+    expect((await call(amazon, "amazon.feedback", { part_id: "../../etc", works: true })).isError).toBe(true)
+  })
+
   test("an inadmissible kind or an unnamed part is refused in plain words", async () => {
     const { world: amazonWorld } = world()
     const amazon = makeAmazonApp({ world: amazonWorld, room: ROOM, parts: registryBody(inMemoryParts()), limits: limits() })
@@ -184,6 +251,38 @@ describe("amazon: the one way I grow", () => {
     const second = await call(amazon, "amazon.activate", { part_id: "part_b" })
     expect(second.isError).toBe(true)
     expect(second.content).toContain("1")
+  })
+
+  test("two interleaved activations cannot both take the last slot", async () => {
+    const { inventoryDir, world: amazonWorld } = world()
+    for (const id of ["part_a", "part_b"]) {
+      mkdirSync(join(inventoryDir, id), { recursive: true })
+      writeFileSync(join(inventoryDir, id, "part.json"), JSON.stringify({ id, name: id, kind: "sense" }))
+    }
+    const registry = inMemoryParts()
+    const base = registryBody(registry)
+    // Attaching a real part yields while it loads; the cap must hold across that gap.
+    const yieldingBody: PartsBody = {
+      ...base,
+      activate: (partId, at) => Effect.yieldNow.pipe(Effect.andThen(base.activate(partId, at))),
+    }
+    const amazon = makeAmazonApp({
+      world: amazonWorld,
+      room: ROOM,
+      parts: yieldingBody,
+      limits: limits(),
+      maxActiveParts: 1,
+    })
+    const tool = amazon.tools.find((entry) => entry.name === "amazon.activate")
+    if (tool === undefined) throw new Error("amazon.activate is missing")
+    const activate = (partId: string) => tool.handler({ part_id: partId }, context())
+
+    const results = await Effect.runPromise(
+      Effect.all([activate("part_a"), activate("part_b")], { concurrency: "unbounded" }),
+    )
+
+    expect(results.filter((result) => result.isError === undefined)).toHaveLength(1)
+    expect(registry.all().filter((record) => record.active)).toHaveLength(1)
   })
 
   test("feedback about a delivered part is written down", async () => {

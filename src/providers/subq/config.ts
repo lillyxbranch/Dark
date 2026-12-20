@@ -22,6 +22,37 @@ export const SAVANT_CONTEXT_WINDOW = 4_000_000
 /** The output cap the harness asks for on a tick: room for reasoning and the answer. */
 export const SAVANT_TICK_MAX_TOKENS = 32_000
 
+/** What a model charges, in USD per million tokens. */
+export interface ModelPrice {
+  readonly input: number
+  readonly output: number
+  /** Cached input is usually cheaper; defaults to the input price. */
+  readonly cached?: number
+}
+
+/**
+ * SubQ's prices by model. Empty until the API publishes them: a provider.call
+ * event carries a USD estimate only when the model has a known price, never a
+ * guess - what matters is latency and usage, not an invented cost.
+ */
+export const SUBQ_PRICES: Readonly<Record<string, ModelPrice>> = {}
+
+/**
+ * The USD estimate of one call, or undefined when the model's price is
+ * unknown. `prices` defaults to the published table; a test may pass its own.
+ */
+export const estimateUsd = (
+  model: string,
+  usage: { readonly input: number; readonly output: number; readonly cached?: number },
+  prices: Readonly<Record<string, ModelPrice>> = SUBQ_PRICES,
+): number | undefined => {
+  const price = prices[model]
+  if (price === undefined) return undefined
+  const cached = Math.min(usage.cached ?? 0, usage.input)
+  const fresh = usage.input - cached
+  return (fresh * price.input + cached * (price.cached ?? price.input) + usage.output * price.output) / 1_000_000
+}
+
 /** The environment variable holding the API key (never committed). */
 export const SUBQ_API_KEY_ENV = "SUBQ_API_KEY_ALT"
 

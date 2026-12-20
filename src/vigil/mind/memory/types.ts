@@ -253,6 +253,12 @@ export interface MemoryOptions {
   readonly embedder?: Embedder
 }
 
+/** A current note's stored vector, read where it lives: what semantic work compares. */
+export interface NoteVector {
+  readonly id: MemoryId
+  readonly embedding: Float32Array
+}
+
 export interface Memory {
   readonly writeEpisode: (input: EpisodeInput) => Episode
   readonly writeNote: (input: NoteInput) => Note
@@ -286,6 +292,8 @@ export interface Memory {
   readonly archiveNote: (id: MemoryId) => Note | null
   /** Notes currently in play: valid and not archived, oldest first. */
   readonly currentNotes: () => readonly Note[]
+  /** The stored vectors of those notes that have one, oldest first. */
+  readonly currentNoteVectors: () => readonly NoteVector[]
   /** The newest current notes first, bounded - what a linking pass considers. */
   readonly recentNotes: (limit: number) => readonly Note[]
   /**

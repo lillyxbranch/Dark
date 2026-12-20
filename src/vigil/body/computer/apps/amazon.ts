@@ -16,6 +16,7 @@ import {
 import type { Limits } from "../limits"
 import type { PartsBody } from "../../parts/loader"
 import { asRecord } from "../../../../shared/read"
+import { resolveInside, safeOrderId, safeSegment } from "../../../../shared/path"
 import { oneLine } from "../../../../shared/text"
 import { type OrderStatusFile } from "../../../../dark/services/orders/watcher"
 
@@ -187,49 +188,65 @@ export const fileAmazonWorld = (options: FileAmazonWorldOptions): AmazonWorld =>
   /** Files matching `pattern` under `dir`, in name order; an unreadable directory is empty. */
   const scan = (dir: string, pattern: string, dot = true): string[] => {
     try {
-      return [...new Bun.Glob(pattern).scanSync({ cwd: dir, dot, followSymlinks: true })].sort()
+      // A delivered or ordered item is a file in the room, never a link out of it.
+      return [...new Bun.Glob(pattern).scanSync({ cwd: dir, dot, followSymlinks: false })].sort()
     } catch {
       return []
     }
   }
 
+  /** Read JSON only after proving the path really stays under `root`. */
+  const readJsonInside = <A>(root: string, path: string): A | null => {
+    const inside = resolveInside(root, path)
+    return inside === null ? null : readJson<A>(inside)
+  }
+
+  /** Write JSON only after proving the file really stays under `root`. */
+  const writeJsonInside = (root: string, path: string, value: unknown): void => {
+    if (resolveInside(root, path) === null) throw new Error(`Refusing to write outside ${root}.`)
+    writeJsonAtomic(path, value)
+  }
+
   return {
     writeOrder: (order) => {
+      if (!safeOrderId(order.id)) throw new Error("Refusing an order id that is not one safe segment.")
       mkdirSync(options.ordersDir, { recursive: true })
-      writeJsonAtomic(join(options.ordersDir, `${order.id}.json`), order)
+      writeJsonInside(options.ordersDir, join(options.ordersDir, `${order.id}.json`), order)
     },
 
     listOrders: () =>
       scan(options.ordersDir, "*.json")
         .filter((file) => !file.includes(".status.") && !file.includes(".cancel.") && !file.endsWith(".tmp"))
         .flatMap((file) => {
-          const order = readJson<OrderFile>(join(options.ordersDir, file))
-          if (order === null || typeof order.id !== "string") return []
+          const order = readJsonInside<OrderFile>(options.ordersDir, join(options.ordersDir, file))
+          if (order === null || typeof order.id !== "string" || !safeOrderId(order.id)) return []
           return [
             {
               order,
-              status: readJson<OrderStatusFile>(join(options.ordersDir, `${order.id}.status.json`)),
-              cancelled: readJson<CancelFile>(join(options.ordersDir, `${order.id}.cancel.json`)) !== null,
+              status: readJsonInside<OrderStatusFile>(options.ordersDir, join(options.ordersDir, `${order.id}.status.json`)),
+              cancelled: readJsonInside<CancelFile>(options.ordersDir, join(options.ordersDir, `${order.id}.cancel.json`)) !== null,
             },
           ]
         }),
 
     writeCancel: (cancel) => {
+      if (!safeOrderId(cancel.order_id)) throw new Error("Refusing an order id that is not one safe segment.")
       mkdirSync(options.ordersDir, { recursive: true })
-      writeJsonAtomic(join(options.ordersDir, `${cancel.order_id}.cancel.json`), cancel)
+      writeJsonInside(options.ordersDir, join(options.ordersDir, `${cancel.order_id}.cancel.json`), cancel)
     },
 
     listInventory: () =>
       scan(options.inventoryDir, "*/part.json", false).flatMap((file) => {
-        const manifest = readJson<PartManifest>(join(options.inventoryDir, file))
-        return manifest === null || typeof manifest.id !== "string" ? [] : [manifest]
+        const manifest = readJsonInside<PartManifest>(options.inventoryDir, join(options.inventoryDir, file))
+        return manifest === null || typeof manifest.id !== "string" || !safeSegment(manifest.id) ? [] : [manifest]
       }),
 
     writeFeedback: (feedback) => {
+      if (!safeSegment(feedback.part_id)) throw new Error("Refusing a part id that is not one safe segment.")
       const dir = join(options.ordersDir, "feedback")
       mkdirSync(dir, { recursive: true })
       const stamp = feedback.at.wall.replace(/[^0-9A-Za-z]+/g, "-")
-      writeJsonAtomic(join(dir, `${feedback.part_id}-${stamp}.json`), feedback)
+      writeJsonInside(options.ordersDir, join(dir, `${feedback.part_id}-${stamp}.json`), feedback)
     },
   }
 }
@@ -284,6 +301,10 @@ export const makeAmazonApp = (options: AmazonOptions): App => {
   const maxPending = options.maxPending ?? MAX_PENDING_ORDERS
   const maxActiveParts = options.maxActiveParts ?? MAX_ACTIVE_PARTS
   const newOrderId = options.newOrderId ?? defaultOrderId
+  // Attaching a part spans an async load. This synchronous reservation is
+  // taken in the same turn as the cap check, so a second activation that
+  // starts while the first is still loading already counts against the cap.
+  let attaching = 0
 
   const request: ToolDefinition = {
     name: "amazon.request",
@@ -341,16 +362,19 @@ export const makeAmazonApp = (options: AmazonOptions): App => {
         })
         if (problem !== null) return refuse(problem)
 
-        const decision = options.limits.check("amazon.request", context.at)
-        if (!decision.allowed) return refuse(decision.message)
-
         const pending = options.world.listOrders().filter(isPending).length
         if (pending >= maxPending) {
           return refuse(`The world already has ${pending} pending orders of mine; it will not take another yet.`)
         }
 
+        // Spend before filing: the decision and the spend are one step, so two
+        // interleaved requests can never both pass on the last allowance.
+        const decision = options.limits.consumeIfAllowed("amazon.request", context.at)
+        if (!decision.allowed) return refuse(decision.message)
+
         const draft = asRecord(input)?.draft
         const id = newOrderId()
+        if (!safeOrderId(id)) return refuse("The world could not take that order.")
         const order: OrderFile = {
           id,
           room: options.room,
@@ -367,7 +391,6 @@ export const makeAmazonApp = (options: AmazonOptions): App => {
               : "normal",
         }
         options.world.writeOrder(order)
-        options.limits.consume("amazon.request", context.at)
         return ok(`I filed order ${id}: ${name}. The world will answer on its own time.`)
       }),
   }
@@ -414,6 +437,7 @@ export const makeAmazonApp = (options: AmazonOptions): App => {
       Effect.sync(() => {
         const orderId = textField(input, "order_id")
         if (orderId === undefined) return refuse("I need an order id.")
+        if (!safeOrderId(orderId)) return refuse(`There is no order ${oneLine(orderId)}.`)
         const entry = options.world.listOrders().find((candidate) => candidate.order.id === orderId)
         if (entry === undefined) return refuse(`There is no order ${orderId}.`)
         if (entry.cancelled) return refuse(`Order ${orderId} is already cancelled.`)
@@ -450,14 +474,18 @@ export const makeAmazonApp = (options: AmazonOptions): App => {
       Effect.gen(function* () {
         const partId = textField(input, "part_id")
         if (partId === undefined) return refuse("I need a part id.")
+        if (!safeSegment(partId)) return refuse(`No part ${oneLine(partId)} has been delivered to me.`)
         const manifest = options.world.listInventory().find((candidate) => candidate.id === partId)
         if (manifest === undefined) return refuse(`No part ${partId} has been delivered to me.`)
         if (options.parts.get(partId)?.active === true) return refuse(`Part ${partId} is already active.`)
-        const active = options.parts.all().filter((record) => record.active).length
+        const active = options.parts.all().filter((record) => record.active).length + attaching
         if (active >= maxActiveParts) {
           return refuse(`My body holds at most ${maxActiveParts} active parts; something must be retired first.`)
         }
-        const outcome = yield* options.parts.activate(partId, context.at.wall)
+        attaching += 1
+        const outcome = yield* options.parts
+          .activate(partId, context.at.wall)
+          .pipe(Effect.ensuring(Effect.sync(() => (attaching -= 1))))
         return outcome.ok
           ? ok(`I attach ${manifest.name} (${partId}).`)
           : refuse(outcome.message)
@@ -472,6 +500,7 @@ export const makeAmazonApp = (options: AmazonOptions): App => {
       Effect.gen(function* () {
         const partId = textField(input, "part_id")
         if (partId === undefined) return refuse("I need a part id.")
+        if (!safeSegment(partId)) return refuse(`Part ${oneLine(partId)} is not active.`)
         if (options.parts.get(partId)?.active !== true) return refuse(`Part ${partId} is not active.`)
         const outcome = yield* options.parts.deactivate(partId, context.at.wall)
         return outcome.ok ? ok(`I detach ${partId}.`) : refuse(outcome.message)
@@ -491,6 +520,7 @@ export const makeAmazonApp = (options: AmazonOptions): App => {
         const partId = textField(input, "part_id")
         const works = booleanField(input, "works")
         if (partId === undefined) return refuse("I need a part id.")
+        if (!safeSegment(partId)) return refuse(`No part ${oneLine(partId)} has been delivered to me.`)
         if (works === undefined) return refuse("I need to say whether it works.")
         if (!options.world.listInventory().some((candidate) => candidate.id === partId)) {
           return refuse(`No part ${partId} has been delivered to me.`)

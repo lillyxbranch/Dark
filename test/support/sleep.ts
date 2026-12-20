@@ -8,6 +8,7 @@ export interface FakeSleepModel extends SleepModel {
   readonly extractCalls: (readonly Episode[])[]
   readonly gistCalls: FadingMemory[]
   readonly reflectCalls: (readonly DayPage[])[]
+  readonly evolveSelfCalls: { currentSelf: string | null; episodes: readonly Episode[]; dayPages: readonly DayPage[] }[]
 }
 
 export const fakeSleepModel = (overrides: Partial<SleepModel> = {}): FakeSleepModel => {
@@ -15,11 +16,14 @@ export const fakeSleepModel = (overrides: Partial<SleepModel> = {}): FakeSleepMo
   const extractCalls: (readonly Episode[])[] = []
   const gistCalls: FadingMemory[] = []
   const reflectCalls: (readonly DayPage[])[] = []
+  const evolveSelfCalls: FakeSleepModel["evolveSelfCalls"] = []
+  const evolveSelf = overrides.evolveSelf
   return {
     dayPageCalls,
     extractCalls,
     gistCalls,
     reflectCalls,
+    evolveSelfCalls,
     dayPage: (input) => {
       dayPageCalls.push(input)
       return overrides.dayPage?.(input) ?? Effect.succeed(`A day: ${input.episodes.map((e) => e.summary).join("; ")}`)
@@ -36,5 +40,13 @@ export const fakeSleepModel = (overrides: Partial<SleepModel> = {}): FakeSleepMo
       reflectCalls.push(pages)
       return overrides.reflect?.(pages) ?? Effect.succeed(null)
     },
+    ...(evolveSelf === undefined
+      ? {}
+      : {
+          evolveSelf: (currentSelf: string | null, episodes: readonly Episode[], dayPages: readonly DayPage[]) => {
+            evolveSelfCalls.push({ currentSelf, episodes, dayPages })
+            return evolveSelf(currentSelf, episodes, dayPages)
+          },
+        }),
   }
 }

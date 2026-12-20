@@ -1,7 +1,15 @@
 import { describe, expect, test } from "bun:test"
 import { Effect } from "effect"
 import type { ToolContext, ToolResult } from "../../../src/vigil/body/computer/app"
-import { MAX_NOTE_CHARS, MAX_TOTAL_CHARS, makeNotesApp } from "../../../src/vigil/body/computer/apps/notes"
+import {
+  MAX_NOTE_CHARS,
+  MAX_NOTES,
+  MAX_TITLE_CHARS,
+  MAX_TOTAL_CHARS,
+  NOTES_PAGE_SIZE,
+  inMemoryNotes,
+  makeNotesApp,
+} from "../../../src/vigil/body/computer/apps/notes"
 
 const context: ToolContext = { at: { beat: 1, day: "2026-12-19", wall: "2026-12-19T12:00:00.000Z" } }
 
@@ -71,5 +79,107 @@ describe("notes: what I keep for later", () => {
     expect(help.content).toContain("notes.read")
     expect(help.content).toContain("notes.append")
     expect(help.content).toContain("notes.list")
+  })
+})
+
+describe("notes: bounded and listable", () => {
+  const write = (notes: ReturnType<typeof makeNotesApp>, title: string, text = "kept") =>
+    call(notes, "notes.write", { title, text })
+
+  test("a title past its length is refused whole, not cut down", async () => {
+    const notes = makeNotesApp()
+    const long = "t".repeat(1_000)
+    const result = await write(notes, long)
+
+    expect(result.isError).toBe(true)
+    expect(result.content).toContain(String(MAX_TITLE_CHARS))
+    expect((await call(notes, "notes.read", { title: long })).isError).toBe(true)
+    expect((await call(notes, "notes.list", {})).content).toBe("I keep no notes.")
+  })
+
+  test("a title exactly at the cap is kept", async () => {
+    const notes = makeNotesApp()
+    const title = "t".repeat(MAX_TITLE_CHARS)
+
+    expect((await write(notes, title)).isError).toBeUndefined()
+    expect((await call(notes, "notes.read", { title })).content).toContain("kept")
+  })
+
+  test("the note past the count is refused, while the ones I keep stay writable", async () => {
+    const notes = makeNotesApp()
+    for (let index = 0; index < MAX_NOTES; index += 1) {
+      expect((await write(notes, `n${index}`)).isError).toBeUndefined()
+    }
+
+    const oneTooMany = await write(notes, "one-too-many")
+    expect(oneTooMany.isError).toBe(true)
+    expect(oneTooMany.content).toContain(String(MAX_NOTES))
+    expect((await call(notes, "notes.read", { title: "one-too-many" })).isError).toBe(true)
+
+    expect((await call(notes, "notes.write", { title: "n0", text: "rewritten" })).isError).toBeUndefined()
+    expect((await call(notes, "notes.append", { title: "n1", text: " more" })).isError).toBeUndefined()
+    expect((await call(notes, "notes.read", { title: "n0" })).content).toContain("rewritten")
+  })
+
+  test("a title counts toward the volume of all notes", async () => {
+    const notes = makeNotesApp()
+    const title = (index: number) => `${index}`.padEnd(MAX_TITLE_CHARS, "t")
+    const body = "x".repeat(MAX_NOTE_CHARS)
+    // Bodies alone would fit, but every title is volume too.
+    const fits = Math.floor(MAX_TOTAL_CHARS / (MAX_NOTE_CHARS + MAX_TITLE_CHARS))
+    for (let index = 0; index < fits; index += 1) {
+      expect((await write(notes, title(index), body)).isError).toBeUndefined()
+    }
+    const result = await write(notes, title(fits), body)
+    expect(result.isError).toBe(true)
+    expect(result.content).toContain(String(MAX_TOTAL_CHARS))
+  })
+
+  test("listing 100 notes pages with a stable cursor", async () => {
+    const notes = makeNotesApp()
+    const titles = Array.from({ length: MAX_NOTES }, (_, index) => `note-${index}`)
+    for (const title of titles) await write(notes, title)
+
+    const first = await call(notes, "notes.list", {})
+    expect(first.isError).toBeUndefined()
+    expect(first.content).toContain(`- ${titles[0]} `)
+    expect(first.content).not.toContain(`- ${titles[NOTES_PAGE_SIZE]} `)
+
+    const seen: string[] = []
+    let cursor: string | undefined
+    let pages = 0
+    do {
+      const page = await call(notes, "notes.list", cursor === undefined ? {} : { cursor })
+      expect(page.isError).toBeUndefined()
+      pages += 1
+      for (const title of titles) if (page.content.includes(`- ${title} `)) seen.push(title)
+      cursor = page.content.match(/cursor: (.+)$/m)?.[1]
+    } while (cursor !== undefined)
+
+    expect(pages).toBe(Math.ceil(MAX_NOTES / NOTES_PAGE_SIZE))
+    expect(seen).toEqual(titles)
+  })
+
+  test("a cursor I no longer know is refused plainly", async () => {
+    const notes = makeNotesApp()
+    await write(notes, "a")
+
+    const result = await call(notes, "notes.list", { cursor: "missing" })
+    expect(result.isError).toBe(true)
+    expect(result.content).toContain("missing")
+  })
+
+  test("notes already kept still read past the caps", async () => {
+    const store = inMemoryNotes()
+    const oldTitle = "t".repeat(MAX_TITLE_CHARS + 50)
+    const oldText = "x".repeat(MAX_NOTE_CHARS - 1)
+    store.set(oldTitle, oldText)
+    for (let index = 0; index < MAX_NOTES + 5; index += 1) store.set(`old-${index}`, "kept")
+
+    const notes = makeNotesApp({ store })
+    expect((await call(notes, "notes.read", { title: oldTitle })).content).toBe(oldText)
+    expect((await call(notes, "notes.read", { title: `old-${MAX_NOTES + 4}` })).content).toBe("kept")
+    // An existing note is not refused a rewrite just because its title predates the cap.
+    expect((await call(notes, "notes.append", { title: oldTitle, text: "!" })).isError).toBeUndefined()
   })
 })

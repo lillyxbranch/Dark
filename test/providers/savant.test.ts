@@ -3,7 +3,7 @@ import { Deferred, Effect } from "effect"
 import type { ModelTurn, TickTool, TickTools, ToolSpec } from "../../src/vigil/mind/tick/ports"
 import { TickError } from "../../src/vigil/mind/tick/ports"
 import { makeTickTools } from "../../src/vigil/mind/tick/tools"
-import { makeSavant } from "../../src/providers/subq/savant"
+import { makeSavant, type ProviderLog } from "../../src/providers/subq/savant"
 
 /** One recorded call the fake fetch answered. */
 interface Recorded {
@@ -211,6 +211,84 @@ describe("savant: the tick's Chat Completions client", () => {
     expect(result?.content).toBe("echoed: hi")
   })
 
+  test("tool calls that never name an id get stable unique ids", async () => {
+    const made = await Effect.runPromise(makeTickTools({ maxToolCalls: 10, extras: [echo] }))
+    const unnamed = (text: string): unknown => ({
+      index: 0,
+      type: "function",
+      function: { name: "echo", arguments: JSON.stringify({ text }) },
+    })
+    const { fetch, calls } = fakeFetch(
+      sse([
+        delta({
+          tool_calls: [
+            { ...(unnamed("a") as object), index: 0 },
+            { ...(unnamed("b") as object), index: 1 },
+          ],
+        }),
+      ]),
+      sse([delta({ tool_calls: [unnamed("c")] })]),
+      answerAndRest("done"),
+    )
+    const model = makeSavant({ apiKey: "test-key", fetch })
+
+    await Effect.runPromise(model.turn({ context: "ctx", prompt: "wake", tools: made }))
+
+    // Two requests, three calls, none of which named itself: the ids are
+    // synthesized from the request and the index, so they never collide.
+    const third = calls[2]?.body.messages as readonly Record<string, unknown>[]
+    const assistants = third.filter((message) => message.role === "assistant") as {
+      tool_calls?: readonly { id: string }[]
+    }[]
+    const callIds = assistants.flatMap((message) => message.tool_calls?.map((call) => call.id) ?? [])
+    expect(callIds).toEqual(["call_0_0", "call_0_1", "call_1_0"])
+    // Every tool result answers a call the assistant actually made.
+    const resultIds = third
+      .filter((message) => message.role === "tool")
+      .map((message) => message.tool_call_id)
+    expect(resultIds).toEqual(callIds)
+  })
+
+  test("unreadable tool arguments come back as a tool error, never a raw input", async () => {
+    const seen: unknown[] = []
+    const probe: TickTool = {
+      spec: { name: "probe", description: "Record what it was given.", parameters: { type: "object" } },
+      execute: (call) => {
+        seen.push(call.input)
+        return Effect.succeed({ content: "ran" })
+      },
+    }
+    const made = await Effect.runPromise(makeTickTools({ maxToolCalls: 10, extras: [probe] }))
+    const { fetch, calls } = fakeFetch(
+      sse([
+        delta({
+          tool_calls: [
+            {
+              index: 0,
+              id: "call_probe",
+              type: "function",
+              function: { name: "probe", arguments: '{"text":' },
+            },
+          ],
+        }),
+      ]),
+      answerAndRest("Let me try that again."),
+    )
+    const model = makeSavant({ apiKey: "test-key", fetch })
+
+    const report = await Effect.runPromise(model.turn({ context: "ctx", prompt: "wake", tools: made }))
+
+    // The tool never ran on a half-parsed input.
+    expect(seen).toHaveLength(0)
+    const second = calls[1]?.body.messages as readonly Record<string, unknown>[]
+    const toolMessage = second.find((message) => message.role === "tool")
+    // The error answers the call it belongs to: the request stays well-formed.
+    expect(toolMessage?.tool_call_id).toBe("call_probe")
+    expect(String(toolMessage?.content)).toContain("arguments were unreadable")
+    // The model got the error and the turn went on.
+    expect(report.text).toBe("Let me try that again.")
+  })
+
   test("the configured output cap is sent with every tick request", async () => {
     const fake = fakeFetch(answerAndRest("hello"))
     const model = makeSavant({ apiKey: "test-key", fetch: fake.fetch, maxTokens: 32_000 })
@@ -414,6 +492,29 @@ describe("savant: the tick's Chat Completions client", () => {
     expect(report.usage).toEqual({ input: 7, output: 3, reasoning: 2 })
   })
 
+  test("a stream with a bad chunk logs one parse error and still completes", async () => {
+    const events: Parameters<ProviderLog["emit"]>[0][] = []
+    const text =
+      `data: ${JSON.stringify(delta({ content: "before " }))}\n\n` +
+      `data: {"choices": [not json\n\n` +
+      `data: ${JSON.stringify(delta({ content: "after" }))}\n\n` +
+      "data: [DONE]\n\n"
+    const model = makeSavant({
+      apiKey: "test-key",
+      fetch: fakeFetch(streamOf(text)).fetch,
+      log: { emit: (event) => events.push(event) },
+    })
+
+    const report = await Effect.runPromise(model.turn(await turn()))
+
+    // The bad chunk is skipped, the good ones around it are still read.
+    expect(report.text).toBe("before after")
+    const parseErrors = events.filter((event) => event.type === "provider.stream_parse_error")
+    expect(parseErrors).toHaveLength(1)
+    expect(parseErrors[0]?.data?.count).toBe(1)
+    expect(String(parseErrors[0]?.data?.message).length).toBeGreaterThan(0)
+  })
+
   test("a 429 waits what Retry-After says, a 5xx backs off, and the retry succeeds", async () => {
     const delays: number[] = []
     const { fetch, calls } = fakeFetch(
@@ -466,6 +567,9 @@ describe("savant: the tick's Chat Completions client", () => {
   test("a stream that ends before [DONE] is a failed turn", async () => {
     const model = makeSavant({
       apiKey: "test-key",
+      // No retry: a truncated stream is retried by the policy (see
+      // test/providers/subq-retry.test.ts); here the failure it ends in is the subject.
+      attempts: 0,
       fetch: fakeFetch(sse([delta({ content: "half an ans" })], { done: false })).fetch,
     })
     const input = await turn()

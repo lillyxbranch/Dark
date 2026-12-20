@@ -49,6 +49,47 @@ describe("breathing: the rhythm of the heartbeat", () => {
     expect(applyPace(start, "quiet").intervalMs).toBe(50_000)
   })
 
+  test("pace targets come from the configuration, not literals", () => {
+    const config = {
+      ...defaultBreathConfig,
+      paceMs: { eager: 6_000, steady: 30_000, quiet: 45_000 },
+    }
+    const start = firstBreath(TODAY, config)
+    expect(applyPace(start, "eager", config).intervalMs).toBe(6_000)
+    expect(applyPace(start, "steady", config).intervalMs).toBe(30_000)
+    expect(applyPace(start, "quiet", config).intervalMs).toBe(45_000)
+  })
+
+  test("a configured pace is clamped to the rhythm's range", () => {
+    const config = {
+      ...defaultBreathConfig,
+      floorMs: 6_000,
+      ceilingMs: 40_000,
+      paceMs: { eager: 1_000, steady: 20_000, quiet: 90_000 },
+    }
+    const start = firstBreath(TODAY, config)
+    expect(applyPace(start, "eager", config).intervalMs).toBe(6_000)
+    expect(applyPace(start, "steady", config).intervalMs).toBe(20_000)
+    expect(applyPace(start, "quiet", config).intervalMs).toBe(40_000)
+  })
+
+  test("an unreadable configured pace falls back to its default", () => {
+    const config = {
+      ...defaultBreathConfig,
+      paceMs: { eager: Number.NaN, steady: 0, quiet: -1 },
+    }
+    const start = firstBreath(TODAY, config)
+    expect(applyPace(start, "eager", config).intervalMs).toBe(8_000)
+    expect(applyPace(start, "steady", config).intervalMs).toBe(20_000)
+    expect(applyPace(start, "quiet", config).intervalMs).toBe(50_000)
+  })
+
+  test("the idle beat after a pace holds it, then growth resumes", () => {
+    const paced = applyPace(firstBreath(TODAY), "eager")
+    expect(idle(paced).intervalMs).toBe(8_000)
+    expect(idle(idle(paced)).intervalMs).toBe(12_000)
+  })
+
   test("input after a long idle snaps back to the floor", () => {
     let breath = firstBreath(TODAY)
     for (let beat = 0; beat < 20; beat++) breath = idle(breath)
@@ -165,6 +206,7 @@ describe("breathing: self-throttling", () => {
       "floorMs",
       "growth",
       "maxThrottle",
+      "paceMs",
     ])
     const farPast = spend(firstBreath(TODAY), 100 * defaultBreathConfig.dailyBudget)
     expect(energyOf(farPast)).toBe(0)

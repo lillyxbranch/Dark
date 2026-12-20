@@ -300,18 +300,49 @@ describe("subconscious: Snap failing is only a weaker judgment", () => {
     })
   })
 
-  test("judgeSelfDrift flags contradicted self-models above threshold", async () => {
-    const decide = scriptedDecide([{ type: "predicate", name: "drift", probability: 0.82 }])
+  test("judgeSelfDrift flags contradicted self-models above the raised bar", async () => {
+    const decide = scriptedDecide([{ type: "predicate", name: "drift", probability: 0.87 }])
     const verdict = await Effect.runPromise(
       Effect.gen(function* () {
         const subconscious = yield* makeSubconscious(decide)
         return yield* subconscious.judgeSelfDrift({
           selfModel: "I know that no apps answer on my computer.",
-          evidence: ["Opened calculator and computed 2 + 2 = 4."],
+          evidence: [{ day: "2026-12-19", text: "Opened calculator and computed 2 + 2 = 4." }],
         })
       }),
     )
-    expect(verdict).toEqual({ drifted: true, probability: 0.82, source: "snap" })
+    expect(verdict).toEqual({ drifted: true, probability: 0.87, source: "snap" })
+  })
+
+  test("one quirky window judged at 0.7 does not revise the self-model", async () => {
+    const decide = scriptedDecide([{ type: "predicate", name: "drift", probability: 0.7 }])
+    const verdict = await Effect.runPromise(
+      Effect.gen(function* () {
+        const subconscious = yield* makeSubconscious(decide)
+        return yield* subconscious.judgeSelfDrift({
+          selfModel: "I am a careful observer.",
+          evidence: [{ day: "2026-12-19", text: "I rushed one decision today." }],
+        })
+      }),
+    )
+    expect(verdict.drifted).toBe(false)
+  })
+
+  test("the same 0.7 judgment corroborated across days does revise", async () => {
+    const decide = scriptedDecide([{ type: "predicate", name: "drift", probability: 0.7 }])
+    const verdict = await Effect.runPromise(
+      Effect.gen(function* () {
+        const subconscious = yield* makeSubconscious(decide)
+        return yield* subconscious.judgeSelfDrift({
+          selfModel: "I am a careful observer.",
+          evidence: [
+            { day: "2026-12-18", text: "I rushed a decision." },
+            { day: "2026-12-19", text: "I rushed another decision." },
+          ],
+        })
+      }),
+    )
+    expect(verdict.drifted).toBe(true)
   })
 
   test("judgeLinks classifies candidate note pairs via Snap choice", async () => {

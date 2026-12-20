@@ -1,5 +1,5 @@
 import { describe, expect, test } from "bun:test"
-import { attend, driveRelevance, nextFocus, noveltyOf, rankGoals, urgencyOf } from "../../../src/vigil/mind/limbic/attention"
+import { attend, driveRelevance, nextFocus, noveltyOf, rankGoals, STAGNATION_BEATS, urgencyOf } from "../../../src/vigil/mind/limbic/attention"
 import type { Thread } from "../../../src/vigil/mind/memory/store/memory"
 import { DRIVE_NAMES, type DriveLevels } from "../../../src/vigil/mind/identity/card"
 import { NOW } from "../../support/fixtures"
@@ -112,6 +112,39 @@ describe("attention: what I attend to", () => {
       drives: drives({ curiosity: 1 }),
       at: NOW,
       carried,
+    })
+
+    expect(attention.focus?.id).toBe(carried.id)
+  })
+
+  test("a focus held for ten beats lets a livelier goal take attention, leaving the old goal open", () => {
+    const carried = thread("watch the door")
+    const alluring = thread("learn everything")
+
+    const attention = attend({
+      goals: [carried, alluring],
+      drives: drives({ curiosity: 1 }),
+      at: NOW,
+      carried,
+      focusStreak: 10,
+    })
+
+    expect(attention.focus?.id).toBe(alluring.id)
+    // Attention moved; the goal itself did not close and is still carried.
+    expect(attention.carried?.id).toBe(carried.id)
+    expect(attention.ranked.map((goal) => goal.thread.id)).toContain(carried.id)
+  })
+
+  test("before the threshold even a livelier goal does not displace the carried one", () => {
+    const carried = thread("watch the door")
+    const alluring = thread("learn everything")
+
+    const attention = attend({
+      goals: [carried, alluring],
+      drives: drives({ curiosity: 1 }),
+      at: NOW,
+      carried,
+      focusStreak: STAGNATION_BEATS,
     })
 
     expect(attention.focus?.id).toBe(carried.id)

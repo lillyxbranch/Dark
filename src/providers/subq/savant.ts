@@ -1,4 +1,4 @@
-import { Deferred, Effect, Result } from "effect"
+import { Clock, Deferred, Effect, Result, type Semaphore } from "effect"
 import type {
   Model,
   ModelTurn,
@@ -13,13 +13,16 @@ import { TickError as TickFailure } from "../../vigil/mind/tick/ports"
 import { asRecord, asText, parseJson } from "../../shared/read"
 import {
   CONNECT_TIMEOUT_MS,
+  limited,
   metadataOf,
   parseRetryAfter,
+  providerCall,
   SubqError,
   timeoutError,
   usageFrom,
   withDeadline,
   withRetry,
+  type ProviderCallObserver,
   type RequestMetadata,
   type RetryOptions,
 } from "./http"
@@ -92,6 +95,18 @@ export interface ResponseFormat {
   readonly schema: Record<string, unknown>
 }
 
+/**
+ * Where the client reports what happened inside a call: the harness's event
+ * log, structurally. A provider never imports the world that owns one.
+ */
+export interface ProviderLog {
+  readonly emit: (event: {
+    readonly type: string
+    readonly source: "world"
+    readonly data?: Readonly<Record<string, unknown>>
+  }) => void
+}
+
 export interface SavantOptions extends RetryOptions {
   /** Defaults to the environment's `SUBQ_API_KEY_ALT`. */
   readonly apiKey?: string
@@ -114,6 +129,15 @@ export interface SavantOptions extends RetryOptions {
   readonly metadata?: RequestMetadata
   /** How long an SSE stream may sit silent between chunks. Defaults to 30 s. */
   readonly streamIdleTimeoutMs?: number
+  /**
+   * The world's request limiter. Every SubQ client in the world shares it;
+   * omitted (a lone room or a test) means requests are not gated.
+   */
+  readonly limiter?: Semaphore.Semaphore
+  /** Where technical trouble inside a call is reported; silent when absent. */
+  readonly log?: ProviderLog
+  /** Where each attempt is reported: the room or world event log. */
+  readonly onProviderCall?: ProviderCallObserver
 }
 
 /** How long an SSE stream may sit silent between chunks before it is aborted. */
@@ -235,11 +259,17 @@ const replyFromMessage = (raw: unknown): Reply => {
 }
 
 /**
+ * The stable id a call that never named itself is given: its request and its
+ * index in that request's answer, so ids stay unique across a whole turn.
+ */
+const fallbackCallId = (request: number, index: number): string => `call_${request}_${index}`
+
+/**
  * Fold one streamed chunk into the reply. Tool calls arrive in fragments keyed
  * by index; reasoning arrives whole, as an encrypted string never to be
  * parsed; content arrives in pieces; the finish reason arrives last.
  */
-export const applyChunk = (reply: Reply, chunk: unknown): Reply => {
+export const applyChunk = (reply: Reply, chunk: unknown, request = 0): Reply => {
   const record = asRecord(chunk)
   const choices = record?.choices
   const choice = Array.isArray(choices) ? asRecord(choices[0]) : null
@@ -258,9 +288,18 @@ export const applyChunk = (reply: Reply, chunk: unknown): Reply => {
     if (part === null) continue
     const index = typeof part.index === "number" ? part.index : next.toolCalls.length
     // Fragments may name a later index first: keep the list dense, never holed.
-    while (next.toolCalls.length < index) next.toolCalls.push({ id: "", name: "", arguments: "" })
+    while (next.toolCalls.length < index) {
+      const hole = next.toolCalls.length
+      next.toolCalls.push({ id: fallbackCallId(request, hole), name: "", arguments: "" })
+    }
     const fn = asRecord(part.function)
-    const existing = next.toolCalls[index] ?? { id: "", name: "", arguments: "" }
+    // A call that never named itself still gets an id: a tool result must
+    // answer a call that exists, or the next request is malformed.
+    const existing = next.toolCalls[index] ?? {
+      id: fallbackCallId(request, index),
+      name: "",
+      arguments: "",
+    }
     next.toolCalls[index] = {
       id: asText(part.id) ?? existing.id,
       name: existing.name + (asText(fn?.name) ?? ""),
@@ -282,15 +321,23 @@ const streamTruncated = (): SubqError =>
     message: "The stream ended before [DONE]: the answer is incomplete.",
   })
 
+/** What one streamed request knows: its number in the turn, and where trouble is reported. */
+interface StreamContext {
+  readonly request: number
+  readonly log?: ProviderLog
+}
+
 /**
  * Read one SSE body to its `[DONE]`, folding every data event into the reply.
  * A stream that ends early is a failure, never a short answer; one that sits
- * silent between chunks is aborted at the idle deadline.
+ * silent between chunks is aborted at the idle deadline. A chunk that is not
+ * JSON is skipped and reported, never silently swallowed.
  */
 const readStream = (
   response: Response,
   reply: Reply,
   idleTimeoutMs: number,
+  context: StreamContext,
 ): Effect.Effect<Reply, SubqError> =>
   Effect.gen(function* () {
     if (response.body === null) return yield* Effect.fail(streamTruncated())
@@ -300,6 +347,7 @@ const readStream = (
     let folded = reply
     let done = false
     let received = false
+    let parseErrors = 0
 
     const handle = (line: string): void => {
       if (!line.startsWith("data:")) return
@@ -312,10 +360,16 @@ const readStream = (
       let chunk: unknown
       try {
         chunk = JSON.parse(data) as unknown
-      } catch {
+      } catch (cause) {
+        parseErrors += 1
+        context.log?.emit({
+          type: "provider.stream_parse_error",
+          source: "world",
+          data: { request: context.request, count: parseErrors, message: describe(cause) },
+        })
         return
       }
-      folded = applyChunk(folded, chunk)
+      folded = applyChunk(folded, chunk, context.request)
     }
 
     yield* Effect.gen(function* () {
@@ -370,13 +424,23 @@ const readJson = (response: Response): Effect.Effect<unknown, SubqError> =>
     }),
   )
 
-const parseArguments = (raw: string): unknown => {
+/** The tool result a call with unreadable arguments gets: the model can fix it and retry. */
+const UNREADABLE_ARGUMENTS = "the call's arguments were unreadable; try again"
+
+/** The arguments as JSON, or why they cannot be handed to a tool. */
+type ParsedArguments = { readonly ok: true; readonly value: unknown } | { readonly ok: false }
+
+/**
+ * Parse a call's arguments. An empty string is the API's way of saying "no
+ * arguments", which is `{}`; anything else that is not JSON is unreadable.
+ */
+const parseArguments = (raw: string): ParsedArguments => {
   const text = raw.trim()
-  if (text.length === 0) return {}
+  if (text.length === 0) return { ok: true, value: {} }
   try {
-    return JSON.parse(text) as unknown
+    return { ok: true, value: JSON.parse(text) as unknown }
   } catch {
-    return raw
+    return { ok: false }
   }
 }
 
@@ -385,8 +449,12 @@ const runTool = (
   call: { id: string; name: string; arguments: string },
 ): Effect.Effect<string, TickError> =>
   Effect.gen(function* () {
+    // Half-parsed arguments are never handed to a tool as a raw string: the
+    // model is told they were unreadable and may call again with better ones.
+    const parsed = parseArguments(call.arguments)
+    if (!parsed.ok) return UNREADABLE_ARGUMENTS
     const result = yield* tools
-      .execute({ id: call.id, name: call.name, input: parseArguments(call.arguments) })
+      .execute({ id: call.id, name: call.name, input: parsed.value })
       .pipe(Effect.result)
     if (Result.isSuccess(result)) {
       const outcome = result.success
@@ -491,41 +559,87 @@ export const makeSavant = (options: SavantOptions = {}): Savant => {
       readonly cacheKey?: string
     },
     totalTimeoutMs: number,
+    role: "turn" | "generate",
+    /** The request's number in the turn: names synthesized tool-call ids. */
+    request = 0,
   ): Effect.Effect<Reply, SubqError> =>
     withRetry(
-      Effect.gen(function* () {
-        const metadata = options.metadata === undefined ? {} : metadataOf(options.metadata())
-        const response = yield* post({
-          model,
-          messages,
-          ...(shape.stream ? { stream: true } : {}),
-          ...(shape.tools === undefined || shape.tools.length === 0
-            ? {}
-            : { tools: shape.tools, tool_choice: "auto" }),
-          ...(shape.effort === undefined ? {} : { reasoning_effort: shape.effort }),
-          ...(shape.maxTokens === undefined ? {} : { max_tokens: shape.maxTokens }),
-          ...(shape.responseFormat === undefined
-            ? {}
-            : {
-                response_format: {
-                  type: "json_schema",
-                  json_schema: {
-                    name: shape.responseFormat.name,
-                    strict: true,
-                    schema: shape.responseFormat.schema,
+      limited(
+        options.limiter,
+        Effect.gen(function* () {
+          const metadata = options.metadata === undefined ? {} : metadataOf(options.metadata())
+          const started = yield* Clock.currentTimeMillis
+          const response = yield* post({
+            model,
+            messages,
+            ...(shape.stream ? { stream: true } : {}),
+            ...(shape.tools === undefined || shape.tools.length === 0
+              ? {}
+              : { tools: shape.tools, tool_choice: "auto" }),
+            ...(shape.effort === undefined ? {} : { reasoning_effort: shape.effort }),
+            ...(shape.maxTokens === undefined ? {} : { max_tokens: shape.maxTokens }),
+            ...(shape.responseFormat === undefined
+              ? {}
+              : {
+                  response_format: {
+                    type: "json_schema",
+                    json_schema: {
+                      name: shape.responseFormat.name,
+                      strict: true,
+                      schema: shape.responseFormat.schema,
+                    },
                   },
-                },
-              }),
-          ...(shape.cacheKey === undefined ? {} : { prompt_cache_key: shape.cacheKey }),
-          ...(Object.keys(metadata).length === 0 ? {} : { metadata }),
-        })
-        const streaming = (response.headers.get("content-type") ?? "").includes("text/event-stream")
-        if (streaming) return yield* readStream(response, emptyReply(), idleTimeoutMs)
-        const raw = yield* readJson(response)
-        return replyFromMessage(raw)
-      }),
+                }),
+            ...(shape.cacheKey === undefined ? {} : { prompt_cache_key: shape.cacheKey }),
+            ...(Object.keys(metadata).length === 0 ? {} : { metadata }),
+          })
+          // Headers are the response's first bytes: the wait for them is TTFB.
+          const ttfbMs = (yield* Clock.currentTimeMillis) - started
+          const streaming = (response.headers.get("content-type") ?? "").includes("text/event-stream")
+          if (streaming) {
+            const reply = yield* readStream(response, emptyReply(), idleTimeoutMs, { request, log: options.log })
+            return { reply, status: response.status, ttfbMs }
+          }
+          const raw = yield* readJson(response)
+          return { reply: replyFromMessage(raw), status: response.status, ttfbMs }
+        }),
+      ),
       options,
+      (attempt) => {
+        const observe = options.onProviderCall
+        if (observe === undefined) return
+        if (Result.isSuccess(attempt.outcome)) {
+          const { reply, status, ttfbMs } = attempt.outcome.success
+          observe(
+            providerCall({
+              model,
+              role,
+              attempt: attempt.attempt,
+              status,
+              code: "ok",
+              ttfbMs,
+              totalMs: attempt.totalMs,
+              ...(reply.usage === undefined ? {} : { usage: reply.usage }),
+            }),
+          )
+          return
+        }
+        const error = attempt.outcome.failure
+        // A failed attempt has no finished first byte: report how long it waited.
+        observe(
+          providerCall({
+            model,
+            role,
+            attempt: attempt.attempt,
+            status: error.status,
+            code: error.code,
+            ttfbMs: attempt.totalMs,
+            totalMs: attempt.totalMs,
+          }),
+        )
+      },
     ).pipe(
+      Effect.map((finished) => finished.reply),
       Effect.timeout(totalTimeoutMs),
       Effect.catchTag("TimeoutError", () =>
         Effect.fail(timeoutError("The SubQ call ran past its total deadline.", false)),
@@ -562,6 +676,8 @@ export const makeSavant = (options: SavantOptions = {}): Savant => {
               ...(input.reasoningEffort === undefined ? {} : { effort: input.reasoningEffort }),
             },
             TURN_TIMEOUT_MS,
+            "turn",
+            request,
           ),
         )
 
@@ -682,6 +798,7 @@ export const makeSavant = (options: SavantOptions = {}): Savant => {
           ...(options.maxTokens === undefined ? {} : { maxTokens: options.maxTokens }),
         },
         GENERATE_TIMEOUT_MS,
+        "generate",
       )
       return reply.content ?? ""
     })
