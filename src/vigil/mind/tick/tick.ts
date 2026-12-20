@@ -21,11 +21,19 @@ import {
   MAX_RECALLS,
   STAGNATION_BEATS,
   assembleWorkingMemory,
+  loudestDrive,
   renderStableContext,
   renderVolatileMoment,
   type SectionPart,
   type WorkingSection,
 } from "./working-memory"
+
+/**
+ * How many memories one tick recalls before Snap reranks them: room for every
+ * cue to appear when the pool is shared, while Snap judges only what a moment
+ * could hold.
+ */
+const RECALL_CANDIDATES = 20
 
 export interface TickLimits {
   /** External tool calls one turn may make. */
@@ -224,17 +232,16 @@ export const runTick = (
     const felt = withBudget(drift(remembered, elapsed), input.energy)
 
     const inboxLines = (input.inbox ?? []).map(perceptionText)
-    const candidateQuery = [
+    // Everything this tick is looking for, recalled together once: what woke
+    // me, the cues I was given, the focus I carry, and - on a quiet beat -
+    // whatever free-associates from the loudest need.
+    const cues = [
       ...inboxLines,
       ...(input.cues ?? []),
       ...(input.focus ? [`${input.focus.title} ${input.focus.summary}`.trim()] : []),
+      ...(inboxLines.length === 0 ? [loudestDrive(felt)] : []),
     ]
-      .filter((s) => s.length > 0)
-      .join(" ")
-    const recallCandidates =
-      candidateQuery.length > 0 && ports.subconscious?.judgeTick !== undefined
-        ? ports.memory.recall(candidateQuery, 20)
-        : []
+    const recalled = ports.memory.recall(cues, RECALL_CANDIDATES)
 
     const carriedGoal =
       input.focus === undefined || input.focus === null
@@ -251,9 +258,9 @@ export const runTick = (
                   ? null
                   : { id: carriedGoal.id, title: carriedGoal.title, summary: carriedGoal.summary },
               threads: goals.map((goal) => ({ id: goal.id, title: goal.title, summary: goal.summary })),
-              ...(recallCandidates.length === 0
+              ...(recalled.length === 0
                 ? {}
-                : { recalls: recallCandidates.map((hit) => ({ id: hit.id, text: hit.text })) }),
+                : { recalls: recalled.map((hit) => ({ id: hit.id, text: hit.text })) }),
               ...(input.attempt === undefined ? {} : { attempt: input.attempt }),
             })
             .pipe(Effect.catchCause(() => Effect.succeed(undefined)))
@@ -301,22 +308,26 @@ export const runTick = (
       memory: ports.memory,
       selfModel: self?.current() ?? null,
       inbox: input.inbox ?? [],
-      cues: input.cues ?? [],
+      recalls: recalled,
       computer: ports.world.computer,
       attention,
       ...(input.focusStreak === undefined ? {} : { focusStreak: input.focusStreak }),
       ...(sections.length === 0 ? {} : { sections }),
     })
     const recallScores = tickJudgment?.recallScores
-    const working =
-      recallScores !== undefined && recallCandidates.length > 0
-        ? {
-            ...assembledWorking,
-            recalls: [...recallCandidates]
-              .sort((a, b) => (recallScores[b.id] ?? 0) - (recallScores[a.id] ?? 0) || b.score - a.score)
-              .slice(0, MAX_RECALLS),
-          }
-        : assembledWorking
+    // Snap reweights what retrieval found, multiplicatively: a confident score
+    // scales a memory from half to whole, and an abstention keeps half - never
+    // zero - so a strong memory Snap passed on can still outrank a weak one it
+    // liked. With nothing scored, the pool's fair order stands.
+    const fusedRecalls =
+      recallScores === undefined || !recalled.some((hit) => recallScores[hit.id] !== undefined)
+        ? null
+        : [...recalled]
+            .map((hit) => ({ hit, score: hit.score * (0.5 + 0.5 * (recallScores[hit.id] ?? 0)) }))
+            .sort((a, b) => b.score - a.score || b.hit.score - a.hit.score || a.hit.id.localeCompare(b.hit.id))
+            .slice(0, MAX_RECALLS)
+            .map(({ hit }) => hit)
+    const working = fusedRecalls === null ? assembledWorking : { ...assembledWorking, recalls: fusedRecalls }
 
     // Pure external tool surface: only the room's computer (and delivered parts).
     const tools = yield* makeTickTools({

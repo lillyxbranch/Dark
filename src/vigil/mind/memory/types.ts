@@ -259,7 +259,12 @@ export interface Memory {
   readonly openThread: (input: ThreadInput) => Thread
   readonly updateThread: (id: MemoryId, patch: ThreadPatch) => Thread | null
   readonly rememberAbout: (entity: string) => EntityMemory
-  readonly recall: (query: string, k: number) => readonly RecallHit[]
+  /**
+   * The k memories most worth waking to, for one query or many cues at once.
+   * Many cues are searched separately and shared fairly, so no one cue fills
+   * every slot; a memory found by two cues is returned once.
+   */
+  readonly recall: (query: string | readonly string[], k: number) => readonly RecallHit[]
   readonly openLoops: () => readonly Thread[]
   readonly dayPage: (day: string) => DayPage | null
   readonly writeDayPage: (input: DayPageInput) => DayPage

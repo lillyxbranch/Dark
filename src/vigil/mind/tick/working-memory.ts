@@ -75,13 +75,16 @@ export interface AssembleInput {
   readonly moment: Moment
   readonly memory: Pick<
     MemoryPort,
-    "openLoops" | "dayPage" | "recall" | "contradictions" | "recentEpisodes" | "rememberAbout"
+    "openLoops" | "dayPage" | "contradictions" | "recentEpisodes" | "rememberAbout"
   >
   /** The current self-model version, pinned ahead of everything else. */
   readonly selfModel?: SelfVersion | null
   readonly inbox?: readonly Perception[]
-  /** What to search memory with; inbox text is cued automatically. */
-  readonly cues?: readonly string[]
+  /**
+   * What this tick already recalled, shared across every cue. Assembly never
+   * searches memory itself: the tick recalls once and hands the pool over.
+   */
+  readonly recalls?: readonly RecallHit[]
   /** The room's computer, if it has one. */
   readonly computer?: Computer
   /** Attached prompt-section parts, rendered after the day's page. */
@@ -111,28 +114,12 @@ const summarizeEmotionalArc = (episodes: readonly Episode[]): string | null => {
 
 /**
  * Gather one tick's working memory. Open loops are the freshest threads, the
- * day page is today's, and recalls are the union of every cue's hits - a memory
- * found by two cues appears once. On quiet beats (empty inbox), the mind
- * free-associates from its current focus and loudest drive.
+ * day page is today's, and recalls are the pool the tick already shared across
+ * every cue - a memory found by two cues appears once.
  */
 export const assembleWorkingMemory = (input: AssembleInput): WorkingMemory => {
   const inbox = input.inbox ?? []
   const inboxText = inbox.map(perceptionText)
-  const explicitCues = [...inboxText, ...(input.cues ?? [])]
-  const idleCues: string[] = []
-  if (inbox.length === 0) {
-    if (input.attention?.focus) {
-      const focusText = `${input.attention.focus.title} ${input.attention.focus.summary}`.trim()
-      if (focusText.length > 0) idleCues.push(focusText)
-    }
-    idleCues.push(loudestDrive(input.drives))
-  }
-  const recalled = new Map<string, RecallHit>()
-  for (const cue of [...explicitCues, ...idleCues]) {
-    for (const hit of input.memory.recall(cue, MAX_RECALLS)) {
-      if (!recalled.has(hit.id)) recalled.set(hit.id, hit)
-    }
-  }
   const sections = [...(input.sections ?? [])]
     .sort((a, b) => a.order - b.order || a.key.localeCompare(b.key))
     .map((section) => section.render({ moment: input.moment, drives: input.drives, inbox: inboxText }).trim())
@@ -145,7 +132,7 @@ export const assembleWorkingMemory = (input: AssembleInput): WorkingMemory => {
     moment: input.moment,
     threads: input.memory.openLoops().slice(0, MAX_THREADS),
     dayPage: input.memory.dayPage(input.moment.day),
-    recalls: [...recalled.values()].slice(0, MAX_RECALLS),
+    recalls: (input.recalls ?? []).slice(0, MAX_RECALLS),
     inbox: inbox.slice(0, MAX_INBOX),
     sections,
     attention: input.attention ?? null,
@@ -170,7 +157,7 @@ const driveLine = (drives: DriveLevels): string =>
   DRIVE_NAMES.map((name) => `${name} feels ${feelDrive(drives[name])}`).join("; ") + "."
 
 /** The need that is loudest right now; ties go to the first drive named. */
-const loudestDrive = (drives: DriveLevels): DriveName =>
+export const loudestDrive = (drives: DriveLevels): DriveName =>
   DRIVE_NAMES.reduce((loudest, name) => (drives[name] > drives[loudest] ? name : loudest), DRIVE_NAMES[0])
 
 /** The attending lines: what cut in, and what holds me now. */

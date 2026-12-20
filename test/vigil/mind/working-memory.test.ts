@@ -20,15 +20,37 @@ const moment = atMoment()
 const assemble = (
   memory: Memory,
   overrides: { inbox?: (string | { readonly source: string; readonly text: string })[]; cues?: string[] } = {},
-): WorkingMemory =>
-  assembleWorkingMemory({
+): WorkingMemory => {
+  const inbox = (overrides.inbox ?? []).map((entry) =>
+    typeof entry === "string" ? { source: "operator", text: entry } : entry,
+  )
+  return assembleWorkingMemory({
     identity: identityCard,
     drives: initialDrives,
     moment,
-    inbox: (overrides.inbox ?? []).map((entry) => (typeof entry === "string" ? { source: "operator", text: entry } : entry)),
-    cues: overrides.cues ?? [],
+    inbox,
     memory,
+    recalls: memory.recall([...inbox.map((entry) => entry.text), ...(overrides.cues ?? [])], 20),
   })
+}
+
+test("carries the recalls it is handed and never reaches into memory itself", () => {
+  const guarded = {
+    ...testMemory(),
+    recall: () => {
+      throw new Error("assembly must not recall")
+    },
+  }
+  const working = assembleWorkingMemory({
+    identity: identityCard,
+    drives: initialDrives,
+    moment,
+    memory: guarded,
+    recalls: [{ id: "episode:1", type: "episode", text: "the lamp flickered", score: 0.5 }],
+  })
+
+  expect(working.recalls.map((hit) => hit.text)).toEqual(["the lamp flickered"])
+})
 
 describe("working memory: what I wake up already perceiving", () => {
   test("carries the moment, how I feel, open loops, today's page, recalls and what is in front of me", () => {
@@ -170,22 +192,6 @@ describe("working memory: what I attend to", () => {
     expect(text).toContain("## What I am attending to\nNothing yet.")
   })
 
-  test("quiet beats free-associate from focus and loudest drive", () => {
-    const memory = testMemory()
-    memory.writeEpisode({ summary: "A quiet spark of curiosity in the room." })
-    const text = renderWorkingMemory(
-      assembleWorkingMemory({
-        identity: identityCard,
-        drives: { ...initialDrives, curiosity: 0.9, energy: 0.2 },
-        moment,
-        memory,
-      }),
-    )
-
-    expect(text).toContain("## What comes to mind")
-    expect(text).toContain("A quiet spark of curiosity in the room.")
-  })
-
   test("active contradictions render in ## Tensions and clear when superseded", () => {
     const memory = testMemory()
     const a = memory.writeNote({ kind: "fact", subject: "lamp", text: "The lamp is bright." })
@@ -293,7 +299,7 @@ describe("working memory: what I attend to", () => {
       moment,
       memory,
       inbox: [{ source: "operator", text: "a message arrived" }],
-      cues: ["lamp"],
+      recalls: memory.recall(["lamp"], 20),
       computer: makeComputer({ apps: [] }),
       sections: [{ key: "mood", order: 1, render: () => "## Mood\nCalm." }],
     })
