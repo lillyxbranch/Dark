@@ -10,8 +10,9 @@ import {
   stabilityDays,
   wallAgeInDays,
 } from "./ranking"
-import { type EpisodeRow, type NoteRow, toFtsQuery } from "../store/rows"
+import { type EpisodeRow, type NoteRow, toFtsFallbackQuery, toFtsQuery } from "../store/rows"
 import type { FadingMemory, MemoryId, RecallHit } from "../types"
+import { STOPWORDS, wordsOf } from "../../../../shared/text"
 
 /** How many rows each retrieval method contributes before reranking. */
 const CANDIDATE_LIMIT = 50
@@ -64,9 +65,16 @@ export const makeRecallStore = (deps: RecallStoreDeps) => {
       candidates.set(id, { ...(prior ?? make()), id, fused })
     }
 
+    const words = wordsOf(query)
+    // A query with no non-stopword says nothing about what to look for:
+    // neither keywords nor a vector of it should surface memories. Short
+    // words are different - useless to FTS, still meaningful to a dense
+    // embedder - so they only drop out of the keyword path.
+    if (!words.some((word) => !STOPWORDS.has(word))) return []
     const match = toFtsQuery(query)
-    if (match !== null) {
-      const episodeHits = searchEpisodes.all(match, CANDIDATE_LIMIT) as EpisodeRow[]
+    const addKeywordMatches = (expression: string): number => {
+      let found = 0
+      const episodeHits = searchEpisodes.all(expression, CANDIDATE_LIMIT) as EpisodeRow[]
       episodeHits.forEach((row, index) =>
         add(`episode:${row.id}`, index + 1, () => ({
           type: "episode",
@@ -77,8 +85,9 @@ export const makeRecallStore = (deps: RecallStoreDeps) => {
           accessCount: row.access_count,
         })),
       )
+      found += episodeHits.length
 
-      const noteHits = searchNotes.all(match, CANDIDATE_LIMIT) as NoteRow[]
+      const noteHits = searchNotes.all(expression, CANDIDATE_LIMIT) as NoteRow[]
       noteHits.forEach((row, index) =>
         add(`note:${row.id}`, index + 1, () => ({
           type: "note",
@@ -89,6 +98,15 @@ export const makeRecallStore = (deps: RecallStoreDeps) => {
           accessCount: row.access_count,
         })),
       )
+      found += noteHits.length
+      return found
+    }
+
+    // Precision first: every term. Only when nothing has all of them do we
+    // widen to any term, so a loose query never outranks an exact one.
+    if (match !== null && addKeywordMatches(match) === 0) {
+      const fallback = toFtsFallbackQuery(query)
+      if (fallback !== null && fallback !== match) addKeywordMatches(fallback)
     }
 
     // Vector easiness: no ANN index in v0.1, so rank every embedded memory.
@@ -99,10 +117,14 @@ export const makeRecallStore = (deps: RecallStoreDeps) => {
         describe: (row: Row) => { readonly id: MemoryId; readonly make: () => Omit<Candidate, "id" | "fused"> },
       ): void => {
         rows
-          .map((row) => ({
-            ...describe(row),
-            similarity: cosineSimilarity(queryEmbedding, decodeEmbedding(row.embedding as Uint8Array)),
-          }))
+          .map((row) => {
+            const stored = decodeEmbedding(row.embedding as Uint8Array)
+            // Vectors from another embedder live in a different space: a
+            // changed backend must not be compared by matching prefix.
+            const similarity =
+              stored.length === queryEmbedding.length ? cosineSimilarity(queryEmbedding, stored) : 0
+            return { ...describe(row), similarity }
+          })
           .filter((entry) => entry.similarity > 0)
           .sort((a, b) => b.similarity - a.similarity || a.id.localeCompare(b.id))
           .slice(0, CANDIDATE_LIMIT)

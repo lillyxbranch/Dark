@@ -6,6 +6,8 @@
  * ranking, which is what these helpers support.
  */
 
+import { STOPWORDS, wordsOf } from "../../../../shared/text"
+
 /** Pack a vector into a BLOB for storage. */
 export const encodeEmbedding = (vector: readonly number[]): Uint8Array =>
   new Uint8Array(new Float32Array(vector).buffer)
@@ -36,9 +38,9 @@ export const cosineSimilarity = (a: ArrayLike<number>, b: ArrayLike<number>): nu
 /** How many dimensions the local embedder produces. */
 export const LOCAL_EMBEDDING_DIMENSIONS = 256
 
-/** The words of a text, lowercase: what its n-grams are built from. */
-const embeddingWords = (text: string): readonly string[] =>
-  text.toLowerCase().match(/[\p{L}\p{N}_]+/gu) ?? []
+/** The meaningful words of a text, lowercase: what its n-grams are built from. */
+export const embeddingWords = (text: string): readonly string[] =>
+  wordsOf(text).filter((word) => !STOPWORDS.has(word))
 
 /** The n-grams a text contributes: each word, and each adjacent pair. */
 const nGrams = (text: string): readonly string[] => {
@@ -84,8 +86,9 @@ export const localEmbedding = (text: string, dimensions = LOCAL_EMBEDDING_DIMENS
 }
 
 /**
- * Default pluggable embedder descriptor using the local FNV-1a n-gram hasher.
- * Swap this out via `MemoryOptions.embedder` when semantic embeddings are wired in.
+ * Default pluggable embedder using the local FNV-1a n-gram hasher. This is the
+ * no-model fallback: when a local ONNX model is shipped, room boot injects the
+ * dense embedder through `MemoryOptions.embedder` instead.
  */
 export const localEmbedder = {
   id: `local-fnv1a-${LOCAL_EMBEDDING_DIMENSIONS}`,

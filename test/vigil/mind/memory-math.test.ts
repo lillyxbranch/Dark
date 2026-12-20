@@ -2,6 +2,7 @@ import { describe, expect, test } from "bun:test"
 import {
   cosineSimilarity,
   decodeEmbedding,
+  embeddingWords,
   encodeEmbedding,
   LOCAL_EMBEDDING_DIMENSIONS,
   localEmbedding,
@@ -91,5 +92,12 @@ describe("memory embeddings", () => {
     expect(empty.every((value) => value === 0)).toBe(true)
     expect(localEmbedding("anything at all", 8)).toHaveLength(8)
     expect(localEmbedding("anything at all", 0)).toEqual([])
+  })
+
+  test("the n-gram embedder hashes only meaningful words", () => {
+    expect(embeddingWords("The lamp is in the corner")).toEqual(["lamp", "corner"])
+    expect(localEmbedding("the lamp hums")).toEqual(localEmbedding("lamp hums"))
+    // Nothing but stopwords leaves no direction at all.
+    expect(localEmbedding("the of and").every((value) => value === 0)).toBe(true)
   })
 })

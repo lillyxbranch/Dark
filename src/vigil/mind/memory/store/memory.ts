@@ -8,6 +8,7 @@ import {
   parseMemoryId,
   toDayPage,
   toEpisode,
+  toFtsFallbackQuery,
   toFtsQuery,
   toNote,
   toThread,
@@ -18,7 +19,7 @@ import { clamp } from "../../../../shared/text"
 import type { Memory, MemoryOptions } from "../types"
 
 export * from "../types"
-export { parseMemoryId, toFtsQuery }
+export { parseMemoryId, toFtsFallbackQuery, toFtsQuery }
 
 export const makeMemory = (options: MemoryOptions = {}): Memory => {
   const db = openMemoryDatabase(options.filename ?? ":memory:")

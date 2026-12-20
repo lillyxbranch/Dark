@@ -1,10 +1,12 @@
 import { Effect } from "effect"
 import type { App, ToolContext } from "../../src/vigil/body/computer/app"
 import { makeComputer, type Computer, type ComputerError } from "../../src/vigil/body/computer/computer"
+import type { Embedder } from "../../src/vigil/mind/memory/types"
 import type { Inbox } from "../../src/vigil/mind/perception/inbox"
 import { momentAt, type Moment, type MomentInput } from "../../src/vigil/mind/rhythm/moment"
 import type { Model, TickPorts, TurnFiling } from "../../src/vigil/mind/tick/ports"
 import { makeMemory, type Memory, type MemoryOptions } from "../../src/vigil/mind/memory/store/memory"
+import { wordsOf } from "../../src/shared/text"
 import { fixedClock, fixedWorld } from "./ports"
 
 /** The moment most tests live at: one fixed noon, so nothing depends on the wall clock. */
@@ -18,6 +20,26 @@ export const atMoment = (overrides: Partial<MomentInput> = {}): Moment =>
 
 /** A mind on the fixed clock, with any option overridden. */
 export const testMemory = (options: MemoryOptions = {}): Memory => makeMemory({ now: () => NOW, ...options })
+
+/**
+ * A deterministic toy embedder for the semantic path: one axis per concept,
+ * and synonyms share an axis, so "alone" lands on "lonely" with no shared
+ * word. No model, no network, the same text always the same vector.
+ */
+const SEMANTIC_AXES: readonly (readonly string[])[] = [
+  ["alone", "lonely", "solitude", "isolated"],
+  ["volcano", "erupt", "lava", "mountain"],
+  ["cat", "feline", "nap", "keyboard"],
+]
+
+export const semanticFixtureEmbedder: Embedder = {
+  id: "fixture-semantic",
+  dimensions: SEMANTIC_AXES.length,
+  embed: (text) => {
+    const words = new Set(wordsOf(text))
+    return SEMANTIC_AXES.map((axis) => axis.filter((word) => words.has(word)).length)
+  },
+}
 
 /** Tick ports over fakes: the fixture moment, the fixed clock, a fresh mind. */
 export const tickPorts = (model: Model, overrides: Partial<TickPorts> = {}): TickPorts => ({

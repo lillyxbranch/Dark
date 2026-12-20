@@ -1,4 +1,4 @@
-import { wordsOf } from "../../../../shared/text"
+import { termsOf } from "../../../../shared/text"
 import type {
   DayPage,
   Episode,
@@ -172,11 +172,30 @@ export const toPartState = (row: PartRow): PartState => ({
   activatedAt: row.activated_at,
 })
 
-/** Turn free text into a safe FTS5 MATCH expression (any term may match). */
+/**
+ * The meaningful, distinct terms of a query: stopwords and very short words
+ * say nothing about what a text is about, and repeats add nothing either.
+ */
+const ftsTerms = (query: string): readonly string[] => [...new Set(termsOf(query))]
+
+const matchAll = (terms: readonly string[]): string => terms.map((term) => `"${term}"`).join(" AND ")
+
+const matchAny = (terms: readonly string[]): string => terms.map((term) => `"${term}"`).join(" OR ")
+
+/**
+ * Turn free text into a safe FTS5 MATCH expression that requires every
+ * meaningful term. Precision first: the caller can fall back to
+ * `toFtsFallbackQuery` when this finds nothing.
+ */
 export const toFtsQuery = (query: string): string | null => {
-  const terms = wordsOf(query)
-  if (terms.length === 0) return null
-  return terms.map((term) => `"${term}"`).join(" OR ")
+  const terms = ftsTerms(query)
+  return terms.length === 0 ? null : matchAll(terms)
+}
+
+/** The same query widened: any meaningful term may match. */
+export const toFtsFallbackQuery = (query: string): string | null => {
+  const terms = ftsTerms(query)
+  return terms.length === 0 ? null : matchAny(terms)
 }
 
 export interface ParsedMemoryId {
