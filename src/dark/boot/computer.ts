@@ -25,7 +25,7 @@ import { defaultLimitRules, makeLimits, storedLimitCounters, type Limits } from 
 import type { PartsBody } from "../../vigil/body/parts/loader"
 import type { EventLog } from "../logging/event-log"
 import type { Memory } from "../../vigil/mind/memory/store/memory"
-import { makeLoopbackBus, type LoopbackBus } from "../services/chat/bus"
+import { makeChatHub, type Bus, type ChatHub } from "../services/chat/bus"
 import { makeOrderStatusFeed, watchOrderStatus, type OrderStatusFeed } from "../services/orders/watcher"
 
 /**
@@ -39,7 +39,7 @@ import { makeOrderStatusFeed, watchOrderStatus, type OrderStatusFeed } from "../
 
 export interface RoomComputer {
   readonly computer: Computer
-  readonly bus: LoopbackBus
+  readonly bus: Bus
   readonly chatLog: ChatLog
   readonly notes: NotesStore
   readonly amazonWorld: AmazonWorld
@@ -54,9 +54,9 @@ export interface AssembleComputerOptions {
   readonly worldDir: string
   /** The body parts are attached to; the Amazon app reads and wears them. */
   readonly parts: PartsBody
-  /** Optional shared world chat bus (used when Dark boots multiple rooms together). */
-  readonly bus?: LoopbackBus
-  /** Sender identity used on the chat bus; defaults to `"Vigil"`. */
+  /** Optional shared world chat hub (used when Dark boots multiple rooms together). */
+  readonly hub?: ChatHub
+  /** Identity this room joins the chat under; defaults to `"Vigil"`. */
   readonly chatName?: string
 }
 
@@ -67,7 +67,17 @@ export const assembleComputer = (
     // Counters are the room's physics and live in its database: a restart
     // must not refund today's orders or cooldowns.
     const limits = makeLimits(defaultLimitRules, storedLimitCounters(options.memory))
-    const bus = options.bus ?? (yield* makeLoopbackBus())
+    const hub =
+      options.hub ??
+      (yield* makeChatHub({
+        onDrop: ({ to, message }) =>
+          options.log.emit({
+            type: "chat.drop",
+            source: "world",
+            data: { to, from: message.from, text: message.text },
+          }),
+      }))
+    const bus = yield* hub.join(options.chatName ?? "Vigil")
     const chatLog = storedChatLog(options.memory)
     const notes = storedNotes(options.memory)
     const roomDir = join(options.worldDir, "rooms", options.roomId)
