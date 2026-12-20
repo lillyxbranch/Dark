@@ -381,6 +381,10 @@ export const makeMemory = (options: MemoryOptions = {}): Memory => {
 
     ...stateStore,
 
+    // One durable step around any group of writes; bun:sqlite nests inner
+    // groups as savepoints, so a commit may call advanceLife inside it.
+    transaction: <A>(body: () => A): A => db.transaction(body)(),
+
     close: () => db.close(),
   }
 }

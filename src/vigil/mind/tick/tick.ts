@@ -1,5 +1,5 @@
 import { Deferred, Duration, Effect } from "effect"
-import type { Episode, Note, Thread } from "../memory/store/memory"
+import type { Episode, EpisodeInput, Note, NoteInput, Thread } from "../memory/store/memory"
 import { identityCard, type DriveLevels, type IdentityCard } from "../identity/card"
 import { attend, nextFocus, sharedWords } from "../limbic/attention"
 import type { BreathPace } from "../rhythm/breathing"
@@ -14,7 +14,15 @@ import {
   type TickActions,
 } from "../limbic/drives"
 import { heuristicFiling } from "./filing"
-import { TickError, type ReasoningEffort, type TickPorts, type TokenUsage, type TurnFiling } from "./ports"
+import {
+  TickError,
+  type CommitMemoryPort,
+  type ReasoningEffort,
+  type TickCommit,
+  type TickPorts,
+  type TokenUsage,
+  type TurnFiling,
+} from "./ports"
 import { perceptionText, type Perception } from "../perception/senses"
 import { LINGER_NOTE_SUBJECT, makeTickTools } from "./tools"
 import {
@@ -82,17 +90,14 @@ export interface TickInput {
   readonly attempt?: number
 }
 
-/** What one tick leaves behind: its autonomic filing, at most one episode, and how I feel now. */
+/** What one tick leaves behind: its autonomic filing, the commit it computed, and how I feel now. */
 export interface TickOutcome {
   readonly filing: TurnFiling
-  readonly episode: Episode | null
-  readonly note: Note | null
-  readonly thread: Thread | null
+  /** Everything this tick leaves in the mind; the beat that lives it applies it in one step. */
+  readonly commit: TickCommit
   /** The open loop carried into the next tick. */
   readonly focus: Thread | null
   readonly toolCalls: number
-  /** The drive levels after this tick's living, already persisted. */
-  readonly drives: DriveLevels
   /** What the turn spent in tokens, when the model could measure it. */
   readonly usage?: TokenUsage
   /** The Savant reasoning effort chosen for this tick. */
@@ -139,17 +144,19 @@ const findOpenLoop = (open: readonly Thread[], key: string): Thread | undefined 
 /**
  * Bind autonomic focus to an existing open loop (exact id/title, Snap choice
  * match, or strong word overlap). Never silently spawns duplicate threads.
+ *
+ * Pure: it only chooses among the loops it is handed, so it may run before the
+ * commit - including the Snap match, which must never sit inside a transaction.
  */
 const resolveFocus = (
-  memory: TickPorts["memory"],
+  open: readonly Thread[],
   subconscious: TickPorts["subconscious"],
   focus: string,
 ): Effect.Effect<Thread | null> =>
   Effect.gen(function* () {
-    const open = memory.openLoops()
     if (open.length === 0) return null
     const exact = findOpenLoop(open, focus)
-    if (exact !== undefined) return (memory.touch(exact.id) as Thread | null) ?? exact
+    if (exact !== undefined) return exact
 
     if (subconscious?.matchFocus !== undefined) {
       const matchedId = yield* subconscious
@@ -160,7 +167,7 @@ const resolveFocus = (
         .pipe(Effect.catchCause(() => Effect.succeed(null)))
       if (matchedId !== null) {
         const matched = open.find((thread) => thread.id === matchedId)
-        if (matched !== undefined) return (memory.touch(matched.id) as Thread | null) ?? matched
+        if (matched !== undefined) return matched
       }
     }
 
@@ -169,12 +176,46 @@ const resolveFocus = (
       const overlap = sharedWords(`${thread.title} ${thread.summary}`, focus)
       if (overlap >= 2 && (best === null || overlap > best.overlap)) best = { thread, overlap }
     }
-    if (best !== null) return (memory.touch(best.thread.id) as Thread | null) ?? best.thread
-    return null
+    return best?.thread ?? null
   })
 
+/**
+ * The open loops as they will be once a commit is applied: completed and
+ * abandoned ones gone, filing's new ones present. `runTick` chooses its focus
+ * against this view without writing anything.
+ */
+const projectedOpenLoops = (
+  goals: readonly Thread[],
+  updates: TurnFiling["openLoops"],
+  at: Date,
+): readonly Thread[] => {
+  const kept = goals.filter(
+    (goal) =>
+      !updates.complete.some((key) => findOpenLoop([goal], key) !== undefined) &&
+      !updates.abandon.some((key) => findOpenLoop([goal], key) !== undefined),
+  )
+  const added: Thread[] = []
+  for (const entry of updates.add) {
+    const title = entry.title.trim()
+    if (title.length === 0) continue
+    if (findOpenLoop(kept, title) !== undefined || findOpenLoop(added, title) !== undefined) continue
+    const ts = at.toISOString()
+    added.push({
+      id: `thread:pending:${title}`,
+      type: "thread",
+      title,
+      status: "open",
+      summary: entry.summary.trim(),
+      createdAt: ts,
+      lastTouched: ts,
+    })
+  }
+  // New loops carry the newest ids, so they sort ahead of the rest, as the store orders them.
+  return [...added, ...kept]
+}
+
 /** Apply autonomic open-loop updates produced by the post-tick filer. */
-const applyOpenLoopUpdates = (memory: TickPorts["memory"], updates: TurnFiling["openLoops"]): void => {
+const applyOpenLoopUpdates = (memory: CommitMemoryPort, updates: TurnFiling["openLoops"]): void => {
   for (const key of updates.complete) {
     const found = findOpenLoop(memory.openLoops(), key)
     if (found !== undefined) memory.updateThread(found.id, { status: "done" })
@@ -188,6 +229,40 @@ const applyOpenLoopUpdates = (memory: TickPorts["memory"], updates: TurnFiling["
     if (findOpenLoop(memory.openLoops(), added.title) !== undefined) continue
     memory.openThread({ title: added.title.trim(), summary: added.summary.trim() })
   }
+}
+
+/** What applying a commit wrote: the records with the ids only the store can give them. */
+export interface TickWrites {
+  readonly episode: Episode | null
+  readonly note: Note | null
+  /** The open loop filing settled on, after it was held. */
+  readonly thread: Thread | null
+}
+
+/** Hold the loop filing chose, finding a just-added one by its title. */
+const holdFocus = (memory: CommitMemoryPort, wanted: Thread): Thread | null => {
+  const open = memory.openLoops()
+  const found =
+    open.find((goal) => goal.id === wanted.id) ??
+    open.find((goal) => goal.title.trim().toLowerCase() === wanted.title.trim().toLowerCase())
+  if (found === undefined) return null
+  return (memory.touch(found.id) as Thread | null) ?? found
+}
+
+/**
+ * Apply a tick's commit: every write the tick deferred, in one place.
+ *
+ * Callers run it inside `Memory.transaction` together with the beat's
+ * survival bookkeeping, so the whole tick lands or none of it does.
+ */
+export const applyTickCommit = (memory: CommitMemoryPort, commit: TickCommit): TickWrites => {
+  applyOpenLoopUpdates(memory, commit.openLoops)
+  for (const id of commit.touched) memory.touch(id)
+  const episode = commit.episode === null ? null : memory.writeEpisode(commit.episode)
+  const note = commit.note === null ? null : memory.writeNote(commit.note)
+  const thread = commit.focus === null ? null : holdFocus(memory, commit.focus)
+  memory.writeDrives(commit.drives)
+  return { episode, note, thread }
 }
 
 /**
@@ -385,10 +460,6 @@ export const runTick = (
             .pipe(Effect.catchCause(() => Effect.succeed(heuristicFiling(filerInput))))
         : heuristicFiling(filerInput)
 
-    applyOpenLoopUpdates(ports.memory, filing.openLoops)
-
-    for (const hit of working.recalls) ports.memory.touch(hit.id)
-
     const refusals = actions.filter((action) => action.isError === true)
     const lived: TickActions = {
       perceived: (input.inbox ?? []).length,
@@ -420,10 +491,10 @@ export const runTick = (
         : judgedEpisode?.valence !== undefined
           ? "snap"
           : "heuristic"
-    const episode =
+    const episode: EpisodeInput | null =
       filing.episode === null
         ? null
-        : ports.memory.writeEpisode({
+        : {
             summary: filing.episode,
             kind: "journal",
             ts,
@@ -431,32 +502,39 @@ export const runTick = (
             ...(importance === undefined ? {} : { importance }),
             valence,
             ...(input.workKey === undefined ? {} : { workKey: input.workKey }),
-          })
-    const note =
+          }
+    const note: NoteInput | null =
       filing.linger === null
         ? null
-        : ports.memory.writeNote({ kind: "reflection", subject: LINGER_NOTE_SUBJECT, text: filing.linger })
-    const thread =
-      filing.focus === null ? null : yield* resolveFocus(ports.memory, ports.subconscious, filing.focus)
+        : { kind: "reflection", subject: LINGER_NOTE_SUBJECT, text: filing.linger }
 
+    // The loops as the commit will leave them: focus is chosen against that
+    // view now, and the beat that applies the commit holds the real thread.
+    const goalsAfter = projectedOpenLoops(goals, filing.openLoops, now)
+    const thread =
+      filing.focus === null ? null : yield* resolveFocus(goalsAfter, ports.subconscious, filing.focus)
+
+    const commit: TickCommit = {
+      episode,
+      note,
+      openLoops: filing.openLoops,
+      focus: thread,
+      drives,
+      touched: working.recalls.map((hit) => hit.id),
+    }
     const focus = nextFocus({
       attended: attention.interruption === null ? attention.focus : attention.carried,
       chosenFocus: thread,
-      goals: ports.memory.openLoops(),
+      goals: goalsAfter,
       drives,
       at: now,
     })
 
-    ports.memory.writeDrives(drives)
-
     return {
       filing,
-      episode,
-      note,
-      thread,
+      commit,
       focus,
       toolCalls,
-      drives,
       effort,
       effortSource,
       ...(tickJudgment?.pace === undefined ? {} : { pace: tickJudgment.pace }),

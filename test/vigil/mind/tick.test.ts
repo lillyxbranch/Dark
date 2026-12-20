@@ -3,7 +3,7 @@ import { Effect } from "effect"
 import type { Clock, Model, TickPorts, ToolCall, TurnFilerInput } from "../../../src/vigil/mind/tick/ports"
 import { TickError } from "../../../src/vigil/mind/tick/ports"
 import type { EpisodeToJudge } from "../../../src/vigil/mind/subconscious"
-import { runTick } from "../../../src/vigil/mind/tick/tick"
+import { applyTickCommit, runTick } from "../../../src/vigil/mind/tick/tick"
 import { filingPrompt } from "../../../src/vigil/mind/tick/filing"
 import { makeComputer } from "../../../src/vigil/body/computer/computer"
 import { refuse, type App } from "../../../src/vigil/body/computer/app"
@@ -24,9 +24,10 @@ describe("tick: one bounded natural turn of Vigil's life", () => {
     const outcome = await Effect.runPromise(
       runTick({}, ports(scriptedModel({ text: "I found the lamp." }), mem)),
     )
+    const written = applyTickCommit(mem, outcome.commit)
 
-    expect(outcome.episode?.summary).toBe("I found the lamp.")
-    expect(outcome.episode?.importance).toBe(5)
+    expect(written.episode?.summary).toBe("I found the lamp.")
+    expect(written.episode?.importance).toBe(5)
     expect(outcome.toolCalls).toBe(0)
     expect(episodes(mem)).toBe(1)
   })
@@ -37,7 +38,7 @@ describe("tick: one bounded natural turn of Vigil's life", () => {
 
     const outcome = await Effect.runPromise(runTick({}, ports(truncated, mem)))
 
-    expect(outcome.episode?.summary).toContain("cut off")
+    expect(applyTickCommit(mem, outcome.commit).episode?.summary).toContain("cut off")
     expect(episodes(mem)).toBe(1)
   })
 
@@ -145,9 +146,10 @@ describe("tick: one bounded natural turn of Vigil's life", () => {
         },
       ),
     )
+    const written = applyTickCommit(mem, outcome.commit)
 
-    expect(outcome.note?.text).toBe("the lamp is worth a second look")
-    expect(outcome.thread?.id).toBe(lamp.id)
+    expect(written.note?.text).toBe("the lamp is worth a second look")
+    expect(written.thread?.id).toBe(lamp.id)
     expect(mem.openLoops().map((t) => t.title)).toEqual(["the lamp"])
 
     const next = scriptedModel({ text: "Looking again." })
@@ -216,9 +218,10 @@ describe("tick: one bounded natural turn of Vigil's life", () => {
     const episode = mem.writeEpisode({ summary: "I found the lamp." })
     const before = mem.rememberAbout("lamp").episodes.find((entry) => entry.id === episode.id)?.accessCount ?? 0
 
-    await Effect.runPromise(
+    const outcome = await Effect.runPromise(
       runTick({ inbox: [{ source: "operator", text: "lamp" }] }, ports(scriptedModel({ text: "Thinking of it." }), mem)),
     )
+    applyTickCommit(mem, outcome.commit)
 
     const after = mem.rememberAbout("lamp").episodes.find((entry) => entry.id === episode.id)?.accessCount ?? 0
     expect(after).toBeGreaterThan(before)
@@ -400,11 +403,12 @@ describe("tick: Snap reweights recall", () => {
 describe("tick: Snap subconscious judgments", () => {
   test("judgeEpisode scores importance and valence from the filed episode and inbox context", async () => {
     const asked: EpisodeToJudge[] = []
+    const mem = memory()
     const outcome = await Effect.runPromise(
       runTick(
         { inbox: [{ source: "chat", text: "Nova: did you see the lamp?" }] },
         {
-          ...ports(scriptedModel({ text: "I found the lamp." })),
+          ...ports(scriptedModel({ text: "I found the lamp." }), mem),
           subconscious: {
             judgeEpisode: (episode) =>
               Effect.sync(() => {
@@ -416,8 +420,9 @@ describe("tick: Snap subconscious judgments", () => {
       ),
     )
 
-    expect(outcome.episode?.importance).toBe(8)
-    expect(outcome.episode?.valence).toBe(0.5)
+    const written = applyTickCommit(mem, outcome.commit)
+    expect(written.episode?.importance).toBe(8)
+    expect(written.episode?.valence).toBe(0.5)
     expect(outcome.valenceSource).toBe("snap")
     expect(asked).toEqual([{ text: "I found the lamp.", context: ["Chat: Nova: did you see the lamp?"] }])
   })
@@ -461,14 +466,15 @@ describe("tick: how I feel", () => {
     const first = await Effect.runPromise(
       runTick({}, { ...ports(scriptedModel({ text: "I found the lamp." }), mem), clock }),
     )
+    applyTickCommit(mem, first.commit)
 
-    expect(mem.drives()).toEqual({ levels: first.drives, updatedAt: NOW.toISOString() })
+    expect(mem.drives()).toEqual({ levels: first.commit.drives, updatedAt: NOW.toISOString() })
 
     at = new Date(NOW.getTime() + 10 * 60_000)
     const second = await Effect.runPromise(
       runTick({}, { ...ports(scriptedModel({ text: "Still here." }), mem), clock }),
     )
-    expect(second.drives.curiosity).toBeGreaterThan(first.drives.curiosity * 0.9)
+    expect(second.commit.drives.curiosity).toBeGreaterThan(first.commit.drives.curiosity * 0.9)
   })
 })
 
@@ -480,7 +486,7 @@ describe("tick: the day's budget as felt fatigue", () => {
     const outcome = await Effect.runPromise(runTick({ drives: before, energy: 1 }, ports(model)))
 
     expect(model.turns[0]?.prompt).toContain("energy feels burning")
-    expect(outcome.drives.energy).toBeGreaterThanOrEqual(before.energy)
+    expect(outcome.commit.drives.energy).toBeGreaterThanOrEqual(before.energy)
   })
 
   test("a full budget never forces energy down", async () => {
@@ -492,7 +498,7 @@ describe("tick: the day's budget as felt fatigue", () => {
       runTick({ drives: before, energy: 0 }, ports(scriptedModel({ text: "Quiet." }))),
     )
 
-    expect(fullBudget.drives).toEqual(noBudget.drives)
+    expect(fullBudget.commit.drives).toEqual(noBudget.commit.drives)
   })
 })
 
@@ -532,7 +538,7 @@ describe("tick: what living frustrates", () => {
       runTick({}, ports(scriptedModel({ text: "I rest." }))),
     )
 
-    expect(refused.drives.survival).toBeGreaterThan(uneventful.drives.survival)
+    expect(refused.commit.drives.survival).toBeGreaterThan(uneventful.commit.drives.survival)
   })
 
   test("a failed order stings more than a plain refusal", async () => {
@@ -548,7 +554,7 @@ describe("tick: what living frustrates", () => {
       { id: "power-2", name: "computer.power", input: { on: true } },
     ])
 
-    expect(failedOrder.drives.survival).toBeGreaterThan(plainRefusal.drives.survival)
+    expect(failedOrder.commit.drives.survival).toBeGreaterThan(plainRefusal.commit.drives.survival)
   })
 
   test("a stagnation streak bores curiosity", async () => {
@@ -563,6 +569,6 @@ describe("tick: what living frustrates", () => {
     const bored = await live(STAGNATION_BEATS)
     const fresh = await live(0)
 
-    expect(bored.drives.curiosity).toBeGreaterThan(fresh.drives.curiosity)
+    expect(bored.commit.drives.curiosity).toBeGreaterThan(fresh.commit.drives.curiosity)
   })
 })
