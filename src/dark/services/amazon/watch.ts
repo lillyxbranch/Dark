@@ -73,10 +73,11 @@ export const sweepWorldOrders = (options: WatchAmazonOptions): Effect.Effect<rea
   })
 
 /**
- * Watch `<worldDir>/rooms/` for new Amazon orders and fulfill them using
- * Snap (admissibility) + Savant (single-file codegen & isolated verification).
- * `fs.watch` bursts are debounced and coalesced per directory, so a flurry of
- * file writes causes one sweep, not one per event.
+ * Watch every room's orders directory for new Amazon orders and fulfill them
+ * using Snap (admissibility) + Savant (single-file codegen & isolated
+ * verification). Polling every `pollEvery` is the source of truth; `fs.watch`
+ * only shortens the wait - bursts are debounced and coalesced per directory,
+ * and a directory (or platform) without a working watcher just polls.
  */
 export const watchAmazon = (options: WatchAmazonOptions): Effect.Effect<void> =>
   Effect.gen(function* () {
@@ -86,8 +87,10 @@ export const watchAmazon = (options: WatchAmazonOptions): Effect.Effect<void> =>
     }
 
     const bursts = yield* watchBursts({
-      directory: join(options.worldDir, "rooms"),
-      recursive: true,
+      // One watcher per room's orders directory: fs.watch has no portable
+      // recursive mode, so the rooms root cannot be watched as one tree.
+      directories: () =>
+        listRoomDirs(options.worldDir).map((roomId) => join(options.worldDir, "rooms", roomId, "orders")),
       ...(options.watch === undefined ? {} : { watch: options.watch }),
     })
 

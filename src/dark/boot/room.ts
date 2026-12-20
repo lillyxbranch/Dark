@@ -1,9 +1,10 @@
 import { BunRuntime } from "@effect/platform-bun"
-import { Cause, Effect, Exit, Runtime, Scope, type Semaphore } from "effect"
+import { Effect, Scope, type Semaphore } from "effect"
 import { mkdirSync } from "node:fs"
 import { join } from "node:path"
 import { startLife } from "./life"
 import { resolveRoomEmbedder } from "./embedder"
+import { cleanInterruptTeardown } from "./teardown"
 import { makeEventLog, type LogSink } from "../logging/event-log"
 import { fileSink, stderrSink } from "../logging/sinks"
 import { makeMemory } from "../../vigil/mind/memory/store/memory"
@@ -11,15 +12,6 @@ import type { Memory } from "../../vigil/mind/memory/store/memory"
 import type { Embedder } from "../../vigil/mind/memory/types"
 import type { RoomLayout } from "../rooms/layout"
 import type { ChatHub } from "../services/chat/bus"
-
-/**
- * SIGINT/SIGTERM are the documented ways to stop a room, and a graceful stop
- * is not an error: map interruption to exit code 0. Real failures keep theirs.
- */
-const cleanInterruptTeardown: Runtime.Teardown = (exit, onExit) => {
-  if (Exit.isSuccess(exit) || Cause.hasInterruptsOnly(exit.cause)) onExit(0)
-  else Runtime.defaultTeardown(exit, onExit)
-}
 
 export interface RoomRuntimeOptions {
   readonly hub?: ChatHub
@@ -99,6 +91,13 @@ export const roomLife = (
           // record is its clock. Read lazily - the record is reconciled
           // later, when startLife wakes.
           localBeat: (): number => memory.life()?.livedTicks ?? 0,
+          // A damaged row reads as empty; the operator gets the raw remains.
+          onCorrupt: (id, raw) =>
+            log.emit({
+              type: "memory.corrupt",
+              source: "vigil",
+              data: { id, raw: raw.slice(0, 200) },
+            }),
         }),
       ),
       (mind) => Effect.sync(() => mind.close()),

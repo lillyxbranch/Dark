@@ -31,9 +31,33 @@ describe("notes: what I keep for later", () => {
   test("append adds to a note without losing what was there", async () => {
     const notes = makeNotesApp()
     await call(notes, "notes.write", { title: "day", text: "morning" })
-    await call(notes, "notes.append", { title: "day", text: " and evening" })
+    await call(notes, "notes.append", { title: "day", text: "evening" })
 
-    expect((await call(notes, "notes.read", { title: "day" })).content).toContain("morning and evening")
+    expect((await call(notes, "notes.read", { title: "day" })).content).toBe("morning\nevening")
+  })
+
+  test("append starts the added text on its own line", async () => {
+    const notes = makeNotesApp()
+    await call(notes, "notes.write", { title: "line", text: "first" })
+    await call(notes, "notes.append", { title: "line", text: "second" })
+
+    expect((await call(notes, "notes.read", { title: "line" })).content).toBe("first\nsecond")
+  })
+
+  test("append does not double-space text that already starts on a new line", async () => {
+    const notes = makeNotesApp()
+    await call(notes, "notes.write", { title: "line", text: "first" })
+    await call(notes, "notes.append", { title: "line", text: "\nsecond" })
+
+    expect((await call(notes, "notes.read", { title: "line" })).content).toBe("first\nsecond")
+  })
+
+  test("append does not add a line when the note already ends on one", async () => {
+    const notes = makeNotesApp()
+    await call(notes, "notes.write", { title: "line", text: "first\n" })
+    await call(notes, "notes.append", { title: "line", text: "second" })
+
+    expect((await call(notes, "notes.read", { title: "line" })).content).toBe("first\nsecond")
   })
 
   test("list shows every note I keep", async () => {
@@ -172,7 +196,7 @@ describe("notes: bounded and listable", () => {
   test("notes already kept still read past the caps", async () => {
     const store = inMemoryNotes()
     const oldTitle = "t".repeat(MAX_TITLE_CHARS + 50)
-    const oldText = "x".repeat(MAX_NOTE_CHARS - 1)
+    const oldText = "x".repeat(MAX_NOTE_CHARS - 2)
     store.set(oldTitle, oldText)
     for (let index = 0; index < MAX_NOTES + 5; index += 1) store.set(`old-${index}`, "kept")
 

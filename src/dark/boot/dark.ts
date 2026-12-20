@@ -1,5 +1,5 @@
 import { BunRuntime } from "@effect/platform-bun"
-import { Cause, Data, Effect, Exit, Runtime, Scope, Semaphore } from "effect"
+import { Data, Effect, Scope, Semaphore } from "effect"
 import { mkdirSync } from "node:fs"
 import { join, resolve } from "node:path"
 import type { ProviderCall } from "../../providers/subq/http"
@@ -13,11 +13,7 @@ import { listRoomDirs, watchAmazon } from "../services/amazon/watch"
 import { makeChatHub } from "../services/chat/bus"
 import { roomLife, type RoomRuntimeOptions } from "./room"
 import { superviseRoom, type SupervisionConfig } from "./supervisor"
-
-const cleanInterruptTeardown: Runtime.Teardown = (exit, onExit) => {
-  if (Exit.isSuccess(exit) || Cause.hasInterruptsOnly(exit.cause)) onExit(0)
-  else Runtime.defaultTeardown(exit, onExit)
-}
+import { cleanInterruptTeardown } from "./teardown"
 
 /** Decide which room IDs Dark should boot given CLI options and existing `world/rooms/`. */
 export const resolveBootRooms = (options: DarkOptions, worldDir: string): readonly string[] => {

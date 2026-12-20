@@ -7,6 +7,17 @@ import { memorySink } from "../support/sinks"
 
 const fixedClock = () => new Date("2026-12-19T12:34:56.789Z")
 
+/** Run `check` with the process clock in `zone`, then put the clock back as it was. */
+const inTimeZone = (zone: string, check: () => void): void => {
+  const before = process.env.TZ ?? Intl.DateTimeFormat().resolvedOptions().timeZone
+  process.env.TZ = zone
+  try {
+    check()
+  } finally {
+    process.env.TZ = before
+  }
+}
+
 const event = (type: string, data: Record<string, unknown> = {}): VigilEvent => ({
   ts: "2026-12-19T12:34:56.789Z",
   type,
@@ -93,9 +104,27 @@ describe("event log", () => {
     expect(block.trimEnd().split("\n").length).toBeGreaterThan(1)
   })
 
-  test("formats a local clock time from the timestamp", () => {
-    const iso = new Date(2026, 11, 19, 8, 5, 4, 32).toISOString()
-    expect(clockTime(iso)).toBe("08:05:04.032")
+  test("formats the clock in UTC, whatever the machine's time zone", () => {
+    inTimeZone("Asia/Kolkata", () => {
+      expect(clockTime("2026-12-19T12:34:56.789Z")).toBe("12:34:56.789")
+      // An offset timestamp names the same instant as its UTC spelling.
+      expect(clockTime("2026-12-19T18:04:56.789+05:30")).toBe("12:34:56.789")
+    })
+  })
+
+  test("names the same instant in the tail and the JSONL", () => {
+    inTimeZone("Asia/Kolkata", () => {
+      const jsonl = memorySink()
+      const tail = memorySink()
+      const log = makeEventLog({ jsonl, tail, now: fixedClock, color: false })
+
+      log.emit({ type: "vigil.ready", source: "vigil" })
+
+      const stamped = JSON.parse(jsonl.lines()[0] ?? "") as VigilEvent
+      const jsonlTime = stamped.ts.slice(11, 23)
+      expect(jsonlTime).toBe("12:34:56.789")
+      expect(tail.lines()[0]).toContain(jsonlTime)
+    })
   })
 
   test("names an event by its short kind", () => {

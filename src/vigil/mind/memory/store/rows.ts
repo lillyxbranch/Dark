@@ -1,3 +1,4 @@
+import { parseJson } from "../../../../shared/read"
 import { termsOf } from "../../../../shared/text"
 import type {
   DayPage,
@@ -156,7 +157,19 @@ export const toEpisode = (row: EpisodeRow): Episode => ({
   compressedAt: row.compressed_at,
 })
 
-export const toNote = (row: NoteRow): Note => ({
+/**
+ * The source ids stored on a note. Only this store writes the column, so
+ * anything but an array of strings is damage: it is reported and reads as
+ * no sources.
+ */
+const sourceIdsOf = (row: NoteRow, onCorrupt?: (id: MemoryId, raw: string) => void): MemoryId[] => {
+  const parsed = parseJson(row.source_ids)
+  if (Array.isArray(parsed) && parsed.every((id): id is string => typeof id === "string")) return parsed
+  onCorrupt?.(`note:${row.id}`, row.source_ids)
+  return []
+}
+
+export const toNote = (row: NoteRow, onCorrupt?: (id: MemoryId, raw: string) => void): Note => ({
   id: `note:${row.id}`,
   type: "note",
   kind: row.kind,
@@ -169,7 +182,7 @@ export const toNote = (row: NoteRow): Note => ({
   validFrom: row.valid_from,
   validTo: row.valid_to,
   archivedAt: row.archived_at,
-  sourceIds: JSON.parse(row.source_ids) as MemoryId[],
+  sourceIds: sourceIdsOf(row, onCorrupt),
 })
 
 export const toThread = (row: ThreadRow): Thread => ({
