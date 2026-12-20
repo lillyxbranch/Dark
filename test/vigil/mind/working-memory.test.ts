@@ -232,6 +232,33 @@ describe("working memory: what I attend to", () => {
     expect(text).toContain("I have been circling this for a while now.")
   })
 
+  test("the circling line belongs to the goal actually held, not one attention just moved to", () => {
+    const memory = testMemory()
+    const stale = memory.openThread({ title: "Map the room" })
+    memory.openThread({ title: "Learn the lamp" })
+    const attention = attend({
+      goals: memory.openLoops(),
+      drives: initialDrives,
+      at: NOW,
+      carried: stale,
+      focusStreak: 10,
+    })
+
+    const text = renderWorkingMemory(
+      assembleWorkingMemory({
+        identity: identityCard,
+        drives: initialDrives,
+        moment,
+        memory,
+        attention,
+        focusStreak: 10,
+      }),
+    )
+
+    expect(attention.focus?.id).not.toBe(stale.id)
+    expect(text).not.toContain("I have been circling this for a while now.")
+  })
+
   test("stable context excludes per-beat volatile fields so prefix caching hits cleanly", () => {
     const memory = testMemory()
     memory.writeNote({ kind: "reflection", subject: "still on my mind", text: "Check the lamp first." })
