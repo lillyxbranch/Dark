@@ -49,7 +49,7 @@ describe("consolidation: one run at a time, and never stuck after a failure", ()
           sleepModel,
           subconscious,
           self: makeSelfModel({ memory }),
-          log: { emit: (event) => void events.push(event.type) },
+          log: { emit: (event) => void events.push(event.type), flush: async () => {}, flushSync: () => {} },
           scope: yield* Effect.scope,
           semaphore: yield* Semaphore.make(1),
         })
@@ -86,7 +86,7 @@ describe("consolidation: one run at a time, and never stuck after a failure", ()
           sleepModel: fakeSleepModel(),
           subconscious,
           self: makeSelfModel({ memory }),
-          log: { emit: () => {} },
+          log: { emit: () => {}, flush: async () => {}, flushSync: () => {} },
           scope: yield* Effect.scope,
           semaphore,
         })

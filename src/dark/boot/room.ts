@@ -40,13 +40,24 @@ export const roomLife = (
   runtime: RoomRuntimeOptions = {},
 ): Effect.Effect<void, never, Scope.Scope> =>
   Effect.gen(function* () {
-    const log = yield* Effect.sync(() => {
+    const jsonl = yield* Effect.sync(() => {
       mkdirSync(room.logs, { recursive: true })
-      return makeEventLog({
-        jsonl: fileSink(join(room.logs, "events.jsonl")),
-        tail: runtime.tail ?? stderrSink,
-      })
+      return fileSink(join(room.logs, "events.jsonl"))
     })
+    const log = makeEventLog({
+      jsonl,
+      tail: runtime.tail ?? stderrSink,
+    })
+
+    // Registered before the mind's own finalizers, so it runs after them: the
+    // shutdown line they emit is drained synchronously, and only then is the
+    // flush timer stopped.
+    yield* Effect.addFinalizer(() =>
+      Effect.gen(function* () {
+        yield* Effect.sync(() => log.flushSync())
+        yield* Effect.promise(() => jsonl.close())
+      }),
+    )
 
     // The embedder is the room's, not the memory's: injected here, loaded
     // once, and released after the mind that uses it.
