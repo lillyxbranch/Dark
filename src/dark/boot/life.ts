@@ -594,7 +594,7 @@ export const startLife = (options: LifeOptions): Effect.Effect<void, never, Scop
           const nextPace = lived.outcome.pace
           yield* Ref.update(breath, (before) => applyPace(before, nextPace, breathConfig))
         }
-        yield* maybeConsolidate(lived.life.livedTicks)
+        yield* maybeConsolidate(lived.life.livedTicks, localDay())
         const spentNow =
           lived.outcome.usage === undefined
             ? breathConfig.costPerTick
@@ -668,7 +668,7 @@ export const startLife = (options: LifeOptions): Effect.Effect<void, never, Scop
     // means the next run picks up whatever was missed. The cron callback only
     // enqueues; the maintenance worker runs the job.
     const cronJobs = scheduleSleep(
-      sleepJobs({ memory, model: sleepModel, judgeLinks: judged.judgeLinks }).map((job) => ({
+      sleepJobs({ memory, model: sleepModel, judgeLinks: judged.judgeLinks, today: localDay }).map((job) => ({
         name: job.name,
         run: job.run.pipe(
           Effect.tap((report) =>

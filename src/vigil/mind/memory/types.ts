@@ -138,6 +138,12 @@ export interface DayPageInput {
   readonly day: string
   /** The night's summary of that day. */
   readonly page: string
+  /**
+   * The last episode the page was written from. When the day has grown past
+   * it, the write is refused: a final page never closes over an episode it
+   * did not see.
+   */
+  readonly through?: MemoryId
 }
 
 /** One input waiting in the durable inbox: an operator note, a chat line, a clock event. */
@@ -179,9 +185,13 @@ export interface LifeRecord {
 /** One day of Vigil's life: its page, how many episodes it held, when it was written. */
 export interface DayPage {
   readonly day: string
-  /** The consolidated summary, `null` until the day has been written up. */
+  /**
+   * The day's page: a running digest of new episodes while the day is lived,
+   * replaced by the final summary once the day has been written up.
+   */
   readonly page: string | null
   readonly episodeCount: number
+  /** When the final page was written; `null` while the day is still open. */
   readonly consolidatedAt: string | null
 }
 
@@ -267,14 +277,15 @@ export interface Memory {
   readonly recall: (query: string | readonly string[], k: number) => readonly RecallHit[]
   readonly openLoops: () => readonly Thread[]
   readonly dayPage: (day: string) => DayPage | null
+  /** Write a day's final page. A day already written up is final and never rewritten. */
   readonly writeDayPage: (input: DayPageInput) => DayPage
   readonly link: (from: MemoryId, to: MemoryId, rel: string) => Link
   readonly touch: (id: MemoryId) => TouchedMemory | null
-  /** Days with episodes whose page is missing or older than their latest episode. */
+  /** Days with episodes whose page has not been written up yet. */
   readonly unconsolidatedDays: () => readonly string[]
   /** Every episode of one day, oldest first. */
   readonly episodesOfDay: (day: string) => readonly Episode[]
-  /** Every written day page, oldest day first. */
+  /** Every written-up day page, oldest day first. */
   readonly dayPages: () => readonly DayPage[]
   /** Episodes not yet distilled into facts and reflections, oldest first. */
   readonly undistilledEpisodes: (limit: number) => readonly Episode[]

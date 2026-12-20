@@ -30,10 +30,13 @@ export interface ConsolidationDeps {
  * day-rollover sleep (`nightly`, `decay`, `rehearse`, and 7-day `weekly`) when
  * the local day advances, and organically evolves the append-only self-model
  * when lived experience shifts who Vigil is.
+ *
+ * `today` is the local day being lived: its page stays a running digest, and
+ * only days that have ended are written up - once, at rollover, never again.
  */
 export const makeConsolidator = (deps: ConsolidationDeps) =>
   Effect.gen(function* () {
-    return (livedTicks: number): Effect.Effect<void> =>
+    return (livedTicks: number, today: string): Effect.Effect<void> =>
       Effect.gen(function* () {
         const dayIndex = localDayIndex(livedTicks)
         const lastDayRaw = deps.memory.readState(LAST_SLEEP_DAY_KEY)
@@ -48,6 +51,7 @@ export const makeConsolidator = (deps: ConsolidationDeps) =>
             memory: deps.memory,
             model: deps.sleepModel,
             judgeLinks: deps.subconscious.judgeLinks,
+            today: () => today,
           }
           const report = yield* nightly(ports)
           deps.log.emit({
