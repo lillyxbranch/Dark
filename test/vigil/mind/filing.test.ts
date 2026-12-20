@@ -4,6 +4,8 @@ import { TestClock } from "effect/testing"
 import {
   FILER_TIMEOUT_MS,
   FOURTH_WALL_RULE,
+  FOURTH_WALL_WORDS,
+  filingLeaks,
   filingPrompt,
   fourthWallLeakEvent,
   heuristicFiling,
@@ -127,7 +129,7 @@ describe("filing: the quiet filer speaks Vigil's language", () => {
     const prompt = filingPrompt(input)
 
     expect(prompt).toContain(FOURTH_WALL_RULE)
-    for (const word of ["open loops", "beats", "tools", "episodes", "prompts", "models", "tokens"]) {
+    for (const word of FOURTH_WALL_WORDS) {
       expect(prompt).toContain(`"${word}"`)
     }
   })
@@ -143,7 +145,7 @@ describe("filing: the quiet filer speaks Vigil's language", () => {
     const filed = await Effect.runPromise(filer.file(input))
 
     expect(leaks).toEqual([
-      { terms: ["open loops", "beats", "tools"], text: "I finished my open loops after three beats with the tools." },
+      { terms: ["open loop", "beat", "tool"], text: "I finished my open loops after three beats with the tools." },
     ])
     // Diagnostic only: the memory is filed exactly as the model wrote it.
     expect(filed.episode).toBe("I finished my open loops after three beats with the tools.")
@@ -152,10 +154,22 @@ describe("filing: the quiet filer speaks Vigil's language", () => {
       source: "vigil",
       data: {
         surface: "filer",
-        terms: "open loops, beats, tools",
+        terms: "open loop, beat, tool",
         text: "I finished my open loops after three beats with the tools.",
       },
     })
+  })
+
+  test("every stretch a filing leaves behind is watched, not just the episode", () => {
+    const leaks = filingLeaks({
+      episode: "The lamp was warm.",
+      linger: "I should check the prompt again.",
+      openLoops: { add: [{ title: "read the system page", summary: "" }], complete: [], abandon: [] },
+      focus: null,
+      usedRecalls: [],
+    })
+
+    expect(leaks.map((leak) => leak.terms)).toEqual([["prompt"], ["system"]])
   })
 
   test("a clean reply reports nothing", async () => {

@@ -71,7 +71,7 @@ describe("limits: the room's physics for actions", () => {
     expect(early.allowed).toBe(false)
     if (!early.allowed) {
       expect(early.reason).toBe("cooldown")
-      expect(early.message).toContain("6")
+      expect(early.message).toBe("orders: ready again soon.")
     }
     expect(limits.consumeIfAllowed("amazon.request", at(15)).allowed).toBe(true)
   })

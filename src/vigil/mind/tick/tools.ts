@@ -65,7 +65,7 @@ export const makeTickTools = (options: TickToolsOptions): Effect.Effect<TickTool
         if (count > options.maxToolCalls) {
           const error = new TickError({
             reason: "budget",
-            message: `This turn is capped at ${options.maxToolCalls} tool calls.`,
+            message: "I have done as much as this moment holds.",
           })
           yield* Deferred.succeed(aborted, error)
           return yield* error
@@ -85,7 +85,7 @@ export const makeTickTools = (options: TickToolsOptions): Effect.Effect<TickTool
         if (computer === undefined || !computer.tools().some((tool) => tool.name === call.name)) {
           const error = new TickError({
             reason: "unknown-tool",
-            message: `There is no tool named "${call.name}".`,
+            message: `There is nothing here called "${call.name}".`,
           })
           yield* record(call.name, call.input, error.message, true)
           return yield* error

@@ -168,7 +168,7 @@ export const makeComputer = (options: ComputerOptions = {}): Computer => {
    */
   const openTool: ToolDefinition = {
     name: "computer.open",
-    description: "Open one of the computer's apps by name. Its tools exist from then on.",
+    description: "Open one of the computer's apps by name. What it can do exists from then on.",
     fields: [{ name: "app", type: "string", description: "Which app to open.", required: true }],
     handler: (input) =>
       Effect.sync(() => {
@@ -354,7 +354,7 @@ export const makeComputer = (options: ComputerOptions = {}): Computer => {
         if (tool === undefined) {
           return yield* new ComputerError({
             reason: "unknown-tool",
-            message: `There is no tool named "${call.name}".`,
+            message: `There is nothing here called "${call.name}".`,
           })
         }
 
