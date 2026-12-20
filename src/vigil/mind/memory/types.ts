@@ -38,6 +38,8 @@ export interface Episode {
   readonly strength: number
   readonly accessCount: number
   readonly lastAccess: string
+  /** The local beat it was last touched at; `null` for rows from before beats. */
+  readonly lastAccessBeat: number | null
   /** The compressed form a fading episode is reduced to; `null` while it is whole. */
   readonly gist: string | null
   /** When the episode was slept over for fact extraction; `null` until then. */
@@ -74,6 +76,10 @@ export interface Note {
   readonly text: string
   readonly strength: number
   readonly accessCount: number
+  /** Wall-clock moment this belief was last read or touched. */
+  readonly lastAccess: string
+  /** The local beat it was last touched at; `null` for rows from before beats. */
+  readonly lastAccessBeat: number | null
   readonly validFrom: string
   /** `null` while this is the current belief; set when superseded. */
   readonly validTo: string | null
@@ -228,6 +234,13 @@ export interface MemoryOptions {
   readonly filename?: string
   /** Injected clock so tests are deterministic. */
   readonly now?: () => Date
+  /**
+   * The room's current local beat, or a function reading it as it advances.
+   * Memory ages in these beats - one local day is `BEATS_PER_DAY` of them -
+   * and the wall clock is only an audit trail. Without it memories age by the
+   * wall clock, which is what a bare database can offer.
+   */
+  readonly localBeat?: number | (() => number)
   /** Text embedder used for vector recall; without one recall is keyword-only. */
   readonly embed?: (text: string) => readonly number[]
   /** Named embedder descriptor; when provided, takes precedence over `embed`. */
