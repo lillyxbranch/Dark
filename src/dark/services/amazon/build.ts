@@ -1,7 +1,7 @@
 import { Effect } from "effect"
 import { mkdirSync, renameSync, writeFileSync } from "node:fs"
 import { join } from "node:path"
-import type { OrderEntry, OrderFile } from "../../../vigil/body/computer/apps/amazon"
+import { orderFieldProblem, type OrderEntry, type OrderFile } from "../../../vigil/body/computer/apps/amazon"
 import { sourceHash, type DeliveredManifest } from "../../../vigil/body/parts/loader"
 import type { Decide } from "../../../vigil/mind/subconscious"
 import type { ReasoningEffort } from "../../../vigil/mind/tick/ports"
@@ -92,6 +92,22 @@ export const processOrder = (entry: OrderEntry, deps: AmazonDeps): Effect.Effect
       writeStatus(deps.ordersDir, order.id, entry.status, { status: "cancelled", note: "Order cancelled." }, now().toISOString())
       deps.onEvent?.({ type: "amazon.cancelled", room: order.room, orderId: order.id })
       return { orderId: order.id, status: "cancelled" }
+    }
+
+    // The same caps the app enforces, held again at the world boundary: an
+    // order file written by hand never reaches codegen oversized.
+    const problem = orderFieldProblem(order)
+    if (problem !== null) {
+      const note = vagueUnavailableNote(order.id)
+      writeStatus(deps.ordersDir, order.id, entry.status, { status: "rejected", note }, now().toISOString())
+      deps.onEvent?.({
+        type: "amazon.rejected",
+        room: order.room,
+        orderId: order.id,
+        reason: `order over capacity: ${problem}`,
+        note,
+      })
+      return { orderId: order.id, status: "rejected" }
     }
 
     const admissibility = yield* judgeAdmissibility(order, deps.decide)
