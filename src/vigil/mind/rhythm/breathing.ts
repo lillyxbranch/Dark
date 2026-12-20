@@ -13,6 +13,9 @@
 
 import { clamp } from "../../../shared/text"
 
+/** How fast the autonomic heartbeat should run next, chosen by Snap. */
+export type BreathPace = "eager" | "steady" | "quiet"
+
 /** The rhythm's shape, in milliseconds. */
 export interface BreathConfig {
   /** Where a fresh breath starts: one minute. */
@@ -23,6 +26,8 @@ export interface BreathConfig {
   readonly ceilingMs: number
   /** How much one idle beat multiplies the wait by. */
   readonly growth: number
+  /** The wait each pace targets, before clamping to [floorMs, ceilingMs]. */
+  readonly paceMs: Readonly<Record<BreathPace, number>>
   /** Tokens/compute the day allows. */
   readonly dailyBudget: number
   /** What one beat is charged when its tick cannot report its real token usage. */
@@ -36,21 +41,34 @@ export const defaultBreathConfig: BreathConfig = {
   floorMs: 5_000,
   ceilingMs: 60_000,
   growth: 1.5,
+  paceMs: { eager: 8_000, steady: 20_000, quiet: 50_000 },
   dailyBudget: 1_000_000,
   costPerTick: 1_000,
   maxThrottle: 5,
 }
 
-/** How fast the autonomic heartbeat should run next, chosen by Snap. */
-export type BreathPace = "eager" | "steady" | "quiet"
+/**
+ * The configured target for one pace. A missing or unreadable value falls back
+ * to the default target, so a hand-rolled config can never stop the rhythm.
+ */
+const paceMsOf = (config: BreathConfig, pace: BreathPace): number => {
+  const target = config.paceMs?.[pace]
+  return typeof target === "number" && finite(target) && target > 0
+    ? target
+    : defaultBreathConfig.paceMs[pace]
+}
 
-/** Apply Snap's chosen pace to the breath interval, clamped to [floorMs, ceilingMs]. */
+/**
+ * Apply Snap's chosen pace to the breath interval, clamped to
+ * [floorMs, ceilingMs]. The pace is explicit: the next idle beat holds it
+ * instead of stretching it (see `paced`).
+ */
 export const applyPace = (breath: Breath, pace: BreathPace, config: BreathConfig = defaultBreathConfig): Breath => {
   const { floorMs, ceilingMs } = rhythm(config)
-  const target = pace === "eager" ? 8_000 : pace === "steady" ? 20_000 : 50_000
   return {
     ...breath,
-    intervalMs: Math.round(clamp(target, floorMs, ceilingMs)),
+    intervalMs: Math.round(clamp(paceMsOf(config, pace), floorMs, ceilingMs)),
+    paced: true,
   }
 }
 
@@ -67,6 +85,12 @@ export interface Breath {
   readonly day: string
   /** Tokens/compute spent today. */
   readonly spent: number
+  /**
+   * The interval was just set explicitly by a pace, so the next idle beat
+   * holds it instead of stretching it. Transient: a restart resumes the rhythm
+   * without it.
+   */
+  readonly paced?: boolean
 }
 
 const finite = (value: number): boolean => Number.isFinite(value)
@@ -76,6 +100,7 @@ const rhythm = (config: BreathConfig): BreathConfig => ({
   floorMs: Math.max(1, config.floorMs),
   ceilingMs: Math.max(config.floorMs, config.ceilingMs),
   growth: Math.max(1, config.growth),
+  paceMs: config.paceMs,
   dailyBudget: config.dailyBudget,
   costPerTick: config.costPerTick,
   maxThrottle: Math.max(1, config.maxThrottle),
@@ -97,20 +122,27 @@ export const arrive = (breath: Breath, config: BreathConfig = defaultBreathConfi
   ...breath,
   intervalMs: rhythm(config).floorMs,
   idleBeats: 0,
+  paced: false,
 })
 
 /**
  * A beat passed with nothing new. The wait stretches toward the ceiling: the
- * quieter the world, the cheaper my attention.
+ * quieter the world, the cheaper my attention. The one exception is a pace
+ * that was just set explicitly - it is a decision, not an accident of idling,
+ * so the first idle beat after it holds the pace before growth resumes.
  */
 export const idle = (breath: Breath, config: BreathConfig = defaultBreathConfig): Breath => {
   const shape = rhythm(config)
   const interval = finite(breath.intervalMs) ? breath.intervalMs : shape.baseMs
   const idleBeats = finite(breath.idleBeats) ? breath.idleBeats : 0
+  const held = breath.paced === true
   return {
     ...breath,
-    intervalMs: clamp(interval * shape.growth, shape.floorMs, shape.ceilingMs),
+    intervalMs: held
+      ? clamp(interval, shape.floorMs, shape.ceilingMs)
+      : clamp(interval * shape.growth, shape.floorMs, shape.ceilingMs),
     idleBeats: idleBeats + 1,
+    paced: false,
   }
 }
 

@@ -232,6 +232,33 @@ describe("working memory: what I attend to", () => {
     expect(text).toContain("I have been circling this for a while now.")
   })
 
+  test("the circling line belongs to the goal actually held, not one attention just moved to", () => {
+    const memory = testMemory()
+    const stale = memory.openThread({ title: "Map the room" })
+    memory.openThread({ title: "Learn the lamp" })
+    const attention = attend({
+      goals: memory.openLoops(),
+      drives: initialDrives,
+      at: NOW,
+      carried: stale,
+      focusStreak: 10,
+    })
+
+    const text = renderWorkingMemory(
+      assembleWorkingMemory({
+        identity: identityCard,
+        drives: initialDrives,
+        moment,
+        memory,
+        attention,
+        focusStreak: 10,
+      }),
+    )
+
+    expect(attention.focus?.id).not.toBe(stale.id)
+    expect(text).not.toContain("I have been circling this for a while now.")
+  })
+
   test("stable context excludes per-beat volatile fields so prefix caching hits cleanly", () => {
     const memory = testMemory()
     memory.writeNote({ kind: "reflection", subject: "still on my mind", text: "Check the lamp first." })
@@ -321,7 +348,7 @@ describe("working memory: what I attend to", () => {
       Calm.
 
       ## This moment
-      It is 2026-12-19. I have woken 5 times before. Some time passed while I was out.
+      It is 2026-12-19. I have woken 5 times before.
 
       ## How I feel right now
       survival feels stirring; energy feels settled; curiosity feels aching; coherence feels stirring; social feels quiet.
@@ -339,6 +366,23 @@ describe("working memory: what I attend to", () => {
       ## In front of me
       - a message arrived"
     `)
+  })
+
+  test("lost time is announced once: the sentence follows the news, not the total gap", () => {
+    const render = (lostDelta: number): string =>
+      renderVolatileMoment(
+        assembleWorkingMemory({
+          identity: identityCard,
+          drives: initialDrives,
+          // The gap since birth is 7 beats either way; only the news changes.
+          moment: atMoment({ lostDelta }),
+          memory: testMemory(),
+        }),
+      )
+
+    expect(render(10)).toContain("Some time passed while I was out.")
+    // Already announced: the cumulative gap is still there, but it is not news.
+    expect(render(0)).not.toContain("Some time passed while I was out.")
   })
 
   test("an input that is about nothing I carry is shown cutting in, with no goal to show", () => {

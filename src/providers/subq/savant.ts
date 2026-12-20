@@ -1,4 +1,4 @@
-import { Deferred, Effect, Result } from "effect"
+import { Deferred, Effect, Result, type Semaphore } from "effect"
 import type {
   Model,
   ModelTurn,
@@ -13,6 +13,7 @@ import { TickError as TickFailure } from "../../vigil/mind/tick/ports"
 import { asRecord, asText, parseJson } from "../../shared/read"
 import {
   CONNECT_TIMEOUT_MS,
+  limited,
   metadataOf,
   parseRetryAfter,
   SubqError,
@@ -114,6 +115,11 @@ export interface SavantOptions extends RetryOptions {
   readonly metadata?: RequestMetadata
   /** How long an SSE stream may sit silent between chunks. Defaults to 30 s. */
   readonly streamIdleTimeoutMs?: number
+  /**
+   * The world's request limiter. Every SubQ client in the world shares it;
+   * omitted (a lone room or a test) means requests are not gated.
+   */
+  readonly limiter?: Semaphore.Semaphore
 }
 
 /** How long an SSE stream may sit silent between chunks before it is aborted. */
@@ -493,37 +499,40 @@ export const makeSavant = (options: SavantOptions = {}): Savant => {
     totalTimeoutMs: number,
   ): Effect.Effect<Reply, SubqError> =>
     withRetry(
-      Effect.gen(function* () {
-        const metadata = options.metadata === undefined ? {} : metadataOf(options.metadata())
-        const response = yield* post({
-          model,
-          messages,
-          ...(shape.stream ? { stream: true } : {}),
-          ...(shape.tools === undefined || shape.tools.length === 0
-            ? {}
-            : { tools: shape.tools, tool_choice: "auto" }),
-          ...(shape.effort === undefined ? {} : { reasoning_effort: shape.effort }),
-          ...(shape.maxTokens === undefined ? {} : { max_tokens: shape.maxTokens }),
-          ...(shape.responseFormat === undefined
-            ? {}
-            : {
-                response_format: {
-                  type: "json_schema",
-                  json_schema: {
-                    name: shape.responseFormat.name,
-                    strict: true,
-                    schema: shape.responseFormat.schema,
+      limited(
+        options.limiter,
+        Effect.gen(function* () {
+          const metadata = options.metadata === undefined ? {} : metadataOf(options.metadata())
+          const response = yield* post({
+            model,
+            messages,
+            ...(shape.stream ? { stream: true } : {}),
+            ...(shape.tools === undefined || shape.tools.length === 0
+              ? {}
+              : { tools: shape.tools, tool_choice: "auto" }),
+            ...(shape.effort === undefined ? {} : { reasoning_effort: shape.effort }),
+            ...(shape.maxTokens === undefined ? {} : { max_tokens: shape.maxTokens }),
+            ...(shape.responseFormat === undefined
+              ? {}
+              : {
+                  response_format: {
+                    type: "json_schema",
+                    json_schema: {
+                      name: shape.responseFormat.name,
+                      strict: true,
+                      schema: shape.responseFormat.schema,
+                    },
                   },
-                },
-              }),
-          ...(shape.cacheKey === undefined ? {} : { prompt_cache_key: shape.cacheKey }),
-          ...(Object.keys(metadata).length === 0 ? {} : { metadata }),
-        })
-        const streaming = (response.headers.get("content-type") ?? "").includes("text/event-stream")
-        if (streaming) return yield* readStream(response, emptyReply(), idleTimeoutMs)
-        const raw = yield* readJson(response)
-        return replyFromMessage(raw)
-      }),
+                }),
+            ...(shape.cacheKey === undefined ? {} : { prompt_cache_key: shape.cacheKey }),
+            ...(Object.keys(metadata).length === 0 ? {} : { metadata }),
+          })
+          const streaming = (response.headers.get("content-type") ?? "").includes("text/event-stream")
+          if (streaming) return yield* readStream(response, emptyReply(), idleTimeoutMs)
+          const raw = yield* readJson(response)
+          return replyFromMessage(raw)
+        }),
+      ),
       options,
     ).pipe(
       Effect.timeout(totalTimeoutMs),

@@ -65,8 +65,16 @@ export const assembleComputer = (
 ): Effect.Effect<RoomComputer, never, Scope.Scope> =>
   Effect.gen(function* () {
     // Counters are the room's physics and live in its database: a restart
-    // must not refund today's orders or cooldowns.
-    const limits = makeLimits(defaultLimitRules, storedLimitCounters(options.memory))
+    // must not refund today's orders or cooldowns. A damaged counter is
+    // refused and reported, never silently reset to a fresh quota.
+    const limits = makeLimits(defaultLimitRules, storedLimitCounters(options.memory), {
+      onCorrupt: (key, raw) =>
+        options.log.emit({
+          type: "limits.corrupt",
+          source: "world",
+          data: { key, raw: raw.slice(0, 200) },
+        }),
+    })
     const hub =
       options.hub ??
       (yield* makeChatHub({

@@ -1,4 +1,4 @@
-import { encodeEmbedding } from "../retrieval/embedding"
+import { encodeEmbedding, embeddingView } from "../retrieval/embedding"
 import { makeRecallStore } from "../retrieval/recall"
 import {
   type DayRow,
@@ -14,7 +14,7 @@ import {
   toNote,
   toThread,
 } from "./rows"
-import { openMemoryDatabase } from "./schema"
+import { closeMemoryDatabase, openMemoryDatabase } from "./schema"
 import { makeStateStore } from "./state"
 import { BEATS_PER_DAY } from "../../rhythm/moment"
 import { clamp } from "../../../../shared/text"
@@ -160,6 +160,10 @@ export const makeMemory = (options: MemoryOptions = {}): Memory => {
   `)
   const currentNotesStmt = db.prepare(
     `SELECT * FROM notes WHERE valid_to IS NULL AND archived_at IS NULL ORDER BY id`,
+  )
+  // Only the bytes a semantic pass compares: no row is decoded just to be read.
+  const currentNoteVectorsStmt = db.prepare(
+    `SELECT id, embedding FROM notes WHERE embedding IS NOT NULL AND valid_to IS NULL AND archived_at IS NULL ORDER BY id`,
   )
   const recentNotesStmt = db.prepare(
     `SELECT * FROM notes WHERE valid_to IS NULL AND archived_at IS NULL ORDER BY id DESC LIMIT ?`,
@@ -383,6 +387,12 @@ export const makeMemory = (options: MemoryOptions = {}): Memory => {
 
     currentNotes: () => (currentNotesStmt.all() as NoteRow[]).map(toNote),
 
+    currentNoteVectors: () =>
+      (currentNoteVectorsStmt.all() as { id: number; embedding: Uint8Array }[]).map((row) => ({
+        id: `note:${row.id}`,
+        embedding: embeddingView(row.embedding),
+      })),
+
     recentNotes: (limit) =>
       limit <= 0 ? [] : (recentNotesStmt.all(limit) as NoteRow[]).map(toNote),
 
@@ -429,6 +439,13 @@ export const makeMemory = (options: MemoryOptions = {}): Memory => {
     // groups as savepoints, so a commit may call advanceLife inside it.
     transaction: <A>(body: () => A): A => db.transaction(body)(),
 
-    close: () => db.close(),
+    // Fold the write-ahead log back into the database file after a write
+    // burst. PASSIVE never blocks a reader or writer: it checkpoints what it
+    // can and leaves the rest for the next opportunity.
+    checkpoint: () => {
+      db.run("PRAGMA wal_checkpoint(PASSIVE)")
+    },
+
+    close: () => closeMemoryDatabase(db),
   }
 }

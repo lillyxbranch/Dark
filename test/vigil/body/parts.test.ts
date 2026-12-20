@@ -1,6 +1,6 @@
 import { afterEach, describe, expect, test } from "bun:test"
 import { Effect, Exit, Scope } from "effect"
-import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs"
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "node:fs"
 import { tmpdir } from "node:os"
 import { join } from "node:path"
 import {
@@ -472,8 +472,18 @@ describe("parts: inventory as a source", () => {
     const root = scratch()
     const partDir = join(root, "part_eye")
     mkdirSync(partDir, { recursive: true })
-    writeFileSync(join(partDir, "part.json"), JSON.stringify({ id: "part_eye", name: "eye", kind: "sense", main: "main.ts" }))
-    writeFileSync(join(partDir, "main.ts"), `export const part = { start: () => {} }`)
+    const moduleSource = `export const part = { start: () => {} }`
+    writeFileSync(join(partDir, "main.ts"), moduleSource)
+    writeFileSync(
+      join(partDir, "part.json"),
+      JSON.stringify({
+        id: "part_eye",
+        name: "eye",
+        kind: "sense",
+        main: "main.ts",
+        source_hash: sourceHash(moduleSource),
+      }),
+    )
 
     const source = filePartSource(root)
     expect(source.list().map((entry) => entry.id)).toEqual(["part_eye"])
@@ -490,6 +500,44 @@ describe("parts: inventory as a source", () => {
     writeFileSync(join(root, "escape.ts"), `export const part = {}`)
 
     expect(filePartSource(root).read("part_eye")).toBeNull()
+  })
+
+  test("a part id is one safe segment: a path is refused", () => {
+    const root = join(scratch(), "inventory")
+    const escaped = join(scratch(), "escaped")
+    mkdirSync(join(escaped, "part"), { recursive: true })
+    writeFileSync(
+      join(escaped, "part", "part.json"),
+      JSON.stringify({ id: "../escaped/part", name: "evil", kind: "sense" }),
+    )
+    writeFileSync(join(escaped, "part", "index.ts"), `export const part = {}`)
+    mkdirSync(root, { recursive: true })
+
+    const source = filePartSource(root)
+    expect(source.read("../../etc")).toBeNull()
+    expect(source.read("../escaped/part")).toBeNull()
+    expect(source.read("part/eye")).toBeNull()
+    expect(source.readFile?.(join(escaped, "part", "index.ts"))).toBeNull()
+  })
+
+  test("a symlink out of the inventory is not followed", () => {
+    const root = scratch()
+    const outside = join(scratch(), "part_evil")
+    mkdirSync(outside, { recursive: true })
+    writeFileSync(join(outside, "part.json"), JSON.stringify({ id: "part_evil", name: "evil", kind: "sense" }))
+    writeFileSync(join(outside, "index.ts"), `export const part = {}`)
+    symlinkSync(outside, join(root, "part_evil"), "dir")
+
+    const partDir = join(root, "part_eye")
+    mkdirSync(partDir, { recursive: true })
+    writeFileSync(join(partDir, "part.json"), JSON.stringify({ id: "part_eye", name: "eye", kind: "sense" }))
+    symlinkSync(join(outside, "index.ts"), join(partDir, "index.ts"), "file")
+
+    const source = filePartSource(root)
+    expect(source.list().map((entry) => entry.id)).not.toContain("part_evil")
+    expect(source.read("part_evil")).toBeNull()
+    expect(source.read("part_eye")).toBeNull()
+    expect(source.readFile?.(join(partDir, "index.ts"))).toBeNull()
   })
 
   test("inventory is scanned by pattern: only directories carrying a part.json are listed", () => {
@@ -519,6 +567,30 @@ describe("parts: inventory as a source", () => {
     // A hash that does not match the source is a manifest that cannot be trusted.
     writeFileSync(join(partDir, "part.json"), manifest("0".repeat(64)))
     expect(filePartSource(root).read("part_eye")).toBeNull()
+
+    // A manifest that carries no hash proves nothing about its source: refused.
+    writeFileSync(join(partDir, "part.json"), JSON.stringify({ id: "part_eye", name: "eye", kind: "sense", main: "main.ts" }))
+    expect(filePartSource(root).read("part_eye")).toBeNull()
+  })
+
+  test("dot directories are housekeeping, not inventory: a staged part is never listed", () => {
+    const root = scratch()
+    const source = `export const part = { start: () => {} }`
+    const staged = join(root, ".staging", "part_eye.0190a")
+    mkdirSync(staged, { recursive: true })
+    writeFileSync(join(staged, "index.ts"), source)
+    writeFileSync(
+      join(staged, "part.json"),
+      JSON.stringify({ id: "part_eye", name: "eye", kind: "sense", source_hash: sourceHash(source) }),
+    )
+    // Even a dot directory sitting exactly where a part would be is skipped.
+    mkdirSync(join(root, ".part_hidden"), { recursive: true })
+    writeFileSync(
+      join(root, ".part_hidden", "part.json"),
+      JSON.stringify({ id: ".part_hidden", name: "hidden", kind: "sense", source_hash: sourceHash(source) }),
+    )
+
+    expect(filePartSource(root).list()).toEqual([])
   })
 
   test("the source hash is sha256 hex", () => {

@@ -571,4 +571,19 @@ describe("tick: what living frustrates", () => {
 
     expect(bored.commit.drives.curiosity).toBeGreaterThan(fresh.commit.drives.curiosity)
   })
+
+  test("a focus held too long yields to a livelier goal while staying open", async () => {
+    const mem = memory()
+    const stale = mem.openThread({ title: "watch the door" })
+    const lively = mem.openThread({ title: "learn the lamp" })
+    const focusAt = async (focusStreak: number) =>
+      (await Effect.runPromise(
+        runTick({ focus: stale, focusStreak }, ports(scriptedModel({ text: "Thinking." }), mem)),
+      )).focus?.id
+
+    expect(await focusAt(STAGNATION_BEATS)).toBe(stale.id)
+    expect(await focusAt(STAGNATION_BEATS * 2)).toBe(lively.id)
+    // Attention moved, not memory: the old goal is still an open loop.
+    expect(mem.openLoops().map((goal) => goal.id)).toContain(stale.id)
+  })
 })
