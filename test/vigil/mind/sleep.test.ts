@@ -4,7 +4,6 @@ import { mkdtempSync, rmSync } from "node:fs"
 import { tmpdir } from "node:os"
 import { join } from "node:path"
 import { makeMemory, type Memory } from "../../../src/vigil/mind/memory/store/memory"
-import { sleepJobs } from "../../../src/vigil/mind/sleep/schedule"
 import { autoLink, decay, MAX_LINK_PAIRS, nightly, rehearse, weekly } from "../../../src/vigil/mind/sleep/sleep"
 import { LINGER_NOTE_SUBJECT } from "../../../src/vigil/mind/tick/tools"
 import type { NotePairToJudge } from "../../../src/vigil/mind/subconscious"
@@ -528,7 +527,10 @@ describe("sleep: after a restart", () => {
     })
 
     const sleep = async (memory: Memory): Promise<void> => {
-      for (const job of sleepJobs({ memory, model })) await Effect.runPromise(job.run)
+      const ports = { memory, model }
+      for (const job of [nightly(ports), weekly(ports), decay(ports), rehearse(ports)]) {
+        await Effect.runPromise(job as Effect.Effect<unknown>)
+      }
     }
 
     try {

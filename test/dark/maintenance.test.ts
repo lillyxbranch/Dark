@@ -1,5 +1,5 @@
 import { describe, expect, test } from "bun:test"
-import { Deferred, Effect, Semaphore } from "effect"
+import { Deferred, Effect, Semaphore, Cause } from "effect"
 import { makeMaintenance } from "../../src/dark/boot/maintenance"
 import type { SleepJob } from "../../src/vigil/mind/sleep/schedule"
 import { waitFor } from "../support/fixtures"
@@ -15,7 +15,7 @@ describe("maintenance: one worker per room", () => {
         const gate = yield* Deferred.make<void>()
         maintenance.submit(
           job(
-            "nightly",
+            "day pages",
             Effect.gen(function* () {
               order.push("first started")
               yield* Deferred.await(gate)
@@ -46,7 +46,7 @@ describe("maintenance: one worker per room", () => {
         const maintenance = yield* makeMaintenance()
         maintenance.submit(
           job(
-            "nightly",
+            "day pages",
             Effect.gen(function* () {
               events.push("job started")
               writes.push("write before")
@@ -93,7 +93,7 @@ describe("maintenance: one worker per room", () => {
         const maintenance = yield* makeMaintenance({ grace: "20 millis" })
         maintenance.submit(
           job(
-            "weekly",
+            "reflection",
             Effect.gen(function* () {
               events.push("job started")
               // Ignores interruption for a quarter second: longer than the grace.
@@ -119,19 +119,19 @@ describe("maintenance: one worker per room", () => {
         const gate = yield* Deferred.make<void>()
         let running = false
         maintenance.submit(
-          job("nightly", Effect.sync(() => void (running = true)).pipe(Effect.andThen(Deferred.await(gate)))),
+          job("day pages", Effect.sync(() => void (running = true)).pipe(Effect.andThen(Deferred.await(gate)))),
         )
         // The running job is off the queue, so one waits and the next drops.
         yield* waitFor(Effect.sync(() => running))
         maintenance.submit(job("decay", Effect.void))
-        maintenance.submit(job("weekly", Effect.void))
+        maintenance.submit(job("reflection", Effect.void))
 
         yield* Deferred.succeed(gate, undefined)
         yield* maintenance.close
       }),
     )
 
-    expect(dropped).toEqual(["weekly"])
+    expect(dropped).toEqual(["reflection"])
   })
 
   test("the semaphore is one permit, shared with continuous consolidation", async () => {
@@ -145,5 +145,33 @@ describe("maintenance: one worker per room", () => {
         yield* maintenance.close
       }),
     )
+  })
+
+  test("a handed-over job can be awaited, and its failure reaches the one who handed it over", async () => {
+    const order: string[] = []
+    let failure: unknown = null
+    let workerLived = false
+    await Effect.runPromise(
+      Effect.gen(function* () {
+        const maintenance = yield* makeMaintenance()
+        yield* maintenance.run(
+          job(
+            "distillation",
+            Effect.sync(() => {
+              order.push("ran")
+            }),
+          ),
+        )
+        expect(order).toEqual(["ran"])
+        // A failed job rejects the wait, but the worker survives for the next.
+        failure = yield* maintenance
+          .run(job("linking", Effect.fail("the notes would not settle")))
+          .pipe(Effect.catchCause((cause) => Effect.succeed(Cause.squash(cause))))
+        yield* maintenance.run(job("decay", Effect.sync(() => void (workerLived = true))))
+        yield* maintenance.close
+      }),
+    )
+    expect(failure).toBe("the notes would not settle")
+    expect(workerLived).toBe(true)
   })
 })

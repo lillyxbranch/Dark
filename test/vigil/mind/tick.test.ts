@@ -3,7 +3,7 @@ import { Effect } from "effect"
 import type { Clock, Model, TickPorts, ToolCall, TurnFilerInput } from "../../../src/vigil/mind/tick/ports"
 import { TickError } from "../../../src/vigil/mind/tick/ports"
 import type { EpisodeToJudge } from "../../../src/vigil/mind/subconscious"
-import { applyTickCommit, runTick } from "../../../src/vigil/mind/tick/tick"
+import { applyTickCommit, runTick, WAKE_EFFORT_DRAIN } from "../../../src/vigil/mind/tick/tick"
 import { LINGER_STATE_KEY } from "../../../src/vigil/mind/tick/tools"
 import { filingPrompt } from "../../../src/vigil/mind/tick/filing"
 import { makeComputer } from "../../../src/vigil/body/computer/computer"
@@ -660,5 +660,39 @@ describe("tick: what living frustrates", () => {
     expect(await focusAt(STAGNATION_BEATS * 2)).toBe(lively.id)
     // Attention moved, not memory: the old goal is still an open loop.
     expect(mem.openLoops().map((goal) => goal.id)).toContain(stale.id)
+  })
+})
+
+describe("tick: the body's sleepiness", () => {
+  test("sleepiness is felt in the drive line and kept in the record", async () => {
+    const model = scriptedModel({ text: "The dark is heavy." })
+    const outcome = await Effect.runPromise(runTick({ sleepiness: 0.7 }, ports(model)))
+
+    expect(model.turns[0]?.prompt).toContain("sleepiness feels aching")
+    expect(outcome.commit.drives.sleepiness).toBe(0.7)
+  })
+
+  test("a body with no sleepiness says nothing about it", async () => {
+    const model = scriptedModel({ text: "Clear-headed." })
+    await Effect.runPromise(runTick({}, ports(model)))
+    expect(model.turns[0]?.prompt).not.toContain("sleepiness")
+  })
+
+  test("staying awake past the threshold frays coherence and spends energy", async () => {
+    const at = async (wakeEffort: number) =>
+      Effect.runPromise(
+        runTick({ wakeEffort, sleepiness: 0.6 }, ports(scriptedModel({ text: "I keep my eyes open." }))),
+      )
+    const resisting = await at(0)
+    const strained = await at(1)
+
+    expect(strained.commit.drives.coherence).toBeGreaterThan(resisting.commit.drives.coherence)
+    expect(strained.commit.drives.energy).toBeGreaterThan(resisting.commit.drives.energy)
+    // The drain is bounded: a full overrun moves each need by its constant, no more.
+    expect(strained.commit.drives.coherence - resisting.commit.drives.coherence).toBeLessThanOrEqual(
+      WAKE_EFFORT_DRAIN.coherence + 1e-9,
+    )
+    // Sleepiness itself is the body's reading, not something resistance changes.
+    expect(strained.commit.drives.sleepiness).toBe(0.6)
   })
 })

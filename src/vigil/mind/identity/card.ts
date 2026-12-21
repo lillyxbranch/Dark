@@ -10,7 +10,15 @@ export const DRIVE_NAMES = ["survival", "energy", "curiosity", "coherence", "soc
 export type DriveName = (typeof DRIVE_NAMES)[number]
 
 /** Drive levels live in 0..1: 0 is satisfied, 1 is screaming. */
-export type DriveLevels = Readonly<Record<DriveName, number>>
+export type DriveLevels = Readonly<Record<DriveName, number>> & {
+  /**
+   * The sleepiness drive, when the body has one: the day's darkness plus the
+   * homeostatic pressure. It rides in the same drive record and is rendered
+   * with the needs, but it is not one of them - it is set by the sleep body,
+   * not satisfied by living.
+   */
+  readonly sleepiness?: number
+}
 
 export interface WorldView {
   /** The world the entity lives in. */

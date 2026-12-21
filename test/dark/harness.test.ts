@@ -4,12 +4,14 @@ import { mkdtempSync, rmSync } from "node:fs"
 import { tmpdir } from "node:os"
 import { join } from "node:path"
 import { enqueueOperatorNotes, BREATH_STATE_KEY, startLife } from "../../src/dark/boot/life"
+import { SLEEP_BODY_KEY, SLEEP_PRESSURE_KEY } from "../../src/dark/boot/sleep"
+import { encodeSleepPressure } from "../../src/vigil/mind/sleep/pressure"
+import { defaultBreathConfig } from "../../src/vigil/mind/rhythm/breathing"
 import type { VigilEvent } from "../../src/dark/logging/event"
 import { makeEventLog } from "../../src/dark/logging/event-log"
 import { makeMemory } from "../../src/vigil/mind/memory/store/memory"
 import { localDayName } from "../../src/vigil/mind/rhythm/moment"
 import type { Savant } from "../../src/providers/subq/savant"
-import type { Cron } from "../../src/vigil/mind/sleep/schedule"
 import { NOW } from "../support/fixtures"
 import { reportingUsage, scriptedModel } from "../support/ports"
 import { memorySink } from "../support/sinks"
@@ -34,13 +36,6 @@ test(
     const log = makeEventLog({ jsonl, tail: memorySink() })
     const memory = makeMemory({ now: () => NOW })
     const world = mkdtempSync(join(tmpdir(), "dark-harness-"))
-    const specs: string[] = []
-    const cron: Cron = {
-      schedule: (spec) => {
-        specs.push(spec)
-        return { stop: () => {} }
-      },
-    }
     const model = scriptedModel({ text: "I woke up and noticed the lamp arrived. I want to know my room." })
     const reporting = reportingUsage(model, { input: 120, output: 30, reasoning: 12 })
     const savant: Savant = {
@@ -68,7 +63,6 @@ test(
             notes: ["the lamp arrived"],
             model: savant,
             decide: () => Effect.succeed([]),
-            cron,
           }).pipe(Scope.provide(scope))
 
           const deadline = Date.now() + 60_000
@@ -120,8 +114,127 @@ test(
     expect(memory.openLoops().map((thread) => thread.title)).toEqual(["know my room"])
     expect(memory.readState("breath")).not.toBeNull()
 
-    // Sleep was put on the cron, not run tonight.
-    expect(specs).toHaveLength(4)
+    // Sleep is the body's now: its pressure was felt and kept, no cron fired.
+    expect(memory.readState("sleep.pressure")).not.toBeNull()
+  },
+  { timeout: 120_000 },
+)
+
+test(
+  "a body at full pressure sleeps instead of thinking: the inbox waits and the night runs",
+  async () => {
+    const jsonl = memorySink()
+    const log = makeEventLog({ jsonl, tail: memorySink() })
+    const memory = makeMemory({ now: () => NOW })
+    const world = mkdtempSync(join(tmpdir(), "dark-harness-"))
+    const model = scriptedModel({ text: "I should not be asked to think." })
+    const savant: Savant = {
+      ...model,
+      generate: () =>
+        Effect.succeed(
+          JSON.stringify({
+            episode: "I should not be asked to think.",
+            linger: null,
+            openLoops: { add: [], complete: [], abandon: [] },
+            focus: null,
+          }),
+        ),
+    }
+    // A body that has been awake far too long: the next beat is forced sleep.
+    memory.writeState(SLEEP_PRESSURE_KEY, encodeSleepPressure({ wake: 1, effort: 0, backlog: 0 }))
+
+    try {
+      await Effect.runPromise(
+        Effect.gen(function* () {
+          const scope = yield* Scope.make()
+          yield* startLife({
+            log,
+            memory,
+            roomId: "room-test",
+            worldDir: world,
+            notes: ["the lamp arrived"],
+            model: savant,
+            decide: () => Effect.succeed([]),
+            breath: { baseMs: 1, floorMs: 1, ceilingMs: 1 },
+          }).pipe(Scope.provide(scope))
+
+          const deadline = Date.now() + 60_000
+          while (!jsonl.text().includes('"type":"vigil.sleep.fell"')) {
+            if (Date.now() > deadline) throw new Error(`the room never slept:\n${jsonl.text()}`)
+            yield* Effect.sleep("10 millis")
+          }
+          yield* Scope.close(scope, Exit.void)
+        }),
+      )
+    } finally {
+      rmSync(world, { recursive: true, force: true })
+    }
+
+    // The beat was the night's: no waking turn was asked of the mind.
+    expect(jsonl.text()).not.toContain('"type":"vigil.tick"')
+    expect(model.turns).toHaveLength(0)
+    // The inbox was held, not consumed: it waits for waking.
+    expect(memory.pendingInbox().map((entry) => entry.item)).toEqual(["the lamp arrived"])
+    // The body's state was kept, and the night spent none of the waking breath.
+    expect(memory.readState(SLEEP_BODY_KEY)).not.toBeNull()
+    const breath = JSON.parse(memory.readState(BREATH_STATE_KEY) ?? "{}") as { spent?: number }
+    expect(breath.spent ?? 0).toBe(0)
+  },
+  { timeout: 120_000 },
+)
+
+test(
+  "staying awake past what the light allows slows the breath",
+  async () => {
+    const jsonl = memorySink()
+    const log = makeEventLog({ jsonl, tail: memorySink() })
+    const memory = makeMemory({ now: () => NOW })
+    const world = mkdtempSync(join(tmpdir(), "dark-harness-"))
+    const model = scriptedModel({ text: "I keep my eyes open." })
+    const savant: Savant = {
+      ...model,
+      generate: () =>
+        Effect.succeed(
+          JSON.stringify({
+            episode: "I keep my eyes open.",
+            linger: null,
+            openLoops: { add: [], complete: [], abandon: [] },
+            focus: null,
+          }),
+        ),
+    }
+    // Well past the upper threshold, but short of the floor that forces sleep.
+    memory.writeState(SLEEP_PRESSURE_KEY, encodeSleepPressure({ wake: 0.9, effort: 0, backlog: 0 }))
+
+    try {
+      await Effect.runPromise(
+        Effect.gen(function* () {
+          const scope = yield* Scope.make()
+          yield* startLife({
+            log,
+            memory,
+            roomId: "room-test",
+            worldDir: world,
+            model: savant,
+            decide: () => Effect.succeed([]),
+            breath: { baseMs: 1, floorMs: 1, ceilingMs: 60_000 },
+          }).pipe(Scope.provide(scope))
+
+          const deadline = Date.now() + 60_000
+          while (!jsonl.text().includes('"type":"vigil.tick"')) {
+            if (Date.now() > deadline) throw new Error(`the room never lived:\n${jsonl.text()}`)
+            yield* Effect.sleep("10 millis")
+          }
+          yield* Scope.close(scope, Exit.void)
+        }),
+      )
+    } finally {
+      rmSync(world, { recursive: true, force: true })
+    }
+
+    // The strain sets the slowest pace, whatever Snap would have chosen.
+    const breath = JSON.parse(memory.readState(BREATH_STATE_KEY) ?? "{}") as { intervalMs?: number }
+    expect(breath.intervalMs).toBe(defaultBreathConfig.paceMs.quiet)
   },
   { timeout: 120_000 },
 )
@@ -133,7 +246,6 @@ test(
     const log = makeEventLog({ jsonl, tail: memorySink() })
     const memory = makeMemory({ now: () => NOW })
     const world = mkdtempSync(join(tmpdir(), "dark-harness-"))
-    const cron: Cron = { schedule: () => ({ stop: () => {} }) }
     const model = scriptedModel({ text: "I am running on fumes." })
     const savant: Savant = {
       ...model,
@@ -165,7 +277,6 @@ test(
             worldDir: world,
             model: savant,
             decide: () => Effect.succeed([]),
-            cron,
             breath: { dailyBudget: 1_000, costPerTick: 1_000 },
           }).pipe(Scope.provide(scope))
 
@@ -193,7 +304,6 @@ test(
     const log = makeEventLog({ jsonl, tail: memorySink() })
     const memory = makeMemory({ now: () => NOW })
     const world = mkdtempSync(join(tmpdir(), "dark-harness-"))
-    const cron: Cron = { schedule: () => ({ stop: () => {} }) }
     const model = scriptedModel({ text: "One last thought." })
     const savant: Savant = {
       ...model,
@@ -220,7 +330,6 @@ test(
             worldDir: world,
             model: savant,
             decide: () => Effect.succeed([]),
-            cron,
             // One beat's nominal cost is the whole day: the hard stop ends it.
             breath: { dailyBudget: 1, costPerTick: 1, hardStop: true },
             onStopped: Effect.sync(() => {
@@ -255,7 +364,6 @@ test(
     const log = makeEventLog({ jsonl, tail: memorySink() })
     const memory = makeMemory({ now: () => NOW })
     const world = mkdtempSync(join(tmpdir(), "dark-harness-"))
-    const cron: Cron = { schedule: () => ({ stop: () => {} }) }
     const model = scriptedModel({ text: "I am back." })
     const savant: Savant = {
       ...model,
@@ -289,7 +397,6 @@ test(
             worldDir: world,
             model: savant,
             decide: () => Effect.succeed([]),
-            cron,
             // The floor, so the second beat comes right after the first.
             breath: { baseMs: 1, floorMs: 1, ceilingMs: 1 },
           }).pipe(Scope.provide(scope))

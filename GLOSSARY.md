@@ -56,7 +56,8 @@ How an experience felt: positive or negative, with intensity.
 
 A felt need (survival, energy, curiosity, coherence, social) held as an internal
 level between 0 and 1 that drifts over time and is rendered to Vigil as felt
-prose, never numeric HUD meters.
+prose, never numeric HUD meters. Sleepiness rides in the same record, but the
+body sets it rather than living satisfying it.
 
 ## Thread
 
@@ -92,8 +93,21 @@ A nightly summary of one day's episodes.
 
 ## Consolidation
 
-The "sleep" work: day pages, fact extraction, auto-linking, reflection, decay and
-rehearsal.
+The "sleep" work: day pages, fact extraction, deduplication, auto-linking,
+reflection, decay and rehearsal. It runs from the night's queue inside sleep
+beats, one bounded task at a time.
+
+## Sleep pressure
+
+The homeostatic part of sleepiness, named by its sources: `wake` (lived waking
+beats), `effort` (what the waking stretch spent and touched) and `backlog`
+(undistilled episodes and days not yet slept over). Persisted between lives.
+
+## Sleepiness
+
+The felt drive made of the day's darkness and sleep pressure. It is resistible
+at a cost - a slower breath, a fraying hold on attention, rising frustration -
+but the body wins at full pressure or after a day and a half awake.
 
 ## Self-model
 

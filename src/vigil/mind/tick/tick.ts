@@ -1,6 +1,7 @@
 import { Deferred, Duration, Effect } from "effect"
 import type { Episode, EpisodeInput, Thread } from "../memory/store/memory"
 import { identityCard, type DriveLevels, type IdentityCard } from "../identity/card"
+import { clamp01 } from "../../../shared/text"
 import { attend, nextFocus, sharedWords, type PendingThread, type ProjectedThread } from "../limbic/attention"
 import type { BreathPace } from "../rhythm/breathing"
 import { timeOfDayOf } from "../rhythm/daylight"
@@ -90,6 +91,17 @@ export interface TickInput {
    * earlier attempts failed. The same work keeps its identity across retries.
    */
   readonly attempt?: number
+  /**
+   * How sleepy the body is, 0..1: the day's darkness plus homeostatic
+   * pressure. It joins the drive record for this beat and is felt, never
+   * counted.
+   */
+  readonly sleepiness?: number
+  /**
+   * How far staying awake has overrun what the light allows, 0..1. Above zero
+   * it drains coherence and energy: resistance is possible, but it costs.
+   */
+  readonly wakeEffort?: number
 }
 
 /** What one tick leaves behind: its autonomic filing, the commit it computed, and how I feel now. */
@@ -280,6 +292,16 @@ export const withBudget = (drives: DriveLevels, energy: number | undefined): Dri
 }
 
 /**
+ * How much a fully overrun waking state drains the mind per beat: staying up
+ * past what the light allows is possible, but coherence and energy pay for it.
+ */
+export const WAKE_EFFORT_DRAIN = { coherence: 0.12, energy: 0.18 } as const
+
+/** Put the body's sleepiness into the drive record, clamped to a drive. */
+const withSleepiness = (drives: DriveLevels, sleepiness: number | undefined): DriveLevels =>
+  sleepiness === undefined ? drives : { ...drives, sleepiness: clamp01(sleepiness) }
+
+/**
  * One heartbeat of Vigil's life, run entirely against ports.
  *
  * Vigil wakes into felt working memory with ONLY external world/computer tools
@@ -308,8 +330,9 @@ export const runTick = (
         : normalizeLevels(persisted.levels, identity.drives)
     const elapsed = persisted === null ? 0 : now.getTime() - Date.parse(persisted.updatedAt)
     // The day's budget is part of how I feel before I act: an exhausted breath
-    // is felt during the turn, not only discovered after it.
-    const felt = withBudget(drift(remembered, elapsed), input.energy)
+    // is felt during the turn, not only discovered after it. Sleepiness joins
+    // the record too - the body's pressure is felt before it is acted on.
+    const felt = withSleepiness(withBudget(drift(remembered, elapsed), input.energy), input.sleepiness)
 
     const inboxLines = (input.inbox ?? []).map(perceptionText)
     // Everything this tick is looking for, recalled together once: what woke
@@ -353,6 +376,7 @@ export const runTick = (
       carried: input.focus !== undefined && input.focus !== null && !isPending(input.focus) ? input.focus : null,
       inbox: inboxLines,
       ...(input.focusStreak === undefined ? {} : { focusStreak: input.focusStreak }),
+      ...(input.wakeEffort === undefined ? {} : { wakeEffort: input.wakeEffort }),
       ...(tickJudgment === undefined ? {} : { relevanceOverrides: tickJudgment.relevance }),
     })
 
@@ -487,9 +511,22 @@ export const runTick = (
       failedOrders: refusals.filter((action) => action.name.startsWith("amazon.")).length,
       stagnated: (input.focusStreak ?? 0) >= STAGNATION_BEATS,
     }
-    const drives = withBudget(
-      frustrate(satisfy(felt, satisfactionOf(lived)), frustrationOf(lived)),
-      input.energy,
+    const drives = withSleepiness(
+      withBudget(
+        (() => {
+          const livedDrives = frustrate(satisfy(felt, satisfactionOf(lived)), frustrationOf(lived))
+          const effort = clamp01(input.wakeEffort ?? 0)
+          if (effort === 0) return livedDrives
+          // Resistance is possible above the threshold, but it is paid for:
+          // the mind frays and the body's reserve runs down.
+          return frustrate(livedDrives, {
+            coherence: WAKE_EFFORT_DRAIN.coherence * effort,
+            energy: WAKE_EFFORT_DRAIN.energy * effort,
+          })
+        })(),
+        input.energy,
+      ),
+      input.sleepiness,
     )
 
     const ts = now.toISOString()

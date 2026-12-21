@@ -176,8 +176,11 @@ export const assembleWorkingMemory = (input: AssembleInput): WorkingMemory => {
   }
 }
 
-const driveLine = (drives: DriveLevels): string =>
-  DRIVE_NAMES.map((name) => `${name} feels ${feelDrive(drives[name])}`).join("; ") + "."
+const driveLine = (drives: DriveLevels): string => {
+  const needs = DRIVE_NAMES.map((name) => `${name} feels ${feelDrive(drives[name])}`)
+  if (drives.sleepiness !== undefined) needs.push(`sleepiness feels ${feelDrive(drives.sleepiness)}`)
+  return needs.join("; ") + "."
+}
 
 /** The need that is loudest right now; ties go to the first drive named. */
 export const loudestDrive = (drives: DriveLevels): DriveName =>

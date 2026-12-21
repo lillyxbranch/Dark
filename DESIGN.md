@@ -141,7 +141,7 @@ senses ─► inbox ─► ┌────────────── tick lo
 - **Conscious turn:** bounded tool-calling loop on Savant; ends naturally when Vigil finishes speaking/acting (no `rest` tool).
 - **Autonomic post-tick filing:** after the turn, the subconscious automatically distills the episode, scores importance and valence (Snap), updates or opens threads, matches focus, and checks for organic self-model drift.
 - **Memory layers (SQLite):** working memory, episodic (`episodes`), semantic & procedural (`notes`, versioned with `valid_from`/`valid_to`), associative `links`, `threads`, `days`, `parts`, and `life`. Hybrid FTS5 + vector recall with RRF and recency × importance × relevance × retention reranking.
-- **Sleep consolidation (`Bun.cron`):** nightly day pages, fact/reflection extraction, auto-linking, weekly reflection, exponential retention decay (`R = exp(-Δt / S)`), and periodic rehearsal.
+- **Sleep consolidation:** driven by the body's two-process state on the heartbeat - homeostatic pressure (wake + effort + backlog) and the day's light set when the room sleeps and wakes. The night runs a persisted queue of day pages, fact/reflection extraction, deduplication, auto-linking, weekly reflection, retention decay and rehearsal; there is no wall-clock cron.
 
 ---
 

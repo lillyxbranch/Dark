@@ -1,4 +1,4 @@
-import { Cause, Clock as EffectClock, type Duration, Effect, Exit, Queue, Ref, Scope, Stream, type Semaphore } from "effect"
+import { Cause, Clock as EffectClock, Duration, Effect, Exit, Queue, Ref, Scope, Stream, type Semaphore } from "effect"
 import { join } from "node:path"
 import {
   applyPace,
@@ -44,13 +44,15 @@ import type { ProviderCall } from "../../providers/subq/http"
 import { makeSavant, type Savant } from "../../providers/subq/savant"
 import { makeSnap } from "../../providers/subq/snap"
 import { sleepModelFrom } from "../../vigil/mind/sleep/model"
-import { bunCron, scheduleSleep, sleepJobs, type Cron } from "../../vigil/mind/sleep/schedule"
-import { asRecord, readJsonState } from "../../shared/read"
+import { closeDayPages, decay, distillEpisodes, linkNotes, mergeDuplicates, reflect, rehearse, sweep } from "../../vigil/mind/sleep/sleep"
+import type { SleepTaskName } from "../../vigil/mind/sleep/schedule"
+import { readJsonState } from "../../shared/read"
 import { bootstrap } from "../../vigil/mind/identity/card"
 import { makeSelfModel, selfRevisedEvent } from "../../vigil/mind/identity/self-model"
 import { assembleComputer } from "./computer"
 import { LAST_SLEEP_DAY_KEY, makeConsolidator } from "./consolidation"
 import { makeMaintenance } from "./maintenance"
+import { makeSleeper, sleepReserveOf } from "./sleep"
 import type { ChatHub } from "../services/chat/bus"
 
 export { LAST_SLEEP_DAY_KEY }
@@ -102,8 +104,6 @@ export interface LifeOptions {
    */
   readonly onStopped?: Effect.Effect<void>
   readonly limits?: TickLimits
-  /** Where sleep jobs are placed; defaults to the in-process Bun.cron. */
-  readonly cron?: Cron
   /**
    * The tick's mind; defaults to the Savant client reading the API key from
    * the environment. Tests hand in a scripted Savant.
@@ -587,6 +587,35 @@ export const startLife = (options: LifeOptions): Effect.Effect<void, never, Scop
       semaphore: maintenance.semaphore,
     })
 
+    // The night's work, run from the body's sleep beats: each task is one
+    // bounded job of consolidation, handed to the room's one worker. The
+    // queue, the pressure and the reserve are the sleeper's own state.
+    const sleepPorts = { memory, model: sleepModel, judgeLinks: judged.judgeLinks, today: localDay }
+    const nightJobs: Record<SleepTaskName, Effect.Effect<unknown, unknown>> = {
+      "day pages": closeDayPages(sleepPorts),
+      distillation: distillEpisodes(sleepPorts),
+      deduplication: mergeDuplicates(memory, judged.judgeLinks),
+      linking: linkNotes(sleepPorts),
+      reflection: reflect(sleepPorts),
+      decay: decay(sleepPorts),
+      rehearsal: rehearse(sleepPorts),
+      housekeeping: Effect.gen(function* () {
+        const now = yield* clock.now()
+        return sweep(memory, now)
+      }),
+    }
+    const sleeper = yield* makeSleeper({
+      memory,
+      log,
+      maintenance,
+      jobs: nightJobs,
+      reserve: sleepReserveOf(breathConfig.dailyBudget),
+      costPerTask: breathConfig.costPerTick,
+      localBeat: currentLife().livedTicks,
+      missedBeats: reconciled.missedBeats,
+      tokensPerDay: breathConfig.dailyBudget,
+    })
+
     const tick = (inputs: readonly PerceivedInput[]) =>
       Effect.gen(function* () {
         // The tick's identity is its ordinal: a retry keeps it, a lived tick
@@ -594,6 +623,9 @@ export const startLife = (options: LifeOptions): Effect.Effect<void, never, Scop
         // the tick - inputs included - carries it in the envelope.
         tickNumber = currentLife().livedTicks + 1
         log.setContext({ tick: tickNumber })
+        // The body speaks first: a sleeping beat is the night's, not a waking
+        // turn, and it decides on its own when the night is over.
+        const sleep = yield* sleeper.begin(currentLife().livedTicks)
         yield* Effect.sync(() => {
           for (const input of inputs) {
             log.emit({ type: "vigil.input", source: "vigil", data: { sense: input.sense, text: input.text } })
@@ -604,6 +636,9 @@ export const startLife = (options: LifeOptions): Effect.Effect<void, never, Scop
         yield* Effect.sync(() => {
           for (const input of inputs) memory.enqueueInbox({ item: input.text, source: input.sense })
         })
+        // Asleep: the night's work already ran, and the waking turn does not.
+        // Nothing is charged to the waking breath for it.
+        if (sleep.asleep) return 0
         const lived = yield* tickOnce({
           memory,
           clock,
@@ -632,7 +667,16 @@ export const startLife = (options: LifeOptions): Effect.Effect<void, never, Scop
                 }),
               )
               const outcome = yield* runTick(
-                { ...input, focus: current, focusStreak: currentStreak, sections, attempt, energy },
+                {
+                  ...input,
+                  focus: current,
+                  focusStreak: currentStreak,
+                  sections,
+                  attempt,
+                  energy,
+                  sleepiness: sleep.sleepiness,
+                  wakeEffort: sleep.wakeEffort,
+                },
                 { model: savant, memory, world, clock, self, subconscious: judged, filer },
                 options.limits ?? defaultTickLimits,
               )
@@ -668,11 +712,19 @@ export const startLife = (options: LifeOptions): Effect.Effect<void, never, Scop
           const nextPace = lived.outcome.pace
           yield* Ref.update(breath, (before) => applyPace(before, nextPace, breathConfig))
         }
-        yield* maybeConsolidate(lived.life.livedTicks, localDay())
+        // Staying awake past what the light allows is possible, but the body
+        // slows the rhythm for it: resistance is paid in pace.
+        if (sleep.wakeEffort > 0) {
+          yield* Ref.update(breath, (before) => applyPace(before, "quiet", breathConfig))
+        }
+        // What this waking beat spent and touched feeds the pressure that
+        // decides the next sleep.
         const spentNow =
           lived.outcome.usage === undefined
             ? breathConfig.costPerTick
             : lived.outcome.usage.input + lived.outcome.usage.output
+        yield* sleeper.lived({ tokens: spentNow, toolCalls: lived.outcome.toolCalls })
+        yield* maybeConsolidate(lived.life.livedTicks, localDay())
         const energy = energyNeedOf(spend(yield* Ref.get(breath), spentNow, localDay()), breathConfig)
         yield* Effect.sync(() =>
           log.emit({
@@ -722,6 +774,10 @@ export const startLife = (options: LifeOptions): Effect.Effect<void, never, Scop
       // Working memory carries at most this many inputs; the rest stay in
       // the inbox and wake the next tick immediately.
       maxInputsPerTick: MAX_INBOX,
+      // Sleep holds the inbox and keeps its own fixed cadence: neither input
+      // nor budget may stretch or cut a night short.
+      resting: sleeper.asleep,
+      restInterval: Duration.millis(breathConfig.baseMs),
       tick,
       onStopped: Effect.gen(function* () {
         const final = yield* Ref.get(breath)
@@ -753,45 +809,10 @@ export const startLife = (options: LifeOptions): Effect.Effect<void, never, Scop
         }),
     }).pipe(Effect.forkScoped)
 
-    // Sleep: the subconscious on the in-process cron as a safety net alongside
-    // continuous mini-consolidation. Each job is idempotent, so a restart only
-    // means the next run picks up whatever was missed. The cron callback only
-    // enqueues; the maintenance worker runs the job.
-    const cronJobs = scheduleSleep(
-      sleepJobs({ memory, model: sleepModel, judgeLinks: judged.judgeLinks, today: localDay }).map((job) => ({
-        name: job.name,
-        run: job.run.pipe(
-          Effect.tap((report) =>
-            Effect.sync(() => {
-              const payload = asRecord(report) ?? {}
-              log.emit({
-                type: `vigil.sleep.${job.name}`,
-                source: "vigil",
-                data: { ...payload },
-              })
-              const linkSummary = asRecord(payload.linkSummary)
-              if (job.name === "nightly" && linkSummary !== null) {
-                log.emit({
-                  type: "sleep.links",
-                  source: "vigil",
-                  data: { ...linkSummary },
-                })
-              }
-            }),
-          ),
-        ),
-      })),
-      options.cron ?? bunCron,
-      (job) => {
-        maintenance.submit(job)
-      },
-    )
-    // Shutdown order, made explicit: the cron stops first (nothing new fires),
-    // then the queue ends and the worker's running job is interrupted and
-    // awaited within its grace period - all before the mind closes.
-    yield* Effect.addFinalizer(() =>
-      Effect.sync(() => cronJobs.forEach((job) => job.stop())).pipe(Effect.ensuring(maintenance.close)),
-    )
+    // Shutdown order: the worker stops taking jobs, its running task is
+    // interrupted and awaited within the grace period - all before the mind
+    // closes. Sleep itself is beat-driven now, so there is no cron to stop.
+    yield* Effect.addFinalizer(() => maintenance.close)
 
     yield* Effect.sync(() => log.emit({ type: "vigil.ready", source: "vigil", data: {} }))
     yield* Effect.addFinalizer(() => Effect.sync(() => log.emit({ type: "vigil.shutdown", source: "vigil", data: {} })))

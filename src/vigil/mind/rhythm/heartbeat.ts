@@ -33,6 +33,14 @@ interface HeartbeatShape<A> {
   /** What one beat spends; defaults to the breath's nominal cost. */
   readonly cost?: number
   /**
+   * Whether the beat is resting (asleep). While resting, arriving input is
+   * held in the inbox instead of drained, and the wait is the fixed rest
+   * interval rather than the waking breath.
+   */
+  readonly resting?: Effect.Effect<boolean>
+  /** The fixed wait between resting beats; defaults to `interval`. */
+  readonly restInterval?: Duration.Input
+  /**
    * Runs once when the configured hard stop ends the loop, before it returns.
    * Without a hard stop it never runs: the heartbeat lives until interrupted.
    */
@@ -115,7 +123,9 @@ export const heartbeat = <A = never>(options: HeartbeatOptions<A>): Effect.Effec
 
     const beat = () =>
       Effect.gen(function* () {
-        const input = inbox === undefined ? [] : yield* inbox.drain(options.maxInputsPerTick)
+        // Rest holds the inbox: what arrives while asleep waits for waking.
+        const resting = options.resting === undefined ? false : yield* options.resting
+        const input = resting || inbox === undefined ? [] : yield* inbox.drain(options.maxInputsPerTick)
         // Dawn rolls the budget before the beat is lived, so the first beat of
         // a new local day wakes with a full one instead of yesterday's dregs.
         // Nothing is emitted: the spend below saves the settled state anyway.
@@ -147,6 +157,13 @@ export const heartbeat = <A = never>(options: HeartbeatOptions<A>): Effect.Effec
       })
 
     const wait = Effect.gen(function* () {
+      // Rest has its own cadence: fixed, never stretched by input, idling or
+      // the day's budget. The waking breath is left exactly as it was.
+      const resting = options.resting === undefined ? false : yield* options.resting
+      if (resting) {
+        yield* Effect.sleep(options.restInterval ?? options.interval)
+        return
+      }
       const current = beating
       const before = current === null ? undefined : yield* Ref.get(current.breath)
       const interval =

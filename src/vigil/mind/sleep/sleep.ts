@@ -173,21 +173,16 @@ const noteSourceIds = (
 }
 
 /**
- * The nightly consolidation: write up every day that has ended since its page
- * was written, distill undistilled episodes into notes, then link what belongs
- * together.
+ * Write up every day that has ended since its page was written: one page per
+ * day, once, and only from the episodes it read.
  *
  * A day is written up once and is final afterwards. The day being lived keeps
  * its running digest instead - it is never summarized mid-day, so a hundred
  * episodes cost one page call, at the end, not one per batch. The final write
  * carries the last episode it saw, so a page can never close over an episode
  * written while the model was thinking.
- *
- * Everything is derived from what memory already holds, so a restart changes
- * nothing: a written-up day is skipped, a distilled episode is skipped, and a
- * link that exists is not duplicated.
  */
-export const nightly = (ports: SleepPorts): Effect.Effect<NightlyReport, unknown> =>
+export const closeDayPages = (ports: SleepPorts): Effect.Effect<readonly string[], unknown> =>
   Effect.gen(function* () {
     const days: string[] = []
     const today = ports.today?.()
@@ -205,32 +200,53 @@ export const nightly = (ports: SleepPorts): Effect.Effect<NightlyReport, unknown
       })
       if (written.consolidatedAt !== null) days.push(day)
     }
+    return days
+  })
 
-    const notes: string[] = []
+/**
+ * Distill undistilled episodes into notes, a bounded batch at a time. One
+ * durable step: the notes and the marks that say they are safe land together,
+ * so a crash can never sleep over an episode without its note.
+ */
+export const distillEpisodes = (ports: SleepPorts): Effect.Effect<readonly string[], unknown> =>
+  Effect.gen(function* () {
     const undistilled = ports.memory.undistilledEpisodes(EXTRACTION_LIMIT)
-    if (undistilled.length > 0) {
-      const sourceIds = undistilled.map((episode) => episode.id)
-      const activeTensions = ports.memory.contradictions(5)
-      const extracted = yield* ports.model.extract(undistilled, activeTensions)
-      // One durable step: the notes and the marks that say they are safe land
-      // together, so a crash can never sleep over an episode without its note.
-      const written = ports.memory.transaction(() => {
-        const ids = extracted.map(
-          (entry) =>
-            ports.memory.writeNote({
-              kind: entry.kind,
-              subject: entry.subject,
-              text: entry.text,
-              sourceIds: noteSourceIds(entry, undistilled, sourceIds),
-            }).id,
-        )
-        ports.memory.markDistilled(sourceIds)
-        return ids
-      })
-      notes.push(...written)
-    }
+    if (undistilled.length === 0) return []
+    const sourceIds = undistilled.map((episode) => episode.id)
+    const activeTensions = ports.memory.contradictions(5)
+    const extracted = yield* ports.model.extract(undistilled, activeTensions)
+    return ports.memory.transaction(() => {
+      const ids = extracted.map(
+        (entry) =>
+          ports.memory.writeNote({
+            kind: entry.kind,
+            subject: entry.subject,
+            text: entry.text,
+            sourceIds: noteSourceIds(entry, undistilled, sourceIds),
+          }).id,
+      )
+      ports.memory.markDistilled(sourceIds)
+      return ids
+    })
+  })
 
-    const linkReport = yield* autoLinkWithSnap(ports.memory, ports.judgeLinks)
+/** Link notes that belong together, by Snap when it can judge, else by shared words. */
+export const linkNotes = (ports: SleepPorts): Effect.Effect<AutoLinkReport> =>
+  autoLinkWithSnap(ports.memory, ports.judgeLinks)
+
+/**
+ * The nightly consolidation: write up every day that has ended, distill
+ * undistilled episodes into notes, then link what belongs together.
+ *
+ * Everything is derived from what memory already holds, so a restart changes
+ * nothing: a written-up day is skipped, a distilled episode is skipped, and a
+ * link that exists is not duplicated.
+ */
+export const nightly = (ports: SleepPorts): Effect.Effect<NightlyReport, unknown> =>
+  Effect.gen(function* () {
+    const days = yield* closeDayPages(ports)
+    const notes = yield* distillEpisodes(ports)
+    const linkReport = yield* linkNotes(ports)
     // The night's writes are done: fold the WAL back into the database file so
     // a long life does not leave a growing journal behind.
     ports.memory.checkpoint()
@@ -445,22 +461,29 @@ export const mergeDuplicates = (
  * existing reflection under that subject means the week was already thought
  * through - even after a restart, because the check lives in memory itself.
  */
-export const weekly = (ports: SleepPorts): Effect.Effect<WeeklyReport, unknown> =>
+export const reflect = (ports: SleepPorts): Effect.Effect<string | null, unknown> =>
   Effect.gen(function* () {
-    const merged = yield* mergeDuplicates(ports.memory, ports.judgeLinks)
     const pages = ports.memory.dayPages()
     const latest = pages[pages.length - 1]
-    if (latest === undefined) return { reflection: null, merged }
+    if (latest === undefined) return null
     const subject = reflectionSubject(latest.day)
-    if (ports.memory.rememberAbout(subject).current.length > 0) return { reflection: null, merged }
+    if (ports.memory.rememberAbout(subject).current.length > 0) return null
 
     const text = yield* ports.model.reflect(pages)
-    if (text === null || text.trim().length === 0) return { reflection: null, merged }
+    if (text === null || text.trim().length === 0) return null
     const cleaned = text.trim()
     const note = ports.memory.writeNote({ kind: "reflection", subject, text: cleaned })
     ports.memory.enqueueInbox({
       source: "reflection",
       item: `A thought from looking back over my week: ${cleaned}`,
     })
-    return { reflection: note.id, merged }
+    return note.id
+  })
+
+/** A week's sleep: merge what says the same thing, then reflect across the pages. */
+export const weekly = (ports: SleepPorts): Effect.Effect<WeeklyReport, unknown> =>
+  Effect.gen(function* () {
+    const merged = yield* mergeDuplicates(ports.memory, ports.judgeLinks)
+    const reflection = yield* reflect(ports)
+    return { reflection, merged }
   })

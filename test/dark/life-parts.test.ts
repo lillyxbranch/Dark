@@ -8,7 +8,6 @@ import { makeEventLog } from "../../src/dark/logging/event-log"
 import type { Savant } from "../../src/providers/subq/savant"
 import { makeMemory } from "../../src/vigil/mind/memory/store/memory"
 import { sourceHash } from "../../src/vigil/body/parts/loader"
-import type { Cron } from "../../src/vigil/mind/sleep/schedule"
 import { NOW } from "../support/fixtures"
 import { scriptedModel } from "../support/ports"
 import { memorySink } from "../support/sinks"
@@ -39,7 +38,6 @@ test.skipIf(!hasBwrap)(
     // The mind remembers wearing it, so the boot restores it.
     memory.setPart("part_mood", true, new Date(NOW).toISOString())
 
-    const cron: Cron = { schedule: () => ({ stop: () => {} }) }
     const scripted = scriptedModel({ text: "I sit quietly and listen." })
     const savant: Savant = {
       ...scripted,
@@ -64,7 +62,6 @@ test.skipIf(!hasBwrap)(
             worldDir: world,
             model: savant,
             decide: () => Effect.succeed([]),
-            cron,
           }).pipe(Scope.provide(scope))
 
           const deadline = Date.now() + 90_000

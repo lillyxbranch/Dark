@@ -138,8 +138,7 @@ describe("heartbeat: the loop that never stops by itself", () => {
     expect(result.slice(1).flat()).toEqual(["a", "b", "c", "d", "e"])
   })
 
-  test("a batch is capped per tick and the remainder waits in order", async () => {
-    const program = Effect.gen(function* () {
+  test("a batch is capped per tick and the remainder waits in order", async () => {    const program = Effect.gen(function* () {
       const inbox = yield* makeInbox<number>()
       const ticks = yield* Ref.make<readonly (readonly number[])[]>([])
       const fiber = yield* heartbeat({
@@ -161,6 +160,66 @@ describe("heartbeat: the loop that never stops by itself", () => {
     const result = await Effect.runPromise(Effect.provide(program, TestClock.layer()))
     expect(result.slice(1).flat()).toEqual([1, 2, 3, 4, 5])
     expect(result.slice(1).every((batch) => batch.length <= 2)).toBe(true)
+  })
+
+  test("resting holds the inbox and keeps a fixed cadence, whatever the breath", async () => {
+    const program = Effect.gen(function* () {
+      const inbox = yield* makeInbox<string>()
+      const breath = yield* Ref.make(firstBreath(DAY))
+      const ticks = yield* Ref.make<readonly (readonly string[])[]>([])
+      const fiber = yield* heartbeat({
+        interval: "1 second",
+        breath,
+        localDay: Effect.succeed(DAY),
+        inbox,
+        resting: Effect.succeed(true),
+        restInterval: "1 minute",
+        tick: (inputs) => Ref.update(ticks, (all) => [...all, inputs]),
+      }).pipe(Effect.forkChild)
+
+      yield* inbox.offer("a knock")
+      yield* TestClock.adjust("2 minutes")
+      const all = yield* Ref.get(ticks)
+      // The knock was never taken: it is still waiting for waking.
+      const waiting = yield* inbox.drain(1)
+      yield* Fiber.interrupt(fiber)
+      return { all, waiting }
+    })
+
+    const result = await Effect.runPromise(Effect.provide(program, TestClock.layer()))
+    // t=0, 1m, 2m: three quiet rests, no input consumed.
+    expect(result.all).toEqual([[], [], []])
+    expect(result.waiting).toEqual(["a knock"])
+  })
+
+  test("waking ends rest: input is taken again and the breath paces the wait", async () => {
+    const program = Effect.gen(function* () {
+      const inbox = yield* makeInbox<string>()
+      const resting = yield* Ref.make(true)
+      const ticks = yield* Ref.make<readonly (readonly string[])[]>([])
+      const fiber = yield* heartbeat({
+        interval: "1 second",
+        inbox,
+        resting: Ref.get(resting),
+        restInterval: "1 minute",
+        tick: (inputs) => Ref.update(ticks, (all) => [...all, inputs]),
+      }).pipe(Effect.forkChild)
+
+      yield* inbox.offer("a knock")
+      yield* TestClock.adjust("1 minute")
+      const whileResting = yield* Ref.get(ticks)
+      yield* Ref.set(resting, false)
+      // The resting wait already under way finishes before waking takes over.
+      yield* TestClock.adjust("1 minute")
+      yield* waitFor(Effect.map(Ref.get(ticks), (all) => all.length > whileResting.length))
+      const afterWaking = yield* Ref.get(ticks)
+      yield* Fiber.interrupt(fiber)
+      return { whileResting, afterWaking }
+    })
+
+    const result = await Effect.runPromise(Effect.provide(program, TestClock.layer()))
+    expect(result.whileResting.flat()).toEqual([])
+    expect(result.afterWaking.at(-1)).toEqual(["a knock"])
   })
 })
 

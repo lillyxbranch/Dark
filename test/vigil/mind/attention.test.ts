@@ -150,6 +150,25 @@ describe("attention: what I attend to", () => {
     expect(attention.focus?.id).toBe(carried.id)
   })
 
+  test("a tired mind loses its grip on a carried goal sooner", () => {
+    const carried = thread("watch the door")
+    const alluring = thread("learn everything")
+    const focusAt = (wakeEffort: number) =>
+      attend({
+        goals: [carried, alluring],
+        drives: drives({ curiosity: 1 }),
+        at: NOW,
+        carried,
+        focusStreak: STAGNATION_BEATS,
+        wakeEffort,
+      }).focus?.id
+
+    expect(focusAt(0)).toBe(carried.id)
+    // At the same streak, a body straining to stay awake lets the livelier
+    // goal take attention - fatigue thins the hold, it does not close the goal.
+    expect(focusAt(1)).toBe(alluring.id)
+  })
+
   test("a carried goal that is no longer open is forgotten", () => {
     const closed = thread("done", { status: "done" })
     const open = thread("next")

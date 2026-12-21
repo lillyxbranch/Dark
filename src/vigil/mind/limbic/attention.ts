@@ -134,6 +134,9 @@ export const STAGNATION_BEATS = 4
 /** Past that, a stale focus loses half of its remaining grip every this many beats. */
 export const FATIGUE_HALF_LIFE_BEATS = STAGNATION_BEATS
 
+/** How much a fully overrun waking state thins the grip on the carried goal. */
+export const WAKE_EFFORT_ATTENTION = 0.5
+
 /**
  * How much a focus held for this many beats still grips me: whole while it is
  * fresh, then halving with every further half-life. Holding one thing forever
@@ -273,11 +276,18 @@ export interface AttendInput {
   readonly inbox?: readonly string[]
   /** Optional 0..1 drive relevance scores by thread id (from Snap). */
   readonly relevanceOverrides?: Readonly<Record<string, number>>
+  /** How far staying awake has overrun the light, 0..1: fatigue thins the grip on a carried goal. */
+  readonly wakeEffort?: number
 }
 
 /** The carried goal while its grip holds, else the liveliest goal that is not it. */
-const heldFocus = (carried: Thread, ranked: readonly GoalScore[], focusStreak: number): Thread => {
-  const grip = gripOf(focusStreak)
+const heldFocus = (
+  carried: Thread,
+  ranked: readonly GoalScore[],
+  focusStreak: number,
+  wakeEffort = 0,
+): Thread => {
+  const grip = gripOf(focusStreak) * (1 - clamp01(wakeEffort) * WAKE_EFFORT_ATTENTION)
   if (grip === 1) return carried
   const carriedScore = ranked.find((entry) => entry.thread.id === carried.id)?.score ?? 0
   const livelier = ranked.find((entry) => entry.thread.id !== carried.id)
@@ -307,7 +317,7 @@ export const attend = (input: AttendInput): Attention => {
       ? interruption.goal
       : carried === null
         ? (ranked[0]?.thread ?? null)
-        : heldFocus(carried, ranked, input.focusStreak ?? 0)
+        : heldFocus(carried, ranked, input.focusStreak ?? 0, input.wakeEffort)
   return { focus, carried, ranked, interruption }
 }
 

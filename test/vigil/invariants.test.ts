@@ -373,7 +373,7 @@ describe("experiment invariants: fourth wall & pure emergence", () => {
   test("rendered working memory contains no fourth-wall leaks or numeric drive HUD", () => {
     const working = assembleWorkingMemory({
       identity: identityCard,
-      drives: initialDrives,
+      drives: { ...initialDrives, sleepiness: 0.7 },
       moment: {
         worldBeat: 5,
         localBeat: 5,
@@ -394,7 +394,9 @@ describe("experiment invariants: fourth wall & pure emergence", () => {
     const rendered = renderWorkingMemory(working)
 
     expect(fourthWallLeaks(rendered)).toEqual([])
-    expect(/\b(survival|energy|curiosity|coherence|social)\s*[:=]\s*0\.\d+/i.test(rendered)).toBe(false)
+    expect(/\b(survival|energy|curiosity|coherence|social|sleepiness)\s*[:=]\s*0\.\d+/i.test(rendered)).toBe(false)
+    // Sleepiness is felt in the same prose as the needs, never as a meter.
+    expect(rendered).toContain("sleepiness feels aching")
   })
 
   test("the filer's prompt forbids the machinery's words and its prose is watched for them", () => {

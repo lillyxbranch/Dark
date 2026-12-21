@@ -1,5 +1,5 @@
-import { Cause, type Duration, Effect, Fiber, Queue, Semaphore, Stream } from "effect"
-import type { SleepJob, SleepJobName } from "../../vigil/mind/sleep/schedule"
+import { Cause, type Duration, Deferred, Effect, Fiber, Queue, Semaphore, Stream } from "effect"
+import type { SleepJob, SleepTaskName } from "../../vigil/mind/sleep/schedule"
 
 /** How many fired jobs may wait for the worker before the extra ones drop. */
 export const MAINTENANCE_QUEUE_CAPACITY = 16
@@ -13,21 +13,27 @@ export interface MaintenanceOptions {
   /** How long close awaits an interrupted job; defaults to {@link MAINTENANCE_GRACE}. */
   readonly grace?: Duration.Input
   /** A job that failed (not one interrupted by shutdown) is reported here. */
-  readonly onError?: (name: SleepJobName, cause: Cause.Cause<unknown>) => void
+  readonly onError?: (name: SleepTaskName, cause: Cause.Cause<unknown>) => void
   /** A job handed over while the bounded queue was full is dropped here. */
-  readonly onDrop?: (name: SleepJobName) => void
+  readonly onDrop?: (name: SleepTaskName) => void
 }
 
 /**
- * The room's single maintenance worker: cron-fired sleep jobs wait in one
- * bounded queue and run one at a time. Its semaphore is shared with continuous
- * consolidation, so the two kinds of sleep never overlap - consolidation skips
- * while a job runs, and a job waits while consolidation runs.
+ * The room's single maintenance worker: sleep jobs wait in one bounded queue
+ * and run one at a time. Its semaphore is shared with continuous consolidation,
+ * so the two kinds of sleep never overlap - consolidation skips while a job
+ * runs, and a job waits while consolidation runs.
  */
 export interface Maintenance {
   readonly semaphore: Semaphore.Semaphore
-  /** Hand a job to the worker without blocking - safe from a cron callback. */
+  /** Hand a job to the worker without blocking. */
   readonly submit: (job: SleepJob) => boolean
+  /**
+   * Hand a job to the worker and wait until it settles: the sleeping beat that
+   * planned it learns whether it finished, and can put it back if it failed.
+   * Shutdown interrupts the wait exactly as it interrupts the job.
+   */
+  readonly run: (job: SleepJob) => Effect.Effect<unknown, unknown>
   /**
    * Stop the worker: end the queue, interrupt the running job and await it for
    * at most the grace period. Idempotent, and safe to run in a finalizer.
@@ -84,6 +90,17 @@ export const makeMaintenance = (options: MaintenanceOptions = {}): Effect.Effect
         if (!accepted && Queue.isFullUnsafe(queue)) options.onDrop?.(job.name)
         return accepted
       },
+      run: (job) =>
+        Effect.gen(function* () {
+          const settled = yield* Deferred.make<unknown, unknown>()
+          // The worker reports the job's own exit back to the beat that
+          // handed it over - success, failure or shutdown's interruption.
+          yield* Queue.offer(queue, {
+            name: job.name,
+            run: job.run.pipe(Effect.onExit((exit) => Deferred.done(settled, exit))),
+          })
+          return yield* Deferred.await(settled)
+        }),
       close,
     }
   })

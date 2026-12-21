@@ -1,54 +1,84 @@
 import { describe, expect, test } from "bun:test"
-import { makeMemory } from "../../../src/vigil/mind/memory/store/memory"
-import { SLEEP_SCHEDULES, scheduleSleep, sleepJobs, type Cron, type SleepJob } from "../../../src/vigil/mind/sleep/schedule"
-import { fakeSleepModel } from "../../support/sleep"
+import {
+  MAX_SLEEP_ATTEMPTS,
+  decodeSleepQueue,
+  encodeSleepQueue,
+  mergeSleepPlan,
+  nextSleepTask,
+  planSleep,
+  retrySleepTask,
+  type SleepTask,
+} from "../../../src/vigil/mind/sleep/schedule"
 
-interface Recorded {
-  readonly spec: string
-  readonly run: () => void
-  stopped: boolean
-}
+const task = (name: SleepTask["name"], attempts = 0): SleepTask => ({ name, attempts })
 
-const recorder = (): { readonly cron: Cron; readonly jobs: Recorded[] } => {
-  const jobs: Recorded[] = []
-  return {
-    jobs,
-    cron: {
-      schedule: (spec, run) => {
-        const entry: Recorded = { spec, run, stopped: false }
-        jobs.push(entry)
-        return { stop: () => void (entry.stopped = true) }
-      },
-    },
-  }
-}
-
-describe("sleep: schedule", () => {
-  test("registers nightly, weekly, decay and rehearsal on the in-process cron", () => {
-    const { cron, jobs } = recorder()
-
-    const handles = scheduleSleep(sleepJobs({ memory: makeMemory(), model: fakeSleepModel() }), cron, () => {})
-    expect(jobs.map((job) => job.spec)).toEqual([
-      SLEEP_SCHEDULES.nightly,
-      SLEEP_SCHEDULES.weekly,
-      SLEEP_SCHEDULES.decay,
-      SLEEP_SCHEDULES.rehearsal,
+describe("sleep: the night's work queue", () => {
+  test("a night plans its consolidation in order, and a week adds reflection", () => {
+    const ordinary = planSleep({ weekDue: false }).map((entry) => entry.name)
+    expect(ordinary).toEqual([
+      "day pages",
+      "distillation",
+      "deduplication",
+      "linking",
+      "decay",
+      "rehearsal",
+      "housekeeping",
     ])
-    handles.forEach((handle) => handle.stop())
-    expect(jobs.every((job) => job.stopped)).toBe(true)
+    const week = planSleep({ weekDue: true }).map((entry) => entry.name)
+    expect(week).toContain("reflection")
+    // Reflection comes after the night's writing and before its wearing away.
+    expect(week.indexOf("reflection")).toBeGreaterThan(week.indexOf("linking"))
+    expect(week.indexOf("reflection")).toBeLessThan(week.indexOf("decay"))
+    // Every task starts untried.
+    expect(planSleep({ weekDue: true }).every((entry) => entry.attempts === 0)).toBe(true)
   })
 
-  test("firing a job only enqueues it - the cron never runs the work itself", () => {
-    const { cron, jobs } = recorder()
-    const sleep = sleepJobs({ memory: makeMemory(), model: fakeSleepModel() })
-    const queued: SleepJob[] = []
-
-    scheduleSleep(sleep, cron, (job) => queued.push(job))
-
-    for (const scheduled of jobs) {
-      // A synchronous callback: no promise, so no Effect.runPromise inside cron.
-      expect(scheduled.run()).toBeUndefined()
+  test("merging a plan into a night keeps the unfinished work first and never doubles a task", () => {
+    const queued = [task("linking", 1), task("rehearsal")]
+    const merged = mergeSleepPlan(queued, planSleep({ weekDue: false }))
+    expect(merged.slice(0, 2)).toEqual(queued)
+    expect(merged.filter((entry) => entry.name === "linking")).toHaveLength(1)
+    // The retried copy keeps its attempt count, not the plan's fresh one.
+    expect(merged.find((entry) => entry.name === "linking")?.attempts).toBe(1)
+    // Every planned task is present exactly once.
+    for (const name of planSleep({ weekDue: true }).map((entry) => entry.name)) {
+      expect(merged.filter((entry) => entry.name === name).length).toBeLessThanOrEqual(1)
     }
-    expect(queued).toEqual([...sleep])
+  })
+
+  test("one task leaves the queue per sleep beat, in order", () => {
+    const queue = [task("day pages"), task("decay")]
+    const first = nextSleepTask(queue)
+    expect(first?.task.name).toBe("day pages")
+    expect(first?.rest.map((entry) => entry.name)).toEqual(["decay"])
+    expect(nextSleepTask(first?.rest ?? [])?.task.name).toBe("decay")
+    expect(nextSleepTask([])).toBeNull()
+  })
+
+  test("a failed task goes to the back with its count, and is let go after enough tries", () => {
+    const queue = [task("distillation"), task("linking")]
+    const retried = retrySleepTask(queue, task("distillation"))
+    expect(retried.map((entry) => [entry.name, entry.attempts])).toEqual([
+      ["linking", 0],
+      ["distillation", 1],
+    ])
+    let attempts = retried
+    for (let round = 0; round < MAX_SLEEP_ATTEMPTS; round++) {
+      const failed = attempts.find((entry) => entry.name === "distillation")
+      if (failed === undefined) break
+      attempts = retrySleepTask(attempts, failed)
+    }
+    // It never wedges the night: after enough failures it is no longer queued.
+    expect(attempts.some((entry) => entry.name === "distillation")).toBe(false)
+  })
+
+  test("the queue is remembered across a restart, and junk is an empty night", () => {
+    const queue = [task("reflection", 2), task("housekeeping")]
+    expect(decodeSleepQueue(encodeSleepQueue(queue))).toEqual(queue)
+    expect(decodeSleepQueue(null)).toEqual([])
+    expect(decodeSleepQueue("{nope")).toEqual([])
+    expect(decodeSleepQueue(JSON.stringify([{ name: "not a task" }, { name: "decay", attempts: -4 }]))).toEqual([
+      { name: "decay", attempts: 0 },
+    ])
   })
 })
